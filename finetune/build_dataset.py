@@ -21,8 +21,11 @@ OUT = Path(__file__).resolve().parent / "data"
 OUT.mkdir(exist_ok=True)
 
 NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-SPK_RE = re.compile(r"^\s*(CA|CX|Agent|Customer|Client)\b\s*(?:\([^)]*\))?\s*[:\-]\s*", re.I)
-AGENT = {"ca", "agent"}
+# speaker line: optional leading [MM:SS], a speaker, an optional (Language) tag, then : or -
+SPK_RE = re.compile(r"^\s*(?:\[?\s*(\d{1,2}:\d{2})\s*\]?\s*)?"
+                    r"(CA|CX|Agent|Advisor|Advisors|Customer|Client|Caller)\b"
+                    r"\s*(?:\(([^)]*)\))?\s*[:\-]\s*", re.I)
+AGENT = {"ca", "agent", "advisor", "advisors"}
 AUDIO_EXT = {".mp3", ".mpeg", ".wav", ".m4a", ".ogg", ".opus", ".aac", ".flac"}
 HDR_RE = re.compile(r"^(CA & CX|Call\s*\d+\s*$)", re.I)
 
@@ -30,11 +33,30 @@ HDR_RE = re.compile(r"^(CA & CX|Call\s*\d+\s*$)", re.I)
 LANG_MAP = {"mal": "ml", "malayalam": "ml", "tamil": "ta", "hindi": "hi", "hinglish": "hi",
             "arabic": "ar", "english": "en", "telugu": "te", "kannada": "kn"}
 LANG_RE = re.compile(r"^\s*([a-z]+)", re.I)
+# a "(Language)" tag on a turn marks the original-script line -> kept as src, excluded from the English ref
+NATIVE_TAGS = {k for k in LANG_MAP if k != "english"}
 
 
 def lang_from_name(name):
     m = LANG_RE.match(name)
     return LANG_MAP.get(m.group(1).lower()) if m else None
+
+
+def lang_from_path(rec, folder):
+    # audio filename first ("Mal - ...", "Malayalam_Call_001..."); then any ancestor
+    # folder named for a language ("drive-drop/malayalam/Call 1/<uuid>.mp3" -> ml).
+    lg = lang_from_name(rec.name)
+    if lg:
+        return lg
+    try:
+        parts = folder.relative_to(SRC).parts
+    except ValueError:
+        parts = folder.parts
+    for part in parts:
+        lg = lang_from_name(part)
+        if lg:
+            return lg
+    return None
 
 
 def paras(docx):
@@ -53,20 +75,31 @@ def duration_s(audio):
     return float(r.stdout.strip() or 0)
 
 
+def _mmss(ts):
+    if not ts:
+        return None
+    m, s = ts.split(":")
+    return int(m) * 60 + int(s)
+
+
 def parse_turns(lines):
     turns = []
     for ln in lines:
         m = SPK_RE.match(ln)
         if m:
-            spk = "agent" if m.group(1).lower() in AGENT else "customer"
-            turns.append({"speaker": spk, "text": ln[m.end():].strip()})
+            ts, who, tag = m.group(1), m.group(2), (m.group(3) or "").strip().lower()
+            spk = "agent" if who.lower() in AGENT else "customer"
+            turns.append({"t": _mmss(ts), "speaker": spk,
+                          "lang": "native" if tag in NATIVE_TAGS else "en",
+                          "text": ln[m.end():].strip()})
         elif turns:
             turns[-1]["text"] += " " + ln.strip()
     return [t for t in turns if t["text"]]
 
 
 def ref_text(turns):
-    return " ".join(t["text"] for t in turns).strip()
+    # English training target: skip the original-script (native) lines
+    return " ".join(t["text"] for t in turns if t.get("lang") != "native").strip()
 
 
 dataset, seen_docx = [], set()
@@ -90,7 +123,7 @@ for folder in sorted(p for p in SRC.rglob("*") if p.is_dir()):
     cid = re.sub(r"[^a-z0-9]+", "_", str(rel).lower()).strip("_")
     dataset.append({
         "id": cid, "group": rel.parts[0] if rel.parts else "root",
-        "lang": lang_from_name(rec.name), "audio": str(rec),
+        "lang": lang_from_path(rec, folder), "audio": str(rec),
         "duration_s": round(duration_s(rec), 1), "ref_en": ref, "turns": turns,
     })
     seen_docx.add(docx.resolve())
