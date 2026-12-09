@@ -60,6 +60,10 @@ def lang_from_path(rec, folder):
 
 
 def paras(docx):
+    # accept plain-text transcripts too (tool "Copy" / manual saves come as .txt)
+    if Path(docx).suffix.lower() == ".txt":
+        text = Path(docx).read_text(encoding="utf-8", errors="ignore")
+        return [ln.strip() for ln in text.splitlines() if ln.strip()]
     xml = zipfile.ZipFile(docx).read("word/document.xml").decode("utf-8")
     out = []
     for p in ET.fromstring(xml).iter(NS + "p"):
@@ -107,7 +111,7 @@ dataset, seen_docx = [], set()
 # ---- 1. per-call folders: exactly one audio + one docx ----
 for folder in sorted(p for p in SRC.rglob("*") if p.is_dir()):
     auds = [p for p in folder.iterdir() if p.suffix.lower() in AUDIO_EXT]
-    docs = [p for p in folder.iterdir() if p.suffix.lower() == ".docx"]
+    docs = [p for p in folder.iterdir() if p.suffix.lower() in (".docx", ".txt")]
     if len(auds) != 1 or len(docs) != 1:
         continue
     rec, docx = auds[0], docs[0]
