@@ -106,69 +106,76 @@ def ref_text(turns):
     return " ".join(t["text"] for t in turns if t.get("lang") != "native").strip()
 
 
-dataset, seen_docx = [], set()
 
-# ---- 1. per-call folders: exactly one audio + one docx ----
-for folder in sorted(p for p in SRC.rglob("*") if p.is_dir()):
-    auds = [p for p in folder.iterdir() if p.suffix.lower() in AUDIO_EXT]
-    docs = [p for p in folder.iterdir() if p.suffix.lower() in (".docx", ".txt")]
-    if len(auds) != 1 or len(docs) != 1:
-        continue
-    rec, docx = auds[0], docs[0]
-    try:
-        body = [p for p in paras(docx) if not HDR_RE.match(p)]
-    except Exception as e:
-        print(f"!! skip {folder.name}: bad docx ({type(e).__name__})"); continue
-    turns = parse_turns(body)
-    ref = ref_text(turns) if turns else " ".join(body).strip()   # fallback: unlabeled transcript
-    if not ref:
-        print(f"!! skip {folder.name}: empty transcript"); continue
-    rel = folder.relative_to(SRC)
-    cid = re.sub(r"[^a-z0-9]+", "_", str(rel).lower()).strip("_")
-    dataset.append({
-        "id": cid, "group": rel.parts[0] if rel.parts else "root",
-        "lang": lang_from_path(rec, folder), "audio": str(rec),
-        "duration_s": round(duration_s(rec), 1), "ref_en": ref, "turns": turns,
-    })
-    seen_docx.add(docx.resolve())
 
-# ---- 2. combined docx with `Call N - M:SS` markers (original Nexora set) ----
-for nex in SRC.rglob("*.docx"):
-    if nex.resolve() in seen_docx or not re.search(r"1-2-3-4-5", nex.name):
-        continue
-    pool = [p for p in nex.parent.iterdir() if p.suffix.lower() in AUDIO_EXT]
-    dur = {a: duration_s(a) for a in pool}
-    parts = re.split(r"(?i)call\s*(\d+)\s*[–\-]\s*(\d+:\d+)", "\n".join(paras(nex)))
-    for i in range(1, len(parts), 3):
-        num, mmss = parts[i], parts[i + 1]
-        body = re.sub(r"(?i)^\s*mins?\b\s*", "", parts[i + 2] if i + 2 < len(parts) else "")
-        turns = parse_turns([ln.strip() for ln in body.split("\n") if ln.strip()])
-        m, s = mmss.split(":"); target = int(m) * 60 + int(s)
-        rec = min(pool, key=lambda a: abs(dur[a] - target), default=None)
-        if rec is not None and abs(dur[rec] - target) > 12:
-            rec = None
+def main():
+    dataset, seen_docx = [], set()
+
+    # ---- 1. per-call folders: exactly one audio + one docx ----
+    for folder in sorted(p for p in SRC.rglob("*") if p.is_dir()):
+        auds = [p for p in folder.iterdir() if p.suffix.lower() in AUDIO_EXT]
+        docs = [p for p in folder.iterdir() if p.suffix.lower() in (".docx", ".txt")]
+        if len(auds) != 1 or len(docs) != 1:
+            continue
+        rec, docx = auds[0], docs[0]
+        try:
+            body = [p for p in paras(docx) if not HDR_RE.match(p)]
+        except Exception as e:
+            print(f"!! skip {folder.name}: bad docx ({type(e).__name__})"); continue
+        turns = parse_turns(body)
+        ref = ref_text(turns) if turns else " ".join(body).strip()   # fallback: unlabeled transcript
+        if not ref:
+            print(f"!! skip {folder.name}: empty transcript"); continue
+        rel = folder.relative_to(SRC)
+        cid = re.sub(r"[^a-z0-9]+", "_", str(rel).lower()).strip("_")
         dataset.append({
-            "id": f"nexora_{num}", "group": "nexora", "lang": "ml",
-            "audio": str(rec) if rec else None,
-            "duration_s": round(dur[rec], 1) if rec else None,
-            "marker": mmss, "ref_en": ref_text(turns), "turns": turns,
+            "id": cid, "group": rel.parts[0] if rel.parts else "root",
+            "lang": lang_from_path(rec, folder), "audio": str(rec),
+            "duration_s": round(duration_s(rec), 1), "ref_en": ref, "turns": turns,
         })
+        seen_docx.add(docx.resolve())
 
-(OUT / "dataset.json").write_text(json.dumps(dataset, indent=2, ensure_ascii=False))
+    # ---- 2. combined docx with `Call N - M:SS` markers (original Nexora set) ----
+    for nex in SRC.rglob("*.docx"):
+        if nex.resolve() in seen_docx or not re.search(r"1-2-3-4-5", nex.name):
+            continue
+        pool = [p for p in nex.parent.iterdir() if p.suffix.lower() in AUDIO_EXT]
+        dur = {a: duration_s(a) for a in pool}
+        parts = re.split(r"(?i)call\s*(\d+)\s*[–\-]\s*(\d+:\d+)", "\n".join(paras(nex)))
+        for i in range(1, len(parts), 3):
+            num, mmss = parts[i], parts[i + 1]
+            body = re.sub(r"(?i)^\s*mins?\b\s*", "", parts[i + 2] if i + 2 < len(parts) else "")
+            turns = parse_turns([ln.strip() for ln in body.split("\n") if ln.strip()])
+            m, s = mmss.split(":"); target = int(m) * 60 + int(s)
+            rec = min(pool, key=lambda a: abs(dur[a] - target), default=None)
+            if rec is not None and abs(dur[rec] - target) > 12:
+                rec = None
+            dataset.append({
+                "id": f"nexora_{num}", "group": "nexora", "lang": "ml",
+                "audio": str(rec) if rec else None,
+                "duration_s": round(dur[rec], 1) if rec else None,
+                "marker": mmss, "ref_en": ref_text(turns), "turns": turns,
+            })
 
-# ---- report ----
-with_audio = [e for e in dataset if e["audio"]]
-mins = sum(e["duration_s"] for e in with_audio) / 60
-print(f"built {len(dataset)} entries ({len(with_audio)} with audio, {mins:.1f} min) -> {OUT/'dataset.json'}\n")
-print(f"{'id':30} {'lang':5} {'dur_s':>7} {'turns':>5} {'ref_chars':>9}  audio")
-for e in dataset:
-    a = Path(e["audio"]).name if e["audio"] else "** NO AUDIO **"
-    print(f"{e['id'][:30]:30} {str(e.get('lang') or '?'):5} {str(e.get('duration_s') or ''):>7} "
-          f"{len(e['turns']):>5} {len(e['ref_en']):>9}  {a}")
-miss = [e["id"] for e in dataset if not e["audio"]]
-if miss:
-    print("\n!! no audio:", miss)
-langs = {}
-for e in with_audio:
-    langs[e.get("lang") or "?(assume ml)"] = langs.get(e.get("lang") or "?(assume ml)", 0) + 1
-print("by language (with audio):", langs)
+    (OUT / "dataset.json").write_text(json.dumps(dataset, indent=2, ensure_ascii=False))
+
+    # ---- report ----
+    with_audio = [e for e in dataset if e["audio"]]
+    mins = sum(e["duration_s"] for e in with_audio) / 60
+    print(f"built {len(dataset)} entries ({len(with_audio)} with audio, {mins:.1f} min) -> {OUT/'dataset.json'}\n")
+    print(f"{'id':30} {'lang':5} {'dur_s':>7} {'turns':>5} {'ref_chars':>9}  audio")
+    for e in dataset:
+        a = Path(e["audio"]).name if e["audio"] else "** NO AUDIO **"
+        print(f"{e['id'][:30]:30} {str(e.get('lang') or '?'):5} {str(e.get('duration_s') or ''):>7} "
+              f"{len(e['turns']):>5} {len(e['ref_en']):>9}  {a}")
+    miss = [e["id"] for e in dataset if not e["audio"]]
+    if miss:
+        print("\n!! no audio:", miss)
+    langs = {}
+    for e in with_audio:
+        langs[e.get("lang") or "?(assume ml)"] = langs.get(e.get("lang") or "?(assume ml)", 0) + 1
+    print("by language (with audio):", langs)
+
+
+if __name__ == "__main__":
+    main()
