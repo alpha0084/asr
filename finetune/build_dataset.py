@@ -157,7 +157,7 @@ def main():
                 "marker": mmss, "ref_en": ref_text(turns), "turns": turns,
             })
 
-    (OUT / "dataset.json").write_text(json.dumps(dataset, indent=2, ensure_ascii=False))
+    (OUT / "dataset.json").write_text(json.dumps(dataset, indent=2, ensure_ascii=False), encoding="utf-8")
 
     # ---- report ----
     with_audio = [e for e in dataset if e["audio"]]

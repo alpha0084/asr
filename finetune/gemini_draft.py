@@ -135,8 +135,8 @@ def main():
         except Exception as ex:
             print(f"  {audio.name:35} ERROR: {type(ex).__name__}: {str(ex)[:150]}")
             continue
-        dest.write_text(json.dumps(draft, indent=2, ensure_ascii=False))
-        raw_dest.write_text(raw)
+        dest.write_text(json.dumps(draft, indent=2, ensure_ascii=False), encoding="utf-8")
+        raw_dest.write_text(raw, encoding="utf-8")
         print(f"  {audio.name:35} -> {dest.name}  ({len(draft['turns'])} turns, lang={draft['lang']}, "
               f"call={draft['call']})")
 

@@ -41,7 +41,7 @@ def main():
         raise SystemExit("Set GEMINI_API_KEY in the environment first (export GEMINI_API_KEY=...)")
 
     only = {i.strip() for i in args.ids.split(",") if i.strip()}
-    ds = [e for e in json.loads(Path(args.data).read_text())
+    ds = [e for e in json.loads(Path(args.data).read_text(encoding="utf-8"))
           if e.get("audio") and e.get("ref_en") and (not only or e["id"] in only)]
     if not ds:
         raise SystemExit("No dataset entries with both audio and a human ref_en found.")
@@ -52,9 +52,9 @@ def main():
     for e in ds:
         raw_fp = OUT / f"{e['id']}.raw.txt"
         try:
-            raw = raw_fp.read_text() if raw_fp.exists() else call_gemini(e["audio"], args.model)
+            raw = raw_fp.read_text(encoding="utf-8") if raw_fp.exists() else call_gemini(e["audio"], args.model)
             if not raw_fp.exists():
-                raw_fp.write_text(raw)
+                raw_fp.write_text(raw, encoding="utf-8")
         except Exception as ex:
             print(f"  {e['id']:20} ERROR: {type(ex).__name__}: {str(ex)[:150]}", flush=True)
             continue
@@ -87,7 +87,7 @@ def main():
           f"finetune/out/gemini/<id>.raw.txt -- check nothing was invented or dropped.")
     (OUT / "results.json").write_text(json.dumps(
         {"model": args.model, "corpus": {"bleu": round(cB, 1), "chrf": round(cC, 1)},
-         "per_call": rows}, indent=2))
+         "per_call": rows}, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":
