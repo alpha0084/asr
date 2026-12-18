@@ -1,3 +1,8 @@
 # Shell scripts run inside Linux containers — a CRLF checkout on Windows breaks the shebang
 # (deploy/entrypoint.sh: "bash\r: No such file or directory"). Always check them out LF.
 *.sh text eol=lf
+
+# Same issue for the finetune/*.py scripts, run from the same Windows-host Docker mount:
+# something there flips them to CRLF between pulls, making git show a false "local changes"
+# diff (every line, no real content change) and block the next pull. Force LF everywhere.
+*.py text eol=lf
