@@ -26,22 +26,49 @@ from gemini_client import call_gemini, DEFAULT_MODEL
 AUDIO_EXT = {".mp3", ".mpeg", ".wav", ".m4a", ".ogg", ".opus", ".aac", ".flac"}
 
 
+LINE_RE = re.compile(r"^\s*\[?\s*(\d{1,2}):(\d{2})\s*\]?\s*(Agent|Customer)\b[^:]*:\s*(.+?)\s*$", re.I)
+MALAYALAM_RE = re.compile(r"[ഀ-ൿ]")   # Malayalam Unicode block
+
+
+def parse_gemini_lines(raw):
+    """Our own parser for Gemini's output -- deliberately does NOT trust the exact
+    "(Malayalam)"/"(English)" tag wording, because Gemini doesn't always include it
+    even when told to (observed: a whole call came back as plain "Agent: <text>" twice
+    per turn, no tag at all). Instead each line is classified by whether its TEXT
+    actually contains Malayalam script -- that can't be wrong regardless of what the
+    model wrote as a label."""
+    out = []
+    for ln in raw.splitlines():
+        m = LINE_RE.match(ln)
+        if not m:
+            continue
+        mm, ss, spk, text = m.groups()
+        out.append({"t": int(mm) * 60 + int(ss), "speaker": "agent" if spk.lower() == "agent" else "customer",
+                    "text": text.strip(), "native": bool(MALAYALAM_RE.search(text))})
+    return out
+
+
 def merge_bilingual_turns(lines):
-    """parse_turns() gives a flat [native, en, native, en, ...] line list (one dict per
-    printed line). The tool wants ONE object per conversational turn: {t, speaker, en, src}.
-    Pairs a native line with the English line that immediately follows it (same speaker);
-    an English-only line (no native line emitted) is kept as-is with src empty; a trailing
-    native line with no English pair keeps its text in `src` so nothing is silently dropped
-    -- it shows up as "Empty English" in the tool instead, which is the right place to
-    notice it."""
+    """Pairs a native (Malayalam-script) line with the next line IF that next line is
+    NOT native, same speaker, same timestamp -- that's a translation pair. An English-only
+    turn (no native line at all, e.g. a bare "Hello"/a read-out phone number where there's
+    nothing to translate) is kept as one turn with src empty. A trailing native line with
+    no pair keeps its text in `src` with en empty, so nothing is silently dropped -- it
+    shows up as "Empty English" in the tool instead, which is the right place to notice it."""
     out, i = [], 0
     while i < len(lines):
         cur = lines[i]
         nxt = lines[i + 1] if i + 1 < len(lines) else None
-        if cur.get("lang") == "native" and nxt and nxt.get("lang") == "en" and nxt["speaker"] == cur["speaker"]:
+        same_turn = nxt and nxt["speaker"] == cur["speaker"] and nxt["t"] == cur["t"]
+        if same_turn and nxt["text"] == cur["text"]:
+            # nothing to translate (a bare "Hello", a read-out number) -- both lines
+            # identical; one turn, not two.
+            out.append({"t": cur["t"], "speaker": cur["speaker"], "src": "", "en": cur["text"]})
+            i += 2
+        elif cur["native"] and same_turn and not nxt["native"]:
             out.append({"t": cur["t"], "speaker": cur["speaker"], "src": cur["text"], "en": nxt["text"]})
             i += 2
-        elif cur.get("lang") == "native":
+        elif cur["native"]:
             out.append({"t": cur["t"], "speaker": cur["speaker"], "src": cur["text"], "en": ""})
             i += 1
         else:
@@ -67,7 +94,7 @@ def call_number(audio, fallback):
 
 def make_draft(audio, model, lang_override=None, call_override=None, fallback_call=1):
     raw = call_gemini(str(audio), model)
-    lines = bd.parse_turns([ln for ln in raw.splitlines() if ln.strip()])
+    lines = parse_gemini_lines(raw)
     if not lines:
         raise RuntimeError("Gemini's output didn't parse into any turns -- check the raw "
                             "response (format mismatch, not a content problem)")
