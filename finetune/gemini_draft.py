@@ -50,9 +50,19 @@ def merge_bilingual_turns(lines):
     return out
 
 
-def call_number(stem, fallback):
-    m = re.search(r"(\d+)\s*$", stem)
-    return int(m.group(1)) if m else fallback
+def call_number(audio, fallback):
+    """An explicit "Call N" in the parent folder name is the most reliable signal (the
+    drive-drop per-call-folder layout, "Call 1/<uuid>.mp3") -- checked FIRST, because a
+    UUID filename's own trailing hex digits would otherwise be mistaken for the call
+    number. Falls back to a trailing number in the filename itself ("..._007"), then to
+    the fallback (the file's position in this batch)."""
+    m = re.search(r"call\s*0*(\d+)", audio.parent.name, re.I)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(\d+)\s*$", audio.stem)
+    if m:
+        return int(m.group(1))
+    return fallback
 
 
 def make_draft(audio, model, lang_override=None, call_override=None, fallback_call=1):
@@ -63,7 +73,7 @@ def make_draft(audio, model, lang_override=None, call_override=None, fallback_ca
                             "response (format mismatch, not a content problem)")
     turns = merge_bilingual_turns(lines)
     lang = lang_override or bd.lang_from_path(Path(audio), Path(audio).parent) or "ml"
-    call = call_override or call_number(Path(audio).stem, fallback_call)
+    call = call_override or call_number(Path(audio), fallback_call)
     return {"lang": lang, "call": call, "audio": Path(audio).name, "turns": turns}, raw
 
 
@@ -78,7 +88,9 @@ def main():
     args = ap.parse_args()
 
     src = Path(args.input)
-    files = sorted(p for p in src.iterdir() if p.suffix.lower() in AUDIO_EXT) if src.is_dir() else [src]
+    # recursive: handles both flat folders of audio AND one-audio-per-call-subfolder
+    # layouts (e.g. drive-drop/malayalam/Call 1/<uuid>.mp3, Call 2/..., Call 4 w/ no audio)
+    files = sorted(p for p in src.rglob("*") if p.suffix.lower() in AUDIO_EXT) if src.is_dir() else [src]
     if not files:
         raise SystemExit(f"No audio files found at {src}")
     outdir = Path(args.out) if args.out else None
