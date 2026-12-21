@@ -143,7 +143,10 @@ GEMINI_DRAFT_DIR.mkdir(exist_ok=True)
 # default — an explicit opt-in, not something a fresh deploy silently turns on.
 GEMINI_LIVE_ROUTING_ENABLED = os.getenv("GEMINI_LIVE_ROUTING_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
 # Google's free tier is 500 requests/day per project; the /gemini-draft page shares the
-# SAME GEMINI_API_KEY and daily pool, so this stays a bit under 500 to leave it headroom.
+# SAME GEMINI_API_KEY and daily pool, so this stays under 500 to leave it headroom.
 # Both consumers read/increment the SAME counter (backend/gemini_quota.py) — this is not
-# two independent 500/day budgets.
-GEMINI_DAILY_BUDGET = int(os.getenv("GEMINI_DAILY_BUDGET", "450"))
+# two independent 500/day budgets. Lowered from 450->400 after real traffic pushed
+# Google's actual RPD to 452 against the 450 cap (the draft page's own retries on
+# 429/503 each cost an extra real request our counter doesn't see) — this margin
+# covers that, on top of the live-routing path no longer retrying at all.
+GEMINI_DAILY_BUDGET = int(os.getenv("GEMINI_DAILY_BUDGET", "400"))

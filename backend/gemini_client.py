@@ -168,8 +168,17 @@ def transcribe_call(audio_bytes, mime_type, duration_seconds, model=DEFAULT_MODE
     `text_translated` is the English line -- left empty for a turn that was already
     English (nothing to translate), same as the existing translate stage's behavior.
     No end timestamp from Gemini -- each turn's end is the next turn's start, or the
-    call's total duration for the last turn."""
-    raw = call_gemini(audio_bytes, mime_type, model, prompt=GENERAL_PROMPT)
+    call's total duration for the last turn.
+
+    max_retries=1 (no retry): every reservation from gemini_quota.try_reserve() must
+    cost exactly one real request against Google's quota, not more. The default
+    call_gemini() retries on 429/503 with backoff -- fine for the low-volume, human-
+    waiting /gemini-draft page, but WRONG here: a 429 means we're already rate-limited,
+    so retrying just burns additional real quota invisible to our daily counter (this
+    is exactly how real traffic pushed Google's actual RPD to 452 against our
+    configured cap of 450). Fail fast instead -- jobs.py's fallback to Whisper is
+    already the correct recovery path, no need to retry Gemini first."""
+    raw = call_gemini(audio_bytes, mime_type, model, prompt=GENERAL_PROMPT, max_retries=1)
     lines = parse_gemini_lines(raw, native_re=NON_LATIN_RE)
     if not lines:
         raise RuntimeError("Gemini's output didn't parse into any turns -- check the raw response")
