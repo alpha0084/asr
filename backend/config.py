@@ -135,3 +135,15 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_DRAFT_PASSWORD = os.getenv("GEMINI_DRAFT_PASSWORD", "").strip()
 GEMINI_DRAFT_DIR = DATA_DIR / "_gemini_drafts"
 GEMINI_DRAFT_DIR.mkdir(exist_ok=True)
+
+# --- Gemini LIVE routing (real calls, not the manual draft page) ---
+# Tries Gemini first on real incoming calls (any language, auto-detected — no upfront
+# language routing needed); falls back to the existing Whisper+diarization pipeline the
+# moment the shared daily budget is used up OR Gemini errors for any reason. Off by
+# default — an explicit opt-in, not something a fresh deploy silently turns on.
+GEMINI_LIVE_ROUTING_ENABLED = os.getenv("GEMINI_LIVE_ROUTING_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+# Google's free tier is 500 requests/day per project; the /gemini-draft page shares the
+# SAME GEMINI_API_KEY and daily pool, so this stays a bit under 500 to leave it headroom.
+# Both consumers read/increment the SAME counter (backend/gemini_quota.py) — this is not
+# two independent 500/day budgets.
+GEMINI_DAILY_BUDGET = int(os.getenv("GEMINI_DAILY_BUDGET", "450"))

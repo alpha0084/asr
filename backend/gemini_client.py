@@ -41,6 +41,30 @@ Do not add any commentary, headers, or notes -- output only the transcript lines
 
 LINE_RE = re.compile(r"^\s*\[?\s*(\d{1,2}):(\d{2})\s*\]?\s*(Agent|Customer)\b[^:]*:\s*(.+?)\s*$", re.I)
 MALAYALAM_RE = re.compile(r"[ഀ-ൿ]")   # Malayalam Unicode block -- script-based, not tag-based
+NON_LATIN_RE = re.compile(r"[^\x00-\x7F]")   # any non-ASCII char -- script-agnostic for live routing
+
+# General-purpose prompt for the LIVE pipeline: unlike the draft-page PROMPT (which
+# assumes Malayalam and is written for training-data collection), real calls can be in
+# ANY language or code-switch mid-call, and we don't know which ahead of time -- so this
+# asks Gemini to transcribe+translate whatever it actually hears, no language assumed.
+GENERAL_PROMPT = """You are transcribing a phone call. Follow this EXACTLY -- write
+exactly what each person said, word for word. Never summarize, never paraphrase, never
+invent words that were not spoken.
+
+The call may be in any language, and speakers may switch languages mid-call -- do not
+assume which language it is. Output ONE line per turn, in order, covering the WHOLE call
+from first word to last. For each turn, output TWO lines like this:
+[MM:SS] Agent (Original): <exactly what they said, in whatever language/script they
+actually used -- Hindi, Malayalam, Tamil, Arabic, English, or any mix; use the real
+script, never transliterate>
+[MM:SS] Agent (English): <a faithful, literal English translation of that exact line>
+(or Customer instead of Agent, whichever spoke). If they spoke entirely in English,
+both lines may be identical.
+
+If a word was spoken in English mid-sentence, keep it in English in both lines.
+If a part is unclear, write [inaudible] in place of that part. If two people talk over
+each other, write [crosstalk]. Never guess, never skip any part of the call.
+Do not add any commentary, headers, or notes -- output only the transcript lines."""
 
 
 def mime_for(path):
@@ -82,10 +106,12 @@ def call_gemini(audio_bytes, mime_type, model=DEFAULT_MODEL, prompt=PROMPT, max_
     ).strip()
 
 
-def parse_gemini_lines(raw):
-    """Classifies each line by whether its TEXT contains Malayalam script, not by
-    trusting the "(Malayalam)"/"(English)" tag -- Gemini doesn't always include that
-    tag even when told to (observed on real calls)."""
+def parse_gemini_lines(raw, native_re=MALAYALAM_RE):
+    """Classifies each line by whether its TEXT matches `native_re`, not by trusting
+    the "(Malayalam)"/"(Original)"/"(English)" tag -- Gemini doesn't always include that
+    tag even when told to (observed on real calls). Default is Malayalam-script
+    detection (the draft page); the live pipeline passes NON_LATIN_RE instead, since a
+    real call's language isn't known ahead of time."""
     out = []
     for ln in raw.splitlines():
         m = LINE_RE.match(ln)
@@ -93,7 +119,7 @@ def parse_gemini_lines(raw):
             continue
         mm, ss, spk, text = m.groups()
         out.append({"t": int(mm) * 60 + int(ss), "speaker": "agent" if spk.lower() == "agent" else "customer",
-                    "text": text.strip(), "native": bool(MALAYALAM_RE.search(text))})
+                    "text": text.strip(), "native": bool(native_re.search(text))})
     return out
 
 
@@ -131,3 +157,31 @@ def make_draft(audio_bytes, mime_type, lang, model=DEFAULT_MODEL):
     if not lines:
         raise RuntimeError("Gemini's output didn't parse into any turns -- check the raw response")
     return {"lang": lang, "turns": merge_bilingual_turns(lines)}, raw
+
+
+def transcribe_call(audio_bytes, mime_type, duration_seconds, model=DEFAULT_MODEL):
+    """Live-pipeline entry point: audio -> turns in the SAME shape runner.transcribe_only
+    produces ({"speaker_raw","speaker","start","end","text","text_translated"}), so the
+    rest of the pipeline (stats, summary, analytics, the API response, rhymecall's
+    original/translated toggle) needs no special-casing for which engine ran. `text` is
+    the ORIGINAL spoken-language line (native script) to match the existing contract;
+    `text_translated` is the English line -- left empty for a turn that was already
+    English (nothing to translate), same as the existing translate stage's behavior.
+    No end timestamp from Gemini -- each turn's end is the next turn's start, or the
+    call's total duration for the last turn."""
+    raw = call_gemini(audio_bytes, mime_type, model, prompt=GENERAL_PROMPT)
+    lines = parse_gemini_lines(raw, native_re=NON_LATIN_RE)
+    if not lines:
+        raise RuntimeError("Gemini's output didn't parse into any turns -- check the raw response")
+    merged = merge_bilingual_turns(lines)
+    turns = []
+    for m in merged:
+        speaker = "Agent" if m["speaker"] == "agent" else "Customer"
+        text = m["src"] or m["en"]              # original-language line; English if already English
+        translated = m["en"] if m["src"] else ""  # only set when a real translation happened
+        if text:
+            turns.append({"speaker_raw": speaker, "speaker": speaker, "start": m["t"],
+                          "text": text, "text_translated": translated})
+    for i, t in enumerate(turns):
+        t["end"] = turns[i + 1]["start"] if i + 1 < len(turns) else duration_seconds
+    return turns, raw

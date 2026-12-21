@@ -112,6 +112,10 @@ _DDL = [
     "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS webhook_url TEXT",
     "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS webhook_secret TEXT",
     "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS webhook_events JSONB",
+    # Shared daily Gemini budget (live routing + the /gemini-draft page both count
+    # against this one row-per-day counter) -- see gemini_quota.py.
+    """CREATE TABLE IF NOT EXISTS gemini_quota (
+        day DATE PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0)""",
 ]
 
 

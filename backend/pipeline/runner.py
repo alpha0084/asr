@@ -221,6 +221,69 @@ def transcribe_only(src, model=None, language=None, speakers=None,
     return result
 
 
+def transcribe_with_gemini(src, on_stage=None, on_progress=None, work_id=None) -> dict:
+    """Live-routing alternative to transcribe_only(): sends the audio to Gemini (any
+    language, auto-detected, no upfront routing needed) instead of the Whisper+
+    diarization pipeline. Returns the EXACT SAME result shape transcribe_only produces,
+    so nothing downstream (stats, summary, analytics, the API response) needs to know
+    which engine ran. Raises on any failure -- the caller (jobs.py) catches it and
+    falls back to transcribe_only() unchanged; this function never partially succeeds
+    into a half-built result."""
+    from .. import gemini_client
+
+    def stage(name):
+        if on_stage:
+            on_stage(name)
+
+    t0 = time.time()
+    stage("Ingesting")
+    audio_path = ingest.resolve_input(src)
+
+    stage("Preprocessing")
+    meta = preprocess.probe(audio_path)
+    duration = meta["duration"]
+
+    stage("Transcribing (Gemini)")
+    mime_type = gemini_client.mime_for(audio_path)
+    turns, raw = gemini_client.transcribe_call(audio_path.read_bytes(), mime_type, duration)
+    if on_progress:
+        on_progress(f"{len(turns)} turns")
+
+    stage("Assembling")
+    names = {t["speaker"] for t in turns}
+    roles = {}
+    if "Agent" in names:
+        roles["agent"] = "Agent"
+    if "Customer" in names:
+        roles["customer"] = "Customer"
+    stats = assemble.talk_stats(turns, duration)
+
+    result = {
+        "input": str(audio_path),
+        "filename": audio_path.name,
+        "language": "auto",
+        "language_probability": None,
+        "target_language": "en",
+        "duration_seconds": duration,
+        "stats": stats,
+        "roles": roles,
+        "turns": turns,
+        "full_text": " ".join(t["text"] for t in turns),
+        "full_text_translated": " ".join(t.get("text_translated", "") for t in turns),
+        "summary": {}, "analytics": {},
+        "elapsed_seconds": round(time.time() - t0, 1),
+        "params": {
+            "engine": "gemini", "gemini_model": gemini_client.DEFAULT_MODEL,
+            "language": "auto", "target_language": "en",
+        },
+    }
+    work_dir = DATA_DIR / (work_id or audio_path.stem)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    (work_dir / "gemini_raw.txt").write_text(raw, encoding="utf-8")
+    _save(work_dir, result)
+    return result
+
+
 def add_summary(result: dict, summary_spec: dict | None = None, on_stage=None) -> dict:
     """Run the conversation summary on an existing transcript result (in place).
 

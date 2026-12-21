@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
-from . import config, gemini_client
+from . import config, gemini_client, gemini_quota
 
 router = APIRouter(include_in_schema=False)
 _basic = HTTPBasic()
@@ -153,6 +153,12 @@ def gemini_draft_submit(
 
     if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
         raise HTTPException(400, f"File is over {MAX_UPLOAD_MB} MB")
+
+    # Shares one daily budget with live call routing -- same GEMINI_API_KEY, same
+    # Google free-tier quota. Not two independent 500/day assumptions.
+    if not gemini_quota.try_reserve():
+        raise HTTPException(429, "Today's shared Gemini quota is used up -- try again "
+                                  "after it resets (midnight Pacific Time).")
 
     mime_type = gemini_client.mime_for(Path(f"x{suffix}"))
     try:
