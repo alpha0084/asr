@@ -14,7 +14,7 @@ from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Security,
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.security import APIKeyHeader
 
-from . import admin_api, admin_auth, db, jobs, metrics, public, schemas, webhooks
+from . import admin_api, admin_auth, db, gemini_draft_api, jobs, metrics, public, schemas, webhooks
 from .config import API_KEY, DATA_DIR, WHISPER_MODEL
 
 API_DESCRIPTION = """
@@ -95,6 +95,7 @@ _ERRORS = {
 
 
 app.include_router(admin_api.router)
+app.include_router(gemini_draft_api.router)
 
 
 @app.middleware("http")
