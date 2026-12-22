@@ -16,6 +16,13 @@ Systems (pluggable, select with --systems):
                         lives) -> ai4bharat/indictrans2-indic-en-1B (the REAL IndicTrans2,
                         used here for the first time -- a genuinely new combination, not a
                         rerun of the indicconformer-nllb result above)
+  indic-transcribe-core-autolid  same pipeline, but lets the model's own
+                        identify_long() pick the language per call instead of forcing
+                        lang="ml" -- diagnostic test of whether that forcing is itself
+                        why English speech comes out transliterated into Malayalam
+                        script, before building full per-segment LID + dual-engine
+                        (Core/Whisper) routing. identify_long() is whole-call, not
+                        per-segment, so this does not itself solve code-switching.
   seamless              SeamlessM4T-medium speech->text translation (30s chunks)
 
 RESUMABLE: every (system, call) hypothesis is written to finetune/out/<system>/<id>.txt
@@ -177,6 +184,22 @@ def _asr_itc(wav, cid):
     cache = _ITC_NATIVE_DIR/f"{cid}.txt"
     if cache.exists():
         return cache.read_text()
+    asr, transcribe_long, _identify_long = _load_itc()
+    # This eval's dataset.json entries are all Malayalam, so pass lang="ml" directly
+    # rather than calling identify_long() first -- that extra LID step only matters
+    # where the language isn't known upfront (e.g. a future production routing
+    # decision), not for scoring hypotheses against a known-language reference set.
+    # (See _asr_itc_autolid below for a direct test of whether forcing "ml" is itself
+    # the cause of English speech coming out transliterated into Malayalam script.)
+    text = (transcribe_long(asr, str(wav), lang="ml", mode="native") or "").strip()
+    cache.write_text(text)
+    return text
+
+
+def _load_itc():
+    """Lazy-loads bodhan-ai/indic-transcribe-core once, shared by _asr_itc (forced
+    lang="ml") and _asr_itc_autolid (lets the model's own identify_long() pick the
+    language) below -- same model/package, just called differently."""
     global _itc
     if _itc is None:
         import sys
@@ -185,16 +208,38 @@ def _asr_itc(wav, cid):
                                       token=os.environ.get("HF_TOKEN"))
         sys.path.insert(0, model_dir)
         from indic_transcribe import IndicTranscribe
-        from long_form import transcribe_long
-        _itc = (IndicTranscribe.from_pretrained(model_dir), transcribe_long)
-    asr, transcribe_long = _itc
-    # This eval's dataset.json entries are all Malayalam, so pass lang="ml" directly
-    # rather than calling identify_long() first -- that extra LID step only matters
-    # where the language isn't known upfront (e.g. a future production routing
-    # decision), not for scoring hypotheses against a known-language reference set.
-    text = (transcribe_long(asr, str(wav), lang="ml", mode="native") or "").strip()
+        from long_form import transcribe_long, identify_long
+        _itc = (IndicTranscribe.from_pretrained(model_dir), transcribe_long, identify_long)
+    return _itc
+
+
+_ITC_AUTOLID_DIR = OUT/"indic-transcribe-core-autolid-native"
+def _asr_itc_autolid(wav, cid):
+    """Diagnostic variant of _asr_itc: instead of hardcoding lang="ml", calls the
+    model's own identify_long() first and passes whatever it detects to
+    transcribe_long(). identify_long() operates at WHOLE-CALL granularity (confirmed
+    from the model's own inference.py), not per-segment -- so this does NOT test true
+    mid-call code-switch routing, only whether auto-detecting beats forcing "ml" on
+    these particular (Malayalam-majority, English-opening) calls. If it still comes
+    out transliterated, that's evidence a real fix needs per-segment LID + routing
+    between two engines (Core for Indic stretches, Whisper for English ones), not
+    just better language detection within Core alone.
+
+    Detected language is cached alongside the text (<id>.lang.txt) for inspection."""
+    _ITC_AUTOLID_DIR.mkdir(parents=True, exist_ok=True)
+    cache = _ITC_AUTOLID_DIR/f"{cid}.txt"
+    lang_cache = _ITC_AUTOLID_DIR/f"{cid}.lang.txt"
+    if cache.exists():
+        return cache.read_text(), (lang_cache.read_text().strip() or None if lang_cache.exists() else None)
+    asr, transcribe_long, identify_long = _load_itc()
+    import soundfile as sf
+    d, sr = sf.read(str(wav), dtype="float32")
+    if d.ndim > 1: d = d.mean(1)
+    lang = identify_long(asr, torch.from_numpy(d).float())
+    text = (transcribe_long(asr, str(wav), lang=lang, mode="native") or "").strip()
     cache.write_text(text)
-    return text
+    lang_cache.write_text(str(lang))
+    return text, lang
 
 
 _it2 = None
@@ -318,9 +363,26 @@ def indic_transcribe_core(wav, cid):
     return _mt_itc_en(native, "ml")
 
 
+def indic_transcribe_core_autolid(wav, cid):
+    """Diagnostic system wrapper for _asr_itc_autolid (see its docstring) -- tests
+    whether letting the model auto-detect language (instead of forcing lang="ml")
+    fixes the English-gets-transliterated-into-Malayalam-script problem, before
+    building full per-segment LID + dual-engine (Core/Whisper) routing. If
+    identify_long() reports "en", the ASR output IS already English -- skip
+    IndicTrans2 entirely rather than run a Malayalam-to-English model on text that's
+    already in the target language."""
+    native, lang = _asr_itc_autolid(wav, cid)
+    if not native:
+        return ""
+    if lang == "en":
+        return native
+    return _mt_itc_en(native, lang or "ml")
+
+
 SYSTEMS = {"whisper-translate": whisper_translate,
            "indicconformer-nllb": indicconformer_indictrans2,
            "indic-transcribe-core": indic_transcribe_core,
+           "indic-transcribe-core-autolid": indic_transcribe_core_autolid,
            "seamless": seamless}
 
 
