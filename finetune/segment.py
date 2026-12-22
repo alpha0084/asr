@@ -119,9 +119,31 @@ def main():
                     "untouched, and this call's own old clips (if any) are deleted first -- lets a "
                     "parser fix be re-segmented for just the calls it touched, without re-running "
                     "(and re-paying the GPU time for) the whole dataset.")
+    ap.add_argument("--prune-only", action="store_true", help="don't segment anything -- just "
+                    "re-filter the EXISTING --out/dataset.json by --max-wps/--min-words, deleting "
+                    "dropped clips' wavs. The drop is pure arithmetic on duration_s + word count "
+                    "already in the manifest, so this applies the impossible-clip filter across all "
+                    "calls uniformly with zero GPU, regardless of which run/commit segmented each.")
     args = ap.parse_args()
 
     out = Path(args.out); (out / "wav").mkdir(parents=True, exist_ok=True)
+
+    if args.prune_only:
+        manifest = out / "dataset.json"
+        kept, dropped = [], 0
+        for c in json.loads(manifest.read_text()):
+            dur, nwords = c.get("duration_s") or 0, len(c.get("ref_en", "").split())
+            if nwords < args.min_words or dur <= 0 or nwords / dur > args.max_wps:
+                wav = Path(c["audio"])
+                if wav.exists():
+                    wav.unlink()
+                dropped += 1
+            else:
+                kept.append(c)
+        manifest.write_text(json.dumps(kept, indent=2))
+        secs = sum(c["duration_s"] for c in kept)
+        print(f"pruned {dropped} impossible clips -> {len(kept)} clips ({secs/60:.1f} min total)")
+        return
     only = {i.strip() for i in args.ids.split(",") if i.strip()}
     all_calls = [e for e in json.loads(Path(args.data).read_text()) if e.get("audio") and e.get("ref_en")]
     calls = [e for e in all_calls if not only or e["id"] in only]
