@@ -386,15 +386,41 @@ SYSTEMS = {"whisper-translate": whisper_translate,
            "seamless": seamless}
 
 
+_ASR_ONLY_FNS = {"indic-transcribe-core": _asr_itc, "indic-transcribe-core-autolid": _asr_itc_autolid}
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--systems", default=",".join(SYSTEMS))
     ap.add_argument("--ids", default="", help="comma-sep call ids to run (subset); blank = all")
+    ap.add_argument("--asr-only", action="store_true",
+                    help="indic-transcribe-core/-autolid only: run just the ASR half and cache "
+                         "native-language text (+ detected language for -autolid), skip "
+                         "translation and scoring. Needed because this model's ASR half needs "
+                         "transformers 5 while IndicTrans2's translation half needs the pinned "
+                         "4.46.3 env (requirements-indictrans2.txt) -- no single environment runs "
+                         "both. Run this flag in the normal transformers-5 environment first, "
+                         "then the plain (no --asr-only) command in the pinned env to translate "
+                         "and score using the cache this writes.")
     args = ap.parse_args()
     want = [s.strip() for s in args.systems.split(",") if s.strip() in SYSTEMS]
     only = {i.strip() for i in args.ids.split(",") if i.strip()}
     ds = [e for e in json.loads((DATA/"dataset.json").read_text())
           if e.get("audio") and (not only or e["id"] in only)]
+    if args.asr_only:
+        for name in want:
+            fn = _ASR_ONLY_FNS.get(name)
+            if fn is None:
+                print(f"[{name}] has no separable ASR-only step, skipping", flush=True)
+                continue
+            print(f"\n=== ASR-only: {name} ===", flush=True)
+            for e in ds:
+                wav = WAV/f"{e['id']}.wav"; to_wav(e["audio"], wav)
+                try:
+                    fn(wav, e["id"])
+                    print(f"  {e['id']:12} cached", flush=True)
+                except Exception as ex:
+                    print(f"  {e['id']:12} ERROR: {type(ex).__name__}: {str(ex)[:120]}", flush=True)
+        return
     for name in want:
         fn = SYSTEMS[name]; outdir = OUT/name; outdir.mkdir(parents=True, exist_ok=True)
         hyps, refs, rows = [], [], []
