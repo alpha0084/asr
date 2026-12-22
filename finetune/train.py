@@ -39,6 +39,9 @@ def main():
     ap.add_argument("--max-seconds", type=float, default=30.0)
     ap.add_argument("--lora", action="store_true", help="parameter-efficient LoRA fine-tune")
     ap.add_argument("--eval-frac", type=float, default=0.15)
+    ap.add_argument("--limit", type=int, default=0, help="train on only the first N clips (smoke "
+                    "test: confirms the whole generate/LoRA/bf16 path runs end-to-end on this box "
+                    "before committing a full multi-epoch run; 0 = use all)")
     args = ap.parse_args()
 
     import torch, sacrebleu
@@ -62,6 +65,8 @@ def main():
         model.print_trainable_parameters()
 
     raw = [e for e in json.loads(Path(args.data).read_text()) if e.get("audio") and e.get("ref_en")]
+    if args.limit:
+        raw = raw[:args.limit]
     cap = int(args.max_seconds * 16000)
     max_lab = getattr(model.config, "max_target_positions", 448)  # Whisper decoder limit (448)
     longs = toolong = 0
