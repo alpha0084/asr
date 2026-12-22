@@ -109,6 +109,11 @@ def main():
     ap.add_argument("--min-words", type=int, default=4, help="drop windows with fewer ref words")
     ap.add_argument("--max-words", type=int, default=90, help="hard cap on ref words per clip "
                     "(keeps English under Whisper's 448-token decoder limit even if timing is off)")
+    ap.add_argument("--max-wps", type=float, default=5.0, help="drop clips whose words/second "
+                    "exceeds this -- a physically-impossible rate (sustained human speech is ~2-3, "
+                    "fast ~4) means difflib timing collapsed locally and crammed many ref words into "
+                    "a tiny window, pairing that audio with the WRONG text. Dropping is safer than "
+                    "training on a mislabelled clip; set high (e.g. 999) to disable.")
     ap.add_argument("--ids", default="", help="comma-sep call ids to (re)segment; blank = all. "
                     "With --ids, clips for every OTHER call already in --out/dataset.json are kept "
                     "untouched, and this call's own old clips (if any) are deleted first -- lets a "
@@ -149,15 +154,18 @@ def main():
             times = [dur * i / len(ref_words) for i in range(len(ref_words))]
 
         win_start_i, win_t0 = 0, times[0]
-        made = 0
+        made, dropped = 0, 0
         def flush(end_i, t_end):
-            nonlocal made
+            nonlocal made, dropped
             words = ref_words[win_start_i:end_i]
             if len(words) < args.min_words:
                 return
             t0 = max(0.0, times[win_start_i] - 0.15)
             t1 = min(e.get("duration_s", t_end) or t_end, t_end + 0.15)
             if t1 - t0 < 0.4:
+                return
+            if len(words) / (t1 - t0) > args.max_wps:
+                dropped += 1   # local timing collapse -> this text is paired with the wrong audio
                 return
             cid = f"{e['id']}_{made:03d}"
             wav = out / "wav" / f"{cid}.wav"
@@ -171,7 +179,8 @@ def main():
                 flush(i, times[i - 1])
                 win_start_i, win_t0 = i, times[i]
         flush(len(ref_words), times[-1])
-        print(f"  {e['id']:12} {made} clips  ({len(segs)} whisper segs)")
+        drop_note = f"  ({dropped} dropped: impossible words/sec)" if dropped else ""
+        print(f"  {e['id']:12} {made} clips  ({len(segs)} whisper segs){drop_note}")
 
     (out / "dataset.json").write_text(json.dumps(clips, indent=2))
     secs = sum(c["duration_s"] for c in clips)

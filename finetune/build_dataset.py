@@ -215,6 +215,14 @@ _LAYOUT_B_HEADER = re.compile(r"^\[(\d+):(\d{2})\s*[-–]\s*\d+:\d{2}\]\s*(.+)$"
 _LAYOUT_B_TWO_SPK_HEADER = re.compile(r"^(agent|customer|caller)\s*/\s*(agent|customer|caller)$", re.I)
 _LAYOUT_B_PIECE_EN = re.compile(r"^(Agent|Customer|Caller)\s*:\s*(.*)$", re.I)
 _LAYOUT_B_PIECE_MAL = re.compile(r"^(ഏജന്റ്|കസ്റ്റമർ)\s*:\s*(.*)$")
+# A source typo can drop the " / " before a label, leaving a stray "Agent:"/"Customer:"
+# mid-piece (confirmed in call_32 05:18). Inside two-speaker rows ONLY, strip such a
+# mid-text label but keep the words after it -- they were still spoken, and segment.py
+# trains on the English text, not the speaker attribution, so the exact split doesn't
+# matter for the target. Scoped to two-speaker rows so ordinary prose containing a
+# word like "Customer:" elsewhere isn't touched.
+_LAYOUT_B_MIDTEXT_LABEL_EN = re.compile(r"\s*\b(?:Agent|Customer|Caller)\s*:\s*", re.I)
+_LAYOUT_B_MIDTEXT_LABEL_MAL = re.compile(r"\s*(?:ഏജന്റ്|കസ്റ്റമർ)\s*:\s*")
 _LAYOUT_B_INTERJECTION_EN = re.compile(r'\(\s*(?:Agent|Customer|Caller)\s*:\s*"(.*?)"\s*\)', re.I)
 _LAYOUT_B_INTERJECTION_MAL = re.compile(r'\(\s*(?:ഏജന്റ്|കസ്റ്റമർ)\s*:\s*"(.*?)"\s*\)')
 _MAL_SPK = {"ഏജന്റ്": "agent", "കസ്റ്റമർ": "customer"}
@@ -251,6 +259,7 @@ def _parse_layout_b(body):
                 pm = _LAYOUT_B_PIECE_MAL.match(piece.strip())
                 if pm and pm.group(2).strip():
                     _, mtxt = _strip_interjections("", pm.group(2))
+                    mtxt = _LAYOUT_B_MIDTEXT_LABEL_MAL.sub(" ", mtxt).strip()
                     if mtxt:
                         out.append({"t": t, "speaker": _MAL_SPK.get(pm.group(1), "customer"),
                                     "lang": "native", "text": mtxt})
@@ -258,6 +267,7 @@ def _parse_layout_b(body):
                 pe = _LAYOUT_B_PIECE_EN.match(piece.strip())
                 if pe and pe.group(2).strip():
                     etxt, _ = _strip_interjections(pe.group(2), "")
+                    etxt = _LAYOUT_B_MIDTEXT_LABEL_EN.sub(" ", etxt).strip()
                     if etxt:
                         out.append({"t": t, "speaker": _norm_speaker(pe.group(1)),
                                     "lang": "en", "text": etxt})
