@@ -228,19 +228,45 @@ def _mt_itc_en(text, lang):
             onnx_mod.utils = onnx_utils_mod
             sys.modules["transformers.onnx"] = onnx_mod
             sys.modules["transformers.onnx.utils"] = onnx_utils_mod
-        # IndicTrans2's own tokenization_indictrans.py assigns self.unk_token/pad_token/
-        # eos_token/bos_token (writing into self._special_tokens_map) BEFORE calling
-        # super().__init__(). transformers 5.23.0 has no SpecialTokensMixin (a first,
-        # wrong guess here) -- the real/entire special-token logic lives directly on
-        # PreTrainedTokenizerBase, whose __init__ sets
-        # self._special_tokens_map = dict.fromkeys(self.SPECIAL_TOKENS_ATTRIBUTES);
-        # the write path IndicTrans2's early assignments hit needs that dict to already
-        # exist (the read path already degrades gracefully via self.__dict__.get(...)).
-        # Confirmed against the box's actual installed transformers source, not guessed.
-        import transformers.tokenization_utils_base as _tub2
-        if not hasattr(_tub2.PreTrainedTokenizerBase, "_special_tokens_map"):
-            _tub2.PreTrainedTokenizerBase._special_tokens_map = {}
+        # IndicTrans2's own tokenization_indictrans.py (2024-era remote code) assigns
+        # self.unk_token/pad_token/eos_token/bos_token, then checks self.unk_token
+        # against self.src_encoder -- all BEFORE calling super().__init__(). Each of
+        # those touches attributes (_special_tokens_map, verbose, and others)
+        # PreTrainedTokenizerBase.__init__ normally sets up first; under transformers 5
+        # there's no fallback, so a first attempt here (patching just
+        # PreTrainedTokenizerBase._special_tokens_map at the class level, since this
+        # transformers version has no SpecialTokensMixin) got further but then hit
+        # "verbose" the same way -- a real run traced the base __init__ to enumerate
+        # everything it sets, rather than keep whacking attributes one at a time.
+        # Wrap the remote class's own __init__ to pre-seed all of them as plain
+        # instance attributes before it runs; its own later super().__init__() call
+        # overwrites every one of these with the real values from the real kwargs, so
+        # nothing here is kept beyond that brief window -- throwaway placeholders,
+        # not real state.
         ckpt = "ai4bharat/indictrans2-indic-en-1B"
+        from transformers.dynamic_module_utils import get_class_from_dynamic_module
+        _ITCls = get_class_from_dynamic_module("tokenization_indictrans.IndicTransTokenizer", ckpt)
+        if not getattr(_ITCls, "_asr_eval_preseeded", False):
+            _orig_init = _ITCls.__init__
+            _PRESEED = {
+                "_extra_special_tokens": [], "_in_target_context_manager": False,
+                "_pad_token_type_id": 0, "_processor_class": None, "backend": None,
+                "chat_control_tokens": None, "chat_template": None,
+                "clean_up_tokenization_spaces": True, "deprecation_warnings": {},
+                "files_loaded": [], "init_inputs": (), "init_kwargs": {},
+                "model_input_names": ["input_ids", "attention_mask"],
+                "model_max_length": int(1e30), "name_or_path": "",
+                "padding_side": "right", "response_template": None,
+                "split_special_tokens": False, "truncation_side": "right",
+                "verbose": True,
+            }
+            def _preseeded_init(self, *a, **kw):
+                for k, v in _PRESEED.items():
+                    self.__dict__.setdefault(k, v)
+                self.__dict__["_special_tokens_map"] = dict.fromkeys(self.SPECIAL_TOKENS_ATTRIBUTES)
+                _orig_init(self, *a, **kw)
+            _ITCls.__init__ = _preseeded_init
+            _ITCls._asr_eval_preseeded = True
         tok = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=True)
         mdl = AutoModelForSeq2SeqLM.from_pretrained(ckpt, trust_remote_code=True).to(DEV)
         _it2 = (tok, mdl, IndicProcessor(inference=True), torch)
