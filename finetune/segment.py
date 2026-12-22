@@ -109,11 +109,29 @@ def main():
     ap.add_argument("--min-words", type=int, default=4, help="drop windows with fewer ref words")
     ap.add_argument("--max-words", type=int, default=90, help="hard cap on ref words per clip "
                     "(keeps English under Whisper's 448-token decoder limit even if timing is off)")
+    ap.add_argument("--ids", default="", help="comma-sep call ids to (re)segment; blank = all. "
+                    "With --ids, clips for every OTHER call already in --out/dataset.json are kept "
+                    "untouched, and this call's own old clips (if any) are deleted first -- lets a "
+                    "parser fix be re-segmented for just the calls it touched, without re-running "
+                    "(and re-paying the GPU time for) the whole dataset.")
     args = ap.parse_args()
 
     out = Path(args.out); (out / "wav").mkdir(parents=True, exist_ok=True)
-    calls = [e for e in json.loads(Path(args.data).read_text()) if e.get("audio") and e.get("ref_en")]
+    only = {i.strip() for i in args.ids.split(",") if i.strip()}
+    all_calls = [e for e in json.loads(Path(args.data).read_text()) if e.get("audio") and e.get("ref_en")]
+    calls = [e for e in all_calls if not only or e["id"] in only]
+
     clips = []
+    existing = out / "dataset.json"
+    if only and existing.exists():
+        for c in json.loads(existing.read_text()):
+            if c.get("parent") in only:
+                wav = Path(c["audio"])
+                if wav.exists():
+                    wav.unlink()
+            else:
+                clips.append(c)
+
     for e in calls:
         segs = whisper_segments(e["audio"])
         track = hyp_word_times(segs)
