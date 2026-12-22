@@ -200,12 +200,38 @@ def _parse_table_layout(docx):
 
 _LAYOUT_B_HEADER = re.compile(r"^\[(\d+):(\d{2})\s*[-–]\s*\d+:\d{2}\]\s*(.+)$")
 
+# A minority of Layout B rows hold more than one speaker's words -- found via a real
+# verbatim dump of 9 calls (call_24/27/29/30/31/32/33/34/36) before writing this, not
+# guessed. Two distinct patterns, both confirmed from real paragraphs:
+#   Pattern 1 (single-speaker header): the OTHER speaker's short reply sits bracketed
+#     inside the main speaker's paragraph, e.g. (Customer: "Yes, yes."). These are real
+#     spoken words at that point in time, so stripped down to just the words, in place
+#     -- not dropped, since the words really were said and Whisper should still learn
+#     to transcribe them; only the document's labelling/quoting convention is removed.
+#   Pattern 2 (two-speaker header, e.g. "Customer / Agent"): the paragraph is several
+#     "Speaker: text" pieces joined by " / ", each piece's OWN label giving its speaker
+#     -- piece order can differ from the header's own order (confirmed: call_32 04:22's
+#     header says "Customer / Agent" but the text starts with "Agent:").
+_LAYOUT_B_TWO_SPK_HEADER = re.compile(r"^(agent|customer|caller)\s*/\s*(agent|customer|caller)$", re.I)
+_LAYOUT_B_PIECE_EN = re.compile(r"^(Agent|Customer|Caller)\s*:\s*(.*)$", re.I)
+_LAYOUT_B_PIECE_MAL = re.compile(r"^(ഏജന്റ്|കസ്റ്റമർ)\s*:\s*(.*)$")
+_LAYOUT_B_INTERJECTION_EN = re.compile(r'\(\s*(?:Agent|Customer|Caller)\s*:\s*"(.*?)"\s*\)', re.I)
+_LAYOUT_B_INTERJECTION_MAL = re.compile(r'\(\s*(?:ഏജന്റ്|കസ്റ്റമർ)\s*:\s*"(.*?)"\s*\)')
+_MAL_SPK = {"ഏജന്റ്": "agent", "കസ്റ്റമർ": "customer"}
+
+
+def _strip_interjections(en, mal):
+    en = _LAYOUT_B_INTERJECTION_EN.sub(r"\1", en)
+    mal = _LAYOUT_B_INTERJECTION_MAL.sub(r"\1", mal)
+    return re.sub(r"\s{2,}", " ", en).strip(), re.sub(r"\s{2,}", " ", mal).strip()
+
 
 def _parse_layout_b(body):
     """Layout B: 3 paragraphs per turn -- "[MM:SS - MM:SS] Speaker", "English: ...",
     "Malayalam: ...", always in that exact order. An event row's "speaker" is a bracketed
     marker like "[Ringing]" -- its English/Malayalam lines describe the sound, not
-    speech, so the whole group of 3 is skipped."""
+    speech, so the whole group of 3 is skipped. See the two-speaker-row patterns noted
+    above _LAYOUT_B_TWO_SPK_HEADER."""
     out = []
     i = 0
     while i + 2 < len(body):
@@ -218,9 +244,26 @@ def _parse_layout_b(body):
         i += 3
         if speaker_text.startswith("["):
             continue   # event row, e.g. [Ringing]
-        speaker = _norm_speaker(speaker_text)
         en = re.sub(r"(?i)^English:\s*", "", en_para).strip()
         mal = re.sub(r"(?i)^Malayalam:\s*", "", mal_para).strip()
+        if _LAYOUT_B_TWO_SPK_HEADER.match(speaker_text):
+            for piece in re.split(r"\s*/\s*", mal):
+                pm = _LAYOUT_B_PIECE_MAL.match(piece.strip())
+                if pm and pm.group(2).strip():
+                    _, mtxt = _strip_interjections("", pm.group(2))
+                    if mtxt:
+                        out.append({"t": t, "speaker": _MAL_SPK.get(pm.group(1), "customer"),
+                                    "lang": "native", "text": mtxt})
+            for piece in re.split(r"\s*/\s*", en):
+                pe = _LAYOUT_B_PIECE_EN.match(piece.strip())
+                if pe and pe.group(2).strip():
+                    etxt, _ = _strip_interjections(pe.group(2), "")
+                    if etxt:
+                        out.append({"t": t, "speaker": _norm_speaker(pe.group(1)),
+                                    "lang": "en", "text": etxt})
+            continue
+        speaker = _norm_speaker(speaker_text)
+        en, mal = _strip_interjections(en, mal)
         if mal:
             out.append({"t": t, "speaker": speaker, "lang": "native", "text": mal})
         if en:
