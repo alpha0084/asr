@@ -141,7 +141,8 @@ _FLORES = {"ml": "mal_Mlym", "ta": "tam_Taml", "te": "tel_Telu", "hi": "hin_Deva
            "pa": "pan_Guru", "ur": "urd_Arab"}
 
 _itc = None
-def _asr_itc(wav):
+_ITC_NATIVE_DIR = OUT/"indic-transcribe-core-native"
+def _asr_itc(wav, cid):
     """Indic-Transcribe Core (bodhan-ai/indic-transcribe-core, 1.2B, built on
     nvidia/canary-1b-v2). Gated on HuggingFace -- HF_TOKEN's account must have
     accepted the license on the model page first, same one-time step as the gated
@@ -150,7 +151,15 @@ def _asr_itc(wav):
     the snapshot's long_form.py, not indic_transcribe.py (corrected after a real
     run on the box showed the first guess's import path and call shape were wrong).
     transcribe_long() handles audio over 30s internally, so unlike IndicConformer
-    there's no manual chunking needed here. Returns a plain string, not (text, lid)."""
+    there's no manual chunking needed here. Returns a plain string, not (text, lid).
+    Cached separately from the final (translated) hyp under out/<system>/<id>.txt --
+    so a translation-side failure (e.g. the IndicTrans2 import issues below) doesn't
+    force re-running the slow ASR step on every retry, and the native-language text
+    is inspectable on its own."""
+    _ITC_NATIVE_DIR.mkdir(parents=True, exist_ok=True)
+    cache = _ITC_NATIVE_DIR/f"{cid}.txt"
+    if cache.exists():
+        return cache.read_text()
     global _itc
     if _itc is None:
         import sys
@@ -166,8 +175,9 @@ def _asr_itc(wav):
     # rather than calling identify_long() first -- that extra LID step only matters
     # where the language isn't known upfront (e.g. a future production routing
     # decision), not for scoring hypotheses against a known-language reference set.
-    text = transcribe_long(asr, str(wav), lang="ml", mode="native")
-    return (text or "").strip()
+    text = (transcribe_long(asr, str(wav), lang="ml", mode="native") or "").strip()
+    cache.write_text(text)
+    return text
 
 
 _it2 = None
@@ -193,6 +203,22 @@ def _mt_itc_en(text, lang):
         if not hasattr(_tu, "PreTrainedTokenizerBase"):
             _tu.PreTrainedTokenizerBase = _tub.PreTrainedTokenizerBase
         from IndicTransToolkit.processor import IndicProcessor
+        # transformers 5 dropped the transformers.onnx subpackage entirely.
+        # ai4bharat/indictrans2-indic-en-1B's own remote code (configuration_indictrans.py)
+        # imports OnnxConfig/OnnxSeq2SeqConfigWithPast/compute_effective_axis_dimension
+        # from it -- only used there to define an ONNX export config class we never
+        # instantiate (we only call from_pretrained for inference, not ONNX export),
+        # so stub the symbols rather than pinning transformers<5.
+        import sys, types
+        if "transformers.onnx" not in sys.modules:
+            onnx_mod = types.ModuleType("transformers.onnx")
+            onnx_mod.OnnxConfig = type("OnnxConfig", (), {})
+            onnx_mod.OnnxSeq2SeqConfigWithPast = type("OnnxSeq2SeqConfigWithPast", (onnx_mod.OnnxConfig,), {})
+            onnx_utils_mod = types.ModuleType("transformers.onnx.utils")
+            onnx_utils_mod.compute_effective_axis_dimension = lambda *a, **kw: None
+            onnx_mod.utils = onnx_utils_mod
+            sys.modules["transformers.onnx"] = onnx_mod
+            sys.modules["transformers.onnx.utils"] = onnx_utils_mod
         ckpt = "ai4bharat/indictrans2-indic-en-1B"
         tok = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=True)
         mdl = AutoModelForSeq2SeqLM.from_pretrained(ckpt, trust_remote_code=True).to(DEV)
@@ -214,7 +240,7 @@ def _mt_itc_en(text, lang):
 
 
 def indic_transcribe_core(wav, cid):
-    native = _asr_itc(wav)
+    native = _asr_itc(wav, cid)
     if not native:
         return ""
     return _mt_itc_en(native, "ml")
