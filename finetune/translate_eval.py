@@ -179,6 +179,15 @@ def _mt_itc_en(text, lang):
     if _it2 is None:
         import torch
         from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+        # transformers 5 moved PreTrainedTokenizerBase's re-export out of
+        # tokenization_utils (it still lives in tokenization_utils_base) --
+        # IndicTransToolkit 1.1.1 (the only PyPI release) still imports it from the
+        # old path. Restore the re-export before importing the toolkit rather than
+        # pinning transformers<5, which would risk the Whisper/Seamless/training paths.
+        import transformers.tokenization_utils as _tu
+        import transformers.tokenization_utils_base as _tub
+        if not hasattr(_tu, "PreTrainedTokenizerBase"):
+            _tu.PreTrainedTokenizerBase = _tub.PreTrainedTokenizerBase
         from IndicTransToolkit.processor import IndicProcessor
         ckpt = "ai4bharat/indictrans2-indic-en-1B"
         tok = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=True)
