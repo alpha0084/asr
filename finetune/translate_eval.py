@@ -21,6 +21,14 @@ Systems (pluggable, select with --systems):
 RESUMABLE: every (system, call) hypothesis is written to finetune/out/<system>/<id>.txt
 and reused if present — so a killed run just continues. Runs off-box; long inputs are
 cut to 30s chunks (both new models + to avoid seq2seq repetition on long blobs).
+
+indic-transcribe-core's two halves need TWO DIFFERENT transformers versions: its ASR
+half runs fine under this file's normal >=4.49 environment, but IndicTrans2's own
+2024-era remote code (the translation half) only works under transformers 4.x -- run
+this --systems indic-transcribe-core invocation in a separate env per
+requirements-indictrans2.txt instead. ASR output is cached under
+finetune/out/indic-transcribe-core-native/<id>.txt so switching environments doesn't
+force re-running the slow ASR step.
 """
 import argparse, json, os, subprocess, re
 from pathlib import Path
@@ -200,73 +208,83 @@ def _mt_itc_en(text, lang):
     and translate worse than sentence-sized chunks."""
     global _it2
     if _it2 is None:
-        import torch
+        import torch, transformers
         from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
-        # transformers 5 moved PreTrainedTokenizerBase's re-export out of
-        # tokenization_utils (it still lives in tokenization_utils_base) --
-        # IndicTransToolkit 1.1.1 (the only PyPI release) still imports it from the
-        # old path. Restore the re-export before importing the toolkit rather than
-        # pinning transformers<5, which would risk the Whisper/Seamless/training paths.
-        import transformers.tokenization_utils as _tu
-        import transformers.tokenization_utils_base as _tub
-        if not hasattr(_tu, "PreTrainedTokenizerBase"):
-            _tu.PreTrainedTokenizerBase = _tub.PreTrainedTokenizerBase
+        # ai4bharat/indictrans2-indic-en-1B's own remote code (2024-era) is only
+        # compatible with transformers 4.x -- community reports (AI4Bharat's own pin:
+        # transformers==4.46.3, peft==0.13.2) say transformers 5's attention/KV-cache
+        # changes don't just break imports, they can SILENTLY corrupt output into
+        # scrambled "bag-of-words" translations even where nothing crashes. A real run
+        # on the box independently hit 3 separate import/attribute errors chasing
+        # transformers 5 compatibility (tokenization_utils, transformers.onnx,
+        # PreTrainedTokenizerBase attrs) before a 4th, in the model class's own
+        # tie_weights(), where patching would mean guessing at weight-tying
+        # correctness rather than just an import path -- which is exactly the kind of
+        # risk the pin warning above is about. So these three patches only apply under
+        # transformers 5+; under the pinned 4.46.3 env this call_itc_en runs in for
+        # real scoring, they're no-ops and the remote code runs as originally written.
+        _TF_MAJOR = int(transformers.__version__.split(".")[0])
+        if _TF_MAJOR >= 5:
+            # transformers 5 moved PreTrainedTokenizerBase's re-export out of
+            # tokenization_utils (it still lives in tokenization_utils_base) --
+            # IndicTransToolkit 1.1.1 (the only PyPI release) still imports it from
+            # the old path.
+            import transformers.tokenization_utils as _tu
+            import transformers.tokenization_utils_base as _tub
+            if not hasattr(_tu, "PreTrainedTokenizerBase"):
+                _tu.PreTrainedTokenizerBase = _tub.PreTrainedTokenizerBase
         from IndicTransToolkit.processor import IndicProcessor
-        # transformers 5 dropped the transformers.onnx subpackage entirely.
-        # ai4bharat/indictrans2-indic-en-1B's own remote code (configuration_indictrans.py)
-        # imports OnnxConfig/OnnxSeq2SeqConfigWithPast/compute_effective_axis_dimension
-        # from it -- only used there to define an ONNX export config class we never
-        # instantiate (we only call from_pretrained for inference, not ONNX export),
-        # so stub the symbols rather than pinning transformers<5.
-        import sys, types
-        if "transformers.onnx" not in sys.modules:
-            onnx_mod = types.ModuleType("transformers.onnx")
-            onnx_mod.OnnxConfig = type("OnnxConfig", (), {})
-            onnx_mod.OnnxSeq2SeqConfigWithPast = type("OnnxSeq2SeqConfigWithPast", (onnx_mod.OnnxConfig,), {})
-            onnx_utils_mod = types.ModuleType("transformers.onnx.utils")
-            onnx_utils_mod.compute_effective_axis_dimension = lambda *a, **kw: None
-            onnx_mod.utils = onnx_utils_mod
-            sys.modules["transformers.onnx"] = onnx_mod
-            sys.modules["transformers.onnx.utils"] = onnx_utils_mod
-        # IndicTrans2's own tokenization_indictrans.py (2024-era remote code) assigns
-        # self.unk_token/pad_token/eos_token/bos_token, then checks self.unk_token
-        # against self.src_encoder -- all BEFORE calling super().__init__(). Each of
-        # those touches attributes (_special_tokens_map, verbose, and others)
-        # PreTrainedTokenizerBase.__init__ normally sets up first; under transformers 5
-        # there's no fallback, so a first attempt here (patching just
-        # PreTrainedTokenizerBase._special_tokens_map at the class level, since this
-        # transformers version has no SpecialTokensMixin) got further but then hit
-        # "verbose" the same way -- a real run traced the base __init__ to enumerate
-        # everything it sets, rather than keep whacking attributes one at a time.
-        # Wrap the remote class's own __init__ to pre-seed all of them as plain
-        # instance attributes before it runs; its own later super().__init__() call
-        # overwrites every one of these with the real values from the real kwargs, so
-        # nothing here is kept beyond that brief window -- throwaway placeholders,
-        # not real state.
         ckpt = "ai4bharat/indictrans2-indic-en-1B"
-        from transformers.dynamic_module_utils import get_class_from_dynamic_module
-        _ITCls = get_class_from_dynamic_module("tokenization_indictrans.IndicTransTokenizer", ckpt)
-        if not getattr(_ITCls, "_asr_eval_preseeded", False):
-            _orig_init = _ITCls.__init__
-            _PRESEED = {
-                "_extra_special_tokens": [], "_in_target_context_manager": False,
-                "_pad_token_type_id": 0, "_processor_class": None, "backend": None,
-                "chat_control_tokens": None, "chat_template": None,
-                "clean_up_tokenization_spaces": True, "deprecation_warnings": {},
-                "files_loaded": [], "init_inputs": (), "init_kwargs": {},
-                "model_input_names": ["input_ids", "attention_mask"],
-                "model_max_length": int(1e30), "name_or_path": "",
-                "padding_side": "right", "response_template": None,
-                "split_special_tokens": False, "truncation_side": "right",
-                "verbose": True,
-            }
-            def _preseeded_init(self, *a, **kw):
-                for k, v in _PRESEED.items():
-                    self.__dict__.setdefault(k, v)
-                self.__dict__["_special_tokens_map"] = dict.fromkeys(self.SPECIAL_TOKENS_ATTRIBUTES)
-                _orig_init(self, *a, **kw)
-            _ITCls.__init__ = _preseeded_init
-            _ITCls._asr_eval_preseeded = True
+        if _TF_MAJOR >= 5:
+            # transformers 5 dropped the transformers.onnx subpackage entirely.
+            # configuration_indictrans.py imports OnnxConfig/OnnxSeq2SeqConfigWithPast/
+            # compute_effective_axis_dimension from it -- only used there to define an
+            # ONNX export config class we never instantiate (we only call
+            # from_pretrained for inference, not ONNX export), so stub the symbols.
+            import sys, types
+            if "transformers.onnx" not in sys.modules:
+                onnx_mod = types.ModuleType("transformers.onnx")
+                onnx_mod.OnnxConfig = type("OnnxConfig", (), {})
+                onnx_mod.OnnxSeq2SeqConfigWithPast = type("OnnxSeq2SeqConfigWithPast", (onnx_mod.OnnxConfig,), {})
+                onnx_utils_mod = types.ModuleType("transformers.onnx.utils")
+                onnx_utils_mod.compute_effective_axis_dimension = lambda *a, **kw: None
+                onnx_mod.utils = onnx_utils_mod
+                sys.modules["transformers.onnx"] = onnx_mod
+                sys.modules["transformers.onnx.utils"] = onnx_utils_mod
+            # IndicTrans2's tokenization_indictrans.py assigns self.unk_token/pad_token/
+            # eos_token/bos_token, then checks self.unk_token against self.src_encoder --
+            # all BEFORE calling super().__init__(). Each of those touches attributes
+            # (_special_tokens_map, verbose, and others) PreTrainedTokenizerBase.__init__
+            # normally sets up first; under transformers 5 there's no fallback. Wrap the
+            # remote class's own __init__ to pre-seed all of them as plain instance
+            # attributes before it runs; its own later super().__init__() call overwrites
+            # every one of these with the real values from the real kwargs, so nothing
+            # here is kept beyond that brief window -- throwaway placeholders, not real
+            # state. (Kept for reference/off-path use; the real scoring run uses the
+            # pinned 4.x env where this whole branch doesn't execute.)
+            from transformers.dynamic_module_utils import get_class_from_dynamic_module
+            _ITCls = get_class_from_dynamic_module("tokenization_indictrans.IndicTransTokenizer", ckpt)
+            if not getattr(_ITCls, "_asr_eval_preseeded", False):
+                _orig_init = _ITCls.__init__
+                _PRESEED = {
+                    "_extra_special_tokens": [], "_in_target_context_manager": False,
+                    "_pad_token_type_id": 0, "_processor_class": None, "backend": None,
+                    "chat_control_tokens": None, "chat_template": None,
+                    "clean_up_tokenization_spaces": True, "deprecation_warnings": {},
+                    "files_loaded": [], "init_inputs": (), "init_kwargs": {},
+                    "model_input_names": ["input_ids", "attention_mask"],
+                    "model_max_length": int(1e30), "name_or_path": "",
+                    "padding_side": "right", "response_template": None,
+                    "split_special_tokens": False, "truncation_side": "right",
+                    "verbose": True,
+                }
+                def _preseeded_init(self, *a, **kw):
+                    for k, v in _PRESEED.items():
+                        self.__dict__.setdefault(k, v)
+                    self.__dict__["_special_tokens_map"] = dict.fromkeys(self.SPECIAL_TOKENS_ATTRIBUTES)
+                    _orig_init(self, *a, **kw)
+                _ITCls.__init__ = _preseeded_init
+                _ITCls._asr_eval_preseeded = True
         tok = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=True)
         mdl = AutoModelForSeq2SeqLM.from_pretrained(ckpt, trust_remote_code=True).to(DEV)
         _it2 = (tok, mdl, IndicProcessor(inference=True), torch)

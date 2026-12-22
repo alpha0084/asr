@@ -12,3 +12,8 @@ soundfile
 sentencepiece
 onnxruntime==1.19.2
 IndicTransToolkit   # IndicProcessor pre/post-processing, required by ai4bharat/indictrans2-*
+# NOTE: ai4bharat/indictrans2-indic-en-1B's own remote code only actually works
+# under transformers 4.x (see requirements-indictrans2.txt) -- transformers 5 here
+# is fine for every other system (whisper-translate/indicconformer-nllb/seamless/
+# indic-transcribe-core's ASR half), but IndicTrans2's translation half needs a
+# separate pinned env, not this shared image.

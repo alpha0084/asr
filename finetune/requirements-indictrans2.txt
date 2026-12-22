@@ -1,0 +1,22 @@
+# Pinned env for ai4bharat/indictrans2-indic-en-1B's TRANSLATION step only
+# (the _mt_itc_en half of the indic-transcribe-core system in translate_eval.py).
+# Its 2024-era remote code (trust_remote_code=True) is only correct under
+# transformers 4.x -- a real run on this box hit transformers 5 incompatibilities
+# one layer at a time (tokenization_utils, transformers.onnx, PreTrainedTokenizerBase
+# attrs, then tie_weights()'s changed signature in the model class itself), and
+# community reports say transformers 5's attention/KV-cache changes can silently
+# corrupt IndicTrans2's output into scrambled translations even past that point --
+# not just an import-path problem, so pin instead of keep patching.
+#
+# Run in a SEPARATE venv/throwaway container from finetune/requirements.txt's
+# shared image (which stays on transformers>=4.49 for whisper-translate/
+# indicconformer-nllb/seamless/indic-transcribe-core's ASR half). torch comes from
+# the same base image as the main requirements.txt -- do NOT pip-install it here.
+transformers==4.46.3
+peft==0.13.2
+datasets==3.6.0
+huggingface-hub==0.36.2
+IndicTransToolkit
+sentencepiece
+soundfile
+sacrebleu>=2.4
