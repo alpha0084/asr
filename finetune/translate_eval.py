@@ -10,13 +10,12 @@ Systems (pluggable, select with --systems):
                         than renamed, to avoid breaking any cached finetune/out/ results
                         keyed by the old name.)
   indic-transcribe-core BodhanAI/AI4Bharat Indic-Transcribe Core (1.2B, built-in language
-                        ID, Sept 2026, ASR mode="native") -> ai4bharat/indictrans2-indic-en-1B
-                        (the REAL IndicTrans2, used here for the first time -- a genuinely
-                        new combination, not a rerun of the indicconformer-nllb result above)
-  indic-transcribe-core-mixed  same pipeline, ASR mode="mixed" (keeps English loanwords/
-                        digits in Latin script instead of transliterating into Malayalam) --
-                        compare directly against indic-transcribe-core rather than guessing
-                        which ASR mode scores better on these code-switching calls
+                        ID, Sept 2026, ASR mode="native" -- its only real mode; "mixed"
+                        exists as a flag but a real run proved it changes nothing on this
+                        model, per the model card Flex is where mode support actually
+                        lives) -> ai4bharat/indictrans2-indic-en-1B (the REAL IndicTrans2,
+                        used here for the first time -- a genuinely new combination, not a
+                        rerun of the indicconformer-nllb result above)
   seamless              SeamlessM4T-medium speech->text translation (30s chunks)
 
 RESUMABLE: every (system, call) hypothesis is written to finetune/out/<system>/<id>.txt
@@ -146,7 +145,7 @@ _FLORES = {"ml": "mal_Mlym", "ta": "tam_Taml", "te": "tel_Telu", "hi": "hin_Deva
 
 _itc = None
 _ITC_NATIVE_DIR = OUT/"indic-transcribe-core-native"
-def _asr_itc(wav, cid, mode="native"):
+def _asr_itc(wav, cid):
     """Indic-Transcribe Core (bodhan-ai/indic-transcribe-core, 1.2B, built on
     nvidia/canary-1b-v2). Gated on HuggingFace -- HF_TOKEN's account must have
     accepted the license on the model page first, same one-time step as the gated
@@ -157,21 +156,17 @@ def _asr_itc(wav, cid, mode="native"):
     transcribe_long() handles audio over 30s internally, so unlike IndicConformer
     there's no manual chunking needed here. Returns a plain string, not (text, lid).
 
-    mode is one of the model's own MODES ("native"/"mixed"/"romanised"). "native"
-    (the default) writes English speech phonetically in Malayalam script, which a
-    real run showed is likely lossy once IndicTrans2 has to translate it back out of
-    transliteration -- "mixed" keeps English loanwords/digits in Latin script, worth
-    comparing directly (see indic_transcribe_core_mixed below) rather than guessing
-    which is better.
+    Always mode="native" -- a real run proved the model's "mixed" flag changes
+    nothing on Core (near-identical output either way); the model card says mode
+    support belongs to Indic-Transcribe Flex instead, so there's no second mode
+    worth parameterizing here.
 
     Cached separately from the final (translated) hyp under out/<system>/<id>.txt --
     so a translation-side failure (e.g. the IndicTrans2 import issues below) doesn't
     force re-running the slow ASR step on every retry, and the native-language text
-    is inspectable on its own. "native" keeps the original flat cache path (already
-    populated on the box); other modes get their own subdirectory so they don't
-    collide with it."""
-    cache = _ITC_NATIVE_DIR/f"{cid}.txt" if mode == "native" else _ITC_NATIVE_DIR/mode/f"{cid}.txt"
-    cache.parent.mkdir(parents=True, exist_ok=True)
+    is inspectable on its own."""
+    _ITC_NATIVE_DIR.mkdir(parents=True, exist_ok=True)
+    cache = _ITC_NATIVE_DIR/f"{cid}.txt"
     if cache.exists():
         return cache.read_text()
     global _itc
@@ -189,7 +184,7 @@ def _asr_itc(wav, cid, mode="native"):
     # rather than calling identify_long() first -- that extra LID step only matters
     # where the language isn't known upfront (e.g. a future production routing
     # decision), not for scoring hypotheses against a known-language reference set.
-    text = (transcribe_long(asr, str(wav), lang="ml", mode=mode) or "").strip()
+    text = (transcribe_long(asr, str(wav), lang="ml", mode="native") or "").strip()
     cache.write_text(text)
     return text
 
@@ -235,15 +230,16 @@ def _mt_itc_en(text, lang):
             sys.modules["transformers.onnx.utils"] = onnx_utils_mod
         # IndicTrans2's own tokenization_indictrans.py assigns self.unk_token/pad_token/
         # eos_token/bos_token (writing into self._special_tokens_map) BEFORE calling
-        # super().__init__() -- in transformers 5, SpecialTokensMixin only creates that
-        # dict as an INSTANCE attribute inside __init__, so those early writes hit a
-        # missing attribute. A real run on the box confirmed this exact AttributeError.
-        # Give the mixin a class-level empty-dict default so the early writes land
-        # somewhere; __init__ later replacing it with a fresh instance dict is the
-        # normal pattern anyway, so this only patches the gap before that runs.
+        # super().__init__(). transformers 5.23.0 has no SpecialTokensMixin (a first,
+        # wrong guess here) -- the real/entire special-token logic lives directly on
+        # PreTrainedTokenizerBase, whose __init__ sets
+        # self._special_tokens_map = dict.fromkeys(self.SPECIAL_TOKENS_ATTRIBUTES);
+        # the write path IndicTrans2's early assignments hit needs that dict to already
+        # exist (the read path already degrades gracefully via self.__dict__.get(...)).
+        # Confirmed against the box's actual installed transformers source, not guessed.
         import transformers.tokenization_utils_base as _tub2
-        if not hasattr(_tub2.SpecialTokensMixin, "_special_tokens_map"):
-            _tub2.SpecialTokensMixin._special_tokens_map = {}
+        if not hasattr(_tub2.PreTrainedTokenizerBase, "_special_tokens_map"):
+            _tub2.PreTrainedTokenizerBase._special_tokens_map = {}
         ckpt = "ai4bharat/indictrans2-indic-en-1B"
         tok = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=True)
         mdl = AutoModelForSeq2SeqLM.from_pretrained(ckpt, trust_remote_code=True).to(DEV)
@@ -265,20 +261,14 @@ def _mt_itc_en(text, lang):
 
 
 def indic_transcribe_core(wav, cid):
-    native = _asr_itc(wav, cid, mode="native")
-    if not native:
-        return ""
-    return _mt_itc_en(native, "ml")
-
-
-def indic_transcribe_core_mixed(wav, cid):
-    """Same pipeline as indic_transcribe_core, but ASR mode="mixed" (keeps English
-    loanwords/digits in Latin script instead of transliterating them into Malayalam)
-    -- a real run showed "native" mode writes English speech phonetically in
-    Malayalam ("ഐ ആം നിഷ കോളിംഗ്" for "I am Nisha calling"), which IndicTrans2 then
-    has to reverse-transliterate rather than just pass through. Registered as its
-    own system so both modes score against the same references, not guessed at."""
-    native = _asr_itc(wav, cid, mode="mixed")
+    """mode="native" -- Core's only real option despite the model exposing a "mixed"
+    flag: a real run proved the mode argument doesn't change its output (both modes
+    produced near-identical phonetic-Malayalam text for English speech, 2607 vs 2609
+    chars, same content); the model card itself says mode support belongs to
+    Indic-Transcribe Flex, not Core. So English speech always reaches IndicTrans2
+    pre-transliterated into Malayalam script -- a real cost to this combination's
+    accuracy on these code-switching calls, not something worth re-testing here."""
+    native = _asr_itc(wav, cid)
     if not native:
         return ""
     return _mt_itc_en(native, "ml")
@@ -287,7 +277,6 @@ def indic_transcribe_core_mixed(wav, cid):
 SYSTEMS = {"whisper-translate": whisper_translate,
            "indicconformer-nllb": indicconformer_indictrans2,
            "indic-transcribe-core": indic_transcribe_core,
-           "indic-transcribe-core-mixed": indic_transcribe_core_mixed,
            "seamless": seamless}
 
 
