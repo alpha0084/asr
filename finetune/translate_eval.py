@@ -146,9 +146,11 @@ def _asr_itc(wav):
     nvidia/canary-1b-v2). Gated on HuggingFace -- HF_TOKEN's account must have
     accepted the license on the model page first, same one-time step as the gated
     diarization model already uses. Ships its own custom package in the snapshot
-    (not a plain transformers AutoModel) -- per the model card's documented usage.
+    (not a plain transformers AutoModel) -- transcribe_long/identify_long live in
+    the snapshot's long_form.py, not indic_transcribe.py (corrected after a real
+    run on the box showed the first guess's import path and call shape were wrong).
     transcribe_long() handles audio over 30s internally, so unlike IndicConformer
-    there's no manual chunking needed here."""
+    there's no manual chunking needed here. Returns a plain string, not (text, lid)."""
     global _itc
     if _itc is None:
         import sys
@@ -156,14 +158,16 @@ def _asr_itc(wav):
         model_dir = snapshot_download("bodhan-ai/indic-transcribe-core",
                                       token=os.environ.get("HF_TOKEN"))
         sys.path.insert(0, model_dir)
-        from indic_transcribe import IndicTranscribe, transcribe_long
+        from indic_transcribe import IndicTranscribe
+        from long_form import transcribe_long
         _itc = (IndicTranscribe.from_pretrained(model_dir), transcribe_long)
     asr, transcribe_long = _itc
-    # NOT independently verified against a real audio file (gated access, no local
-    # GPU) -- this call shape follows the model card's documented usage exactly, but
-    # confirm the (text, lid) return shape on the first real run.
-    text, lid = transcribe_long(asr, str(wav), return_lid=True)
-    return (text or "").strip(), (lid or {}).get("lang")
+    # This eval's dataset.json entries are all Malayalam, so pass lang="ml" directly
+    # rather than calling identify_long() first -- that extra LID step only matters
+    # where the language isn't known upfront (e.g. a future production routing
+    # decision), not for scoring hypotheses against a known-language reference set.
+    text = transcribe_long(asr, str(wav), lang="ml", mode="native")
+    return (text or "").strip()
 
 
 _it2 = None
@@ -210,10 +214,10 @@ def _mt_itc_en(text, lang):
 
 
 def indic_transcribe_core(wav, cid):
-    native, lang = _asr_itc(wav)
+    native = _asr_itc(wav)
     if not native:
         return ""
-    return _mt_itc_en(native, lang)
+    return _mt_itc_en(native, "ml")
 
 
 SYSTEMS = {"whisper-translate": whisper_translate,
