@@ -11,3 +11,4 @@ sacrebleu>=2.4
 soundfile
 sentencepiece
 onnxruntime==1.19.2
+IndicTransToolkit   # IndicProcessor pre/post-processing, required by ai4bharat/indictrans2-*

@@ -2,9 +2,18 @@
 references (finetune/data/dataset.json) with BLEU + chrF (sacrebleu).
 
 Systems (pluggable, select with --systems):
-  whisper-translate          faster-whisper large-v3, task=translate (direct speech->EN)
-  indicconformer-indictrans2 IndicConformer (ml, CTC, 30s chunks) -> IndicTrans2 (ml->en)
-  seamless                   SeamlessM4T-medium speech->text translation (30s chunks)
+  whisper-translate     faster-whisper large-v3, task=translate (direct speech->EN)
+  indicconformer-nllb   IndicConformer (ml, CTC, 30s chunks) -> NLLB-200-distilled-600M
+                        (the function is misleadingly named indicconformer_indictrans2
+                        below -- it has NEVER actually used IndicTrans2, only NLLB; the
+                        name is a stale leftover from an earlier plan. Left as-is rather
+                        than renamed, to avoid breaking any cached finetune/out/ results
+                        keyed by the old name.)
+  indic-transcribe-core BodhanAI/AI4Bharat Indic-Transcribe Core (1.2B, built-in language
+                        ID, Sept 2026) -> ai4bharat/indictrans2-indic-en-1B (the REAL
+                        IndicTrans2, used here for the first time -- a genuinely new
+                        combination, not a rerun of the indicconformer-nllb result above)
+  seamless              SeamlessM4T-medium speech->text translation (30s chunks)
 
 RESUMABLE: every (system, call) hypothesis is written to finetune/out/<system>/<id>.txt
 and reused if present — so a killed run just continues. Runs off-box; long inputs are
@@ -122,8 +131,85 @@ def seamless(wav, cid):
         en.append(proc.decode(out, skip_special_tokens=True))
     return " ".join(en).strip()
 
+
+# FLORES-200 codes IndicTrans2 expects, for the languages Indic-Transcribe Core's
+# built-in language-ID might actually return on our calls. Falls back to Malayalam
+# (this eval set's primary language) for anything not in the map, rather than
+# silently skipping translation on an unmapped code.
+_FLORES = {"ml": "mal_Mlym", "ta": "tam_Taml", "te": "tel_Telu", "hi": "hin_Deva",
+           "kn": "kan_Knda", "gu": "guj_Gujr", "mr": "mar_Deva", "bn": "ben_Beng",
+           "pa": "pan_Guru", "ur": "urd_Arab"}
+
+_itc = None
+def _asr_itc(wav):
+    """Indic-Transcribe Core (bodhan-ai/indic-transcribe-core, 1.2B, built on
+    nvidia/canary-1b-v2). Gated on HuggingFace -- HF_TOKEN's account must have
+    accepted the license on the model page first, same one-time step as the gated
+    diarization model already uses. Ships its own custom package in the snapshot
+    (not a plain transformers AutoModel) -- per the model card's documented usage.
+    transcribe_long() handles audio over 30s internally, so unlike IndicConformer
+    there's no manual chunking needed here."""
+    global _itc
+    if _itc is None:
+        import sys
+        from huggingface_hub import snapshot_download
+        model_dir = snapshot_download("bodhan-ai/indic-transcribe-core",
+                                      token=os.environ.get("HF_TOKEN"))
+        sys.path.insert(0, model_dir)
+        from indic_transcribe import IndicTranscribe, transcribe_long
+        _itc = (IndicTranscribe.from_pretrained(model_dir), transcribe_long)
+    asr, transcribe_long = _itc
+    # NOT independently verified against a real audio file (gated access, no local
+    # GPU) -- this call shape follows the model card's documented usage exactly, but
+    # confirm the (text, lid) return shape on the first real run.
+    text, lid = transcribe_long(asr, str(wav), return_lid=True)
+    return (text or "").strip(), (lid or {}).get("lang")
+
+
+_it2 = None
+def _mt_itc_en(text, lang):
+    """The REAL IndicTrans2 (ai4bharat/indictrans2-indic-en-1B) -> English. Distinct
+    from _mt_ml_en above, which despite its misleading sibling function's name has
+    only ever called NLLB. Needs the IndicTransToolkit package (pip install
+    IndicTransToolkit) for IndicProcessor -- IndicTrans2's own required pre/post-
+    processing, not optional. Same 25-word windowing as _mt_ml_en: the ASR output is
+    unpunctuated, so one call-length blob would both exceed a reasonable input length
+    and translate worse than sentence-sized chunks."""
+    global _it2
+    if _it2 is None:
+        import torch
+        from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+        from IndicTransToolkit.processor import IndicProcessor
+        ckpt = "ai4bharat/indictrans2-indic-en-1B"
+        tok = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=True)
+        mdl = AutoModelForSeq2SeqLM.from_pretrained(ckpt, trust_remote_code=True).to(DEV)
+        _it2 = (tok, mdl, IndicProcessor(inference=True), torch)
+    tok, mdl, ip, torch = _it2
+    src_lang = _FLORES.get(lang, _FLORES["ml"])
+    w = text.split(); units = [" ".join(w[i:i+25]) for i in range(0, len(w), 25)] or [text]
+    outs = []
+    for u in units:
+        batch = ip.preprocess_batch([u], src_lang=src_lang, tgt_lang="eng_Latn")
+        inp = tok(batch, truncation=True, padding="longest", return_tensors="pt",
+                  return_attention_mask=True).to(DEV)
+        with torch.no_grad():
+            gen = mdl.generate(**inp, use_cache=True, min_length=0, max_length=256,
+                               num_beams=5, num_return_sequences=1)
+        dec = tok.batch_decode(gen, skip_special_tokens=True, clean_up_tokenization_spaces=True)
+        outs.append(ip.postprocess_batch(dec, lang="eng_Latn")[0])
+    return " ".join(outs)
+
+
+def indic_transcribe_core(wav, cid):
+    native, lang = _asr_itc(wav)
+    if not native:
+        return ""
+    return _mt_itc_en(native, lang)
+
+
 SYSTEMS = {"whisper-translate": whisper_translate,
            "indicconformer-nllb": indicconformer_indictrans2,
+           "indic-transcribe-core": indic_transcribe_core,
            "seamless": seamless}
 
 
