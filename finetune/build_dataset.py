@@ -43,16 +43,16 @@ def lang_from_name(name):
 
 
 def lang_from_path(rec, folder):
-    # audio filename first ("Mal - ...", "Malayalam_Call_001..."); then any ancestor
-    # folder named for a language ("drive-drop/malayalam/Call 1/<uuid>.mp3" -> ml).
+    # audio filename first ("Mal - ...", "Malayalam_Call_001..."); then ANY path segment
+    # named for a language ("drive-drop/malayalam/Call 1/<uuid>.mp3" -> ml). Uses the
+    # absolute path, not relative-to-SRC -- if ASR_FT_SRC is scoped to exactly the
+    # language folder itself (e.g. ASR_FT_SRC=/data/drive-drop/malayalam), "malayalam"
+    # is SRC's own name, not a traversable ancestor relative to it, and a relative-only
+    # check would silently miss it.
     lg = lang_from_name(rec.name)
     if lg:
         return lg
-    try:
-        parts = folder.relative_to(SRC).parts
-    except ValueError:
-        parts = folder.parts
-    for part in parts:
+    for part in folder.parts:
         lg = lang_from_name(part)
         if lg:
             return lg
@@ -106,6 +106,240 @@ def ref_text(turns):
     return " ".join(t["text"] for t in turns if t.get("lang") != "native").strip()
 
 
+# ---------------------------------------------------------------------------------
+# A second transcript dump from the same Drive source turned out to use FIVE other
+# layouts, discovered by surveying all 37 "0 turns" calls (see project-log). Each docx
+# is consistently ONE layout throughout, so parse_any_transcript() detects which one
+# from the file's own structure and dispatches -- falling back to parse_turns() above
+# (unchanged) for anything that matches none of them, so the original calls keep
+# working exactly as before. All five converge on the same {t, speaker, lang, text}
+# turn shape, so ref_text() needs no changes.
+MALAYALAM_RE = re.compile(r"[ഀ-ൿ]")
+LAYOUT_SPK = {"agent": "agent", "caller": "customer", "customer": "customer", "tag": None}
+
+
+def _norm_speaker(s):
+    return LAYOUT_SPK.get((s or "").strip().lower(), "customer")
+
+
+def _mal(text):
+    return bool(MALAYALAM_RE.search(text or ""))
+
+
+def _split_en_mal(parts):
+    """1-2 text strings -> (original, english), classified by Malayalam script, not by
+    position -- the two real tables (layout C2) disagree on which column comes first
+    depending on the call, so trusting the header/position is unsafe."""
+    parts = [p for p in (parts or []) if p]
+    if not parts:
+        return "", ""
+    if len(parts) == 1:
+        return (parts[0], "") if _mal(parts[0]) else ("", parts[0])
+    a, b = parts[0], parts[1]
+    if _mal(a) and not _mal(b):
+        return a, b
+    if _mal(b) and not _mal(a):
+        return b, a
+    return a, b   # neither/both match -- fall back to positional order
+
+
+def _table_rows(docx):
+    """Read the FIRST w:tbl directly -- paras() linearizes every paragraph in document
+    order with no row/cell boundaries, which is useless for an actual table (layouts
+    C1/C2). Returns rows -> cells -> that cell's own paragraph strings (kept, including
+    empty ones -- C2's middle paragraph is always '', a real separator, not noise)."""
+    if Path(docx).suffix.lower() != ".docx":
+        return None
+    xml = zipfile.ZipFile(docx).read("word/document.xml").decode("utf-8")
+    tbl = ET.fromstring(xml).find(f".//{NS}tbl")
+    if tbl is None:
+        return None
+    rows = []
+    for tr in tbl.findall(f"{NS}tr"):
+        cells = []
+        for tc in tr.findall(f"{NS}tc"):
+            cells.append(["".join(x.text for x in p.iter(NS + "t") if x.text).strip()
+                          for p in tc.findall(f"{NS}p")])
+        rows.append(cells)
+    return rows
+
+
+_TS_START = re.compile(r"^(\d+):(\d{2})")
+
+
+def _parse_table_layout(docx):
+    """Layouts C1 (4 cols: Timestamp/Speaker/English/Malayalam) and C2 (3 cols, the 3rd
+    holding both language lines). A row with no leading timestamp is a header row
+    (including a stray wrapped header cell) -- skipped without special-casing. Event
+    rows (phone ringing, etc.) have '-- ' em-dash as the speaker -- skipped regardless
+    of column count, since there's no real speech to train on."""
+    rows = _table_rows(docx)
+    if not rows:
+        return []
+    out = []
+    for row in rows:
+        if len(row) < 3:
+            continue
+        m = _TS_START.match(" ".join(row[0]).strip())
+        if not m:
+            continue   # header row
+        speaker_cell = " ".join(row[1]).strip()
+        if speaker_cell == "—":
+            continue   # event row -- a description, not speech
+        t = int(m.group(1)) * 60 + int(m.group(2))
+        speaker = _norm_speaker(speaker_cell)
+        texts = ([" ".join(row[2]).strip(), " ".join(row[3]).strip()] if len(row) >= 4
+                 else [p.strip() for p in row[2] if p.strip()])
+        src, en = _split_en_mal(texts)
+        if src:
+            out.append({"t": t, "speaker": speaker, "lang": "native", "text": src})
+        if en:
+            out.append({"t": t, "speaker": speaker, "lang": "en", "text": en})
+    return out
+
+
+_LAYOUT_B_HEADER = re.compile(r"^\[(\d+):(\d{2})\s*[-–]\s*\d+:\d{2}\]\s*(.+)$")
+
+
+def _parse_layout_b(body):
+    """Layout B: 3 paragraphs per turn -- "[MM:SS - MM:SS] Speaker", "English: ...",
+    "Malayalam: ...", always in that exact order. An event row's "speaker" is a bracketed
+    marker like "[Ringing]" -- its English/Malayalam lines describe the sound, not
+    speech, so the whole group of 3 is skipped."""
+    out = []
+    i = 0
+    while i + 2 < len(body):
+        m = _LAYOUT_B_HEADER.match(body[i].strip())
+        if not m:
+            i += 1
+            continue
+        t = int(m.group(1)) * 60 + int(m.group(2))
+        speaker_text, en_para, mal_para = m.group(3).strip(), body[i + 1].strip(), body[i + 2].strip()
+        i += 3
+        if speaker_text.startswith("["):
+            continue   # event row, e.g. [Ringing]
+        speaker = _norm_speaker(speaker_text)
+        en = re.sub(r"(?i)^English:\s*", "", en_para).strip()
+        mal = re.sub(r"(?i)^Malayalam:\s*", "", mal_para).strip()
+        if mal:
+            out.append({"t": t, "speaker": speaker, "lang": "native", "text": mal})
+        if en:
+            out.append({"t": t, "speaker": speaker, "lang": "en", "text": en})
+    return out
+
+
+_LAYOUT_A_LINE = re.compile(r"^\d+:\d{2}\s*-\s*\d+:\d{2}\s*(.*)$")
+_LAYOUT_A_SPK = re.compile(r"^\|\s*(Agent|Customer|Caller)\s*:\s*(.*)$", re.I)
+_LAYOUT_A_OE = re.compile(r"Original:\s*(.*?)\s*English:\s*(.*)$", re.I | re.S)
+
+
+def _parse_layout_a(body):
+    """Layout A: one paragraph per turn -- "MM:SS - MM:SS | Speaker:Original: ...
+    English: ..." (spacing around the colons and before "English:" both vary). A line
+    with no "|" at all is a pure event ("(Phone ringing)"); a line with a speaker but
+    only a parenthetical note ("Agent:(Laughs)") has no Original:/English: pair to
+    extract, so it's skipped rather than guessed at."""
+    out = []
+    for p in body:
+        p = p.strip()
+        tm = _TS_START.match(p)
+        if not tm:
+            continue
+        rest = _LAYOUT_A_LINE.match(p)
+        if not rest:
+            continue
+        rest = rest.group(1).strip()
+        if rest.startswith("("):
+            continue   # pure event, no speaker
+        sm = _LAYOUT_A_SPK.match(rest)
+        if not sm:
+            continue
+        body_txt = sm.group(2).strip()
+        if body_txt.startswith("("):
+            continue   # speaker present, but only a note e.g. "(Laughs)"
+        oe = _LAYOUT_A_OE.search(body_txt)
+        if not oe:
+            continue
+        t = int(tm.group(1)) * 60 + int(tm.group(2))
+        speaker = _norm_speaker(sm.group(1))
+        native, en = oe.group(1).strip(), oe.group(2).strip()
+        if native:
+            out.append({"t": t, "speaker": speaker, "lang": "native", "text": native})
+        if en:
+            out.append({"t": t, "speaker": speaker, "lang": "en", "text": en})
+    return out
+
+
+_LAYOUT_D_HEADER_STRIP = re.compile(r"^.*?(?=\d+:\d{2}\s*[-–]\s*\d+:\d{2})", re.S)
+_LAYOUT_D_ROW = re.compile(r"(\d+):(\d{2})\s*[-–]\s*\d+:\d{2}\s*(Agent|Customer|Caller|—)", re.I)
+
+
+def _parse_layout_d(body):
+    """Layout D: a table whose row/cell boundaries are gone from the source text itself
+    (not a paras() artifact -- it really is flattened in the docx). Normally 3 paragraphs
+    per row (fused "MM:SS-MM:SSSpeaker" header, then its 2 content lines as separate
+    paragraphs), EXCEPT paragraph 0, which has the document's header text AND sometimes
+    more than one row's header run together with no paragraph break at all (observed:
+    an event row's single content line glued directly between two timestamp markers).
+
+    Joining all paragraphs with a sentinel and matching timestamp markers across the
+    WHOLE joined string (not paragraph-by-paragraph) handles both cases with one pass:
+    a normal paragraph boundary still shows up as a sentinel in the content between two
+    markers; a same-paragraph run stays glued with no sentinel, and splitting on the
+    sentinel degrades gracefully to a single content string either way."""
+    if not body:
+        return []
+    body = list(body)
+    body[0] = _LAYOUT_D_HEADER_STRIP.sub("", body[0], count=1)
+    SENT = "\x00"
+    joined = SENT.join(body)
+    matches = list(_LAYOUT_D_ROW.finditer(joined))
+    out = []
+    for i, m in enumerate(matches):
+        speaker_raw = m.group(3)
+        if speaker_raw == "—":
+            continue   # event row
+        start = m.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(joined)
+        content = [seg.strip() for seg in joined[start:end].split(SENT) if seg.strip()]
+        t = int(m.group(1)) * 60 + int(m.group(2))
+        speaker = _norm_speaker(speaker_raw)
+        src, en = _split_en_mal(content[:2])
+        if src:
+            out.append({"t": t, "speaker": speaker, "lang": "native", "text": src})
+        if en:
+            out.append({"t": t, "speaker": speaker, "lang": "en", "text": en})
+    return out
+
+
+def parse_any_transcript(docx, body):
+    """Each docx is consistently ONE layout throughout, so detect from the file's own
+    structure and dispatch -- trying the newer layouts first (each has a distinctive,
+    cheap-to-check signature), falling back to the original parse_turns() unchanged for
+    anything that matches none of them."""
+    table_turns = _parse_table_layout(docx)
+    if table_turns:
+        return table_turns
+    if body and _LAYOUT_B_HEADER.match(body[0].strip()):
+        turns = _parse_layout_b(body)
+        if turns:
+            return turns
+    if body and body[0].strip().startswith("Timestamp"):
+        turns = _parse_layout_d(body)
+        if turns:
+            return turns
+    if body and re.match(r"^\d+:\d{2}\s*-\s*\d+:\d{2}\s*[(|]", body[0].strip()):
+        turns = _parse_layout_a(body)
+        if turns:
+            return turns
+    return parse_turns(body)
+
+
+# Known-bad source data (not a parser problem): call_34 and call_35 carry the IDENTICAL
+# transcript despite different-length audio (227s vs 323s) -- one has the wrong .docx
+# attached. Excluded until the Drive source is checked; re-including needs confirming
+# which (if either) is actually correct, not just un-commenting this.
+SKIP_CALLS = {"call_35"}
 
 
 def main():
@@ -118,16 +352,18 @@ def main():
         if len(auds) != 1 or len(docs) != 1:
             continue
         rec, docx = auds[0], docs[0]
+        rel = folder.relative_to(SRC)
+        cid = re.sub(r"[^a-z0-9]+", "_", str(rel).lower()).strip("_")
+        if cid in SKIP_CALLS:
+            print(f"!! skip {folder.name}: known-bad source (see SKIP_CALLS)"); continue
         try:
             body = [p for p in paras(docx) if not HDR_RE.match(p)]
         except Exception as e:
             print(f"!! skip {folder.name}: bad docx ({type(e).__name__})"); continue
-        turns = parse_turns(body)
+        turns = parse_any_transcript(docx, body)
         ref = ref_text(turns) if turns else " ".join(body).strip()   # fallback: unlabeled transcript
         if not ref:
             print(f"!! skip {folder.name}: empty transcript"); continue
-        rel = folder.relative_to(SRC)
-        cid = re.sub(r"[^a-z0-9]+", "_", str(rel).lower()).strip("_")
         dataset.append({
             "id": cid, "group": rel.parts[0] if rel.parts else "root",
             "lang": lang_from_path(rec, folder), "audio": str(rec),
