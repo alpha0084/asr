@@ -44,22 +44,26 @@ def _slice(waveform, start_s, end_s):
 
 def _transcribe_chunk(chunk_audio, seg_lang, duration_s):
     """Walk the router's candidates: transcribe, validate, accept on ok/last, else retry the
-    next engine (one real retry). Returns (ASRResult-or-None, chosen_engine, attempts)."""
-    from ..engines.asr import registry
+    next engine (one real retry). Returns (ASRResult-or-None, chosen_engine, attempts).
+    Engines are acquired via the model manager (bounded residency) and run under the GPU
+    slot (serialized, VRAM-gated so production isn't starved)."""
     from ..engines.asr.base import TranscribeOptions
     from ..engines.asr.quality_validator import validate
     from ..engines.asr.router import route
+    from ..infrastructure import model_manager
+    from ..infrastructure.gpu_scheduler import gpu_slot
 
     candidates = route(seg_lang)
     attempts = []
     best = None
     for name in candidates[:2]:                 # primary + one fallback (bounded retry)
-        eng = registry.get(name)
+        eng = model_manager.get_asr(name)
         if eng is None:
             attempts.append({"engine": name, "status": "unavailable"})
             continue
         try:
-            res = eng.transcribe(chunk_audio, TranscribeOptions(language=seg_lang, task="transcribe"))
+            with gpu_slot(label=f"asr:{name}"):
+                res = eng.transcribe(chunk_audio, TranscribeOptions(language=seg_lang, task="transcribe"))
         except Exception as e:
             attempts.append({"engine": name, "status": f"error:{type(e).__name__}"})
             continue
@@ -76,10 +80,18 @@ def _transcribe_chunk(chunk_audio, seg_lang, duration_s):
 
 
 def transcribe_only_v2(src, language=None, speakers=None, target_language="English",
-                       on_stage=None, on_progress=None, work_id=None) -> dict:
+                       on_stage=None, on_progress=None, work_id=None,
+                       tenant_allows_cloud=False) -> dict:
     import numpy as np  # noqa: F401  (ensures numpy present; preprocess returns ndarray)
 
+    from ..infrastructure.perf import Perf
+    perf = Perf()
+    _prev = {"name": None}
+
     def stage(n):
+        if _prev["name"]:
+            perf.mark(_prev["name"])     # close out the previous stage with its real duration
+        _prev["name"] = n
         if on_stage:
             on_stage(n)
 
@@ -154,10 +166,14 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         [{"start": s["start"], "end": s["end"], "speaker": s["speakerId"]} for s in diar.segments],
         duration)
 
+    if _prev["name"]:
+        perf.mark(_prev["name"])          # close the final stage
+    performance = perf.finalize(duration)
+
     full_text = " ".join(t["text"] for t in turns if t["text"]).strip()
     full_text_tr = " ".join(t["text_translated"] for t in turns if t["text_translated"]).strip()
 
-    return {
+    result = {
         "input": str(audio_path), "filename": audio_path.name,
         "language": profile.primary, "language_probability": None,
         "target_language": target_language,
@@ -174,9 +190,24 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         "speakers": diar.speakers, "overlapping_speech": diar.overlapping_speech,
         "role_assignment_source": role_info["assignmentSource"],
         "model_attempts": model_attempts,
+        "performance": performance,
         "params": {"pipeline": "v2", "audio_cleanup": ASR_V2_AUDIO_CLEANUP,
                    "stage_timings": timings, "target_language": target_language},
     }
+
+    # Local-first Gemini fallback (spec §26): escalate ONLY if local quality is insufficient
+    # AND the tenant permits cloud AND quota remains. Off unless GEMINI_ROUTING_MODE opts in.
+    from .gemini_fallback import escalate, should_escalate
+    esc, reason = should_escalate(result, tenant_allows_cloud=tenant_allows_cloud)
+    result["gemini_decision"] = {"escalated": esc, "reason": reason}
+    if esc:
+        g = escalate(src, duration)
+        if g is not None:
+            g["pipeline_version"] = "v2+gemini"
+            g["gemini_decision"] = {"escalated": True, "reason": reason}
+            return g
+        result["gemini_decision"]["reason"] = reason + "+gemini_unavailable"
+    return result
 
 
 def _translate_turns(turns):
