@@ -37,6 +37,13 @@ Living development log (spec §42). Branch `feat/asr-v2` off `development`. No p
   never-shared token placed by the user directly in the box `.env` (all 4 gated licenses
   accepted). Rotate it after validation too.
 
+## Pinned model revisions (validated on the box, 2026-12-23)
+- indic_core  `e083ab7dfeeddcb5c0b4a2d7df53f53e7b0f1537` (repo 9.78 GB; ~5 GB is the .nemo copy we skip)
+- indic_flex  `ecba9bac9013c0340fe814b336897ee51ed80be9` (9.78 GB, same .nemo skip)
+- pyannote community-1 `3533c8cf8e369892e6b79ff1bf80f7b0286a54ee` (0.03 GB) — pin when the V2 diarization adapter is built (Phase 4); V1 diarize.py untouched
+- ai4bharat/indictrans2-indic-en-1B `ac3daf0ecd37be3b6957764a9179ab2b07fa9d6a` (8.19 GB) — Phase 5 sidecar, access validated, NOT downloaded
+Engines now pin these by default (override `{NAME}_REVISION`) and skip `*.nemo` (override `{NAME}_DOWNLOAD_NEMO=1`). Core already cached on the box at the pinned revision → reused.
+
 ## Box findings (2026-12-23, hardware + pre-build review — nothing built/downloaded yet)
 - **Hardware:** RTX 5090, 32,607 MiB VRAM (~16 GB free with V1+ollama loaded), driver
   610.88 / CUDA 13.3, Ryzen 9 9950X3D 16c / 61.6 GB RAM (10.4 free), C: 528 GB / D: 654 GB

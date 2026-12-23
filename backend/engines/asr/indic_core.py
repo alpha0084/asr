@@ -27,11 +27,12 @@ _INDIC_LANGS = {"ml", "hi", "ta", "te", "kn", "bn", "mr", "gu", "pa", "or", "as"
 
 
 class _IndicTranscribeEngine(BaseASREngine):
-    def __init__(self, name: str, repo: str, supports_modes: bool):
+    def __init__(self, name: str, repo: str, supports_modes: bool, default_revision: str | None = None):
         super().__init__()
         self.name = name
         self._repo = repo
         self._supports_modes = supports_modes
+        self._default_revision = default_revision
         self._asr = None
         self._transcribe_long = None
         self._identify_long = None
@@ -43,10 +44,15 @@ class _IndicTranscribeEngine(BaseASREngine):
             raise RuntimeError(f"{self.name}: HF_TOKEN not set (gated repo {self._repo})")
         from huggingface_hub import HfApi, snapshot_download
         # Validate gated access first — a clean, cheap 401/403 here beats a half-finished
-        # multi-GB download. Pin a revision if configured (spec §5: pin verified revisions).
-        self._revision = os.getenv(f"{self.name.upper()}_REVISION", "").strip() or None
+        # multi-GB download. Pin the verified revision (spec §5); env overrides the default.
+        self._revision = os.getenv(f"{self.name.upper()}_REVISION", "").strip() or self._default_revision
         HfApi(token=token).model_info(self._repo, revision=self._revision)
-        model_dir = snapshot_download(self._repo, token=token, revision=self._revision)
+        # Skip the ~5 GB .nemo copy: the HF/custom-package path (IndicTranscribe + long_form)
+        # uses the safetensors weights, not the NeMo toolkit variant (we don't call load_nemo).
+        # Halves the download; override via {NAME}_DOWNLOAD_NEMO=1 if a NeMo path is ever needed.
+        ignore = None if os.getenv(f"{self.name.upper()}_DOWNLOAD_NEMO", "").strip() in {"1", "true"} else ["*.nemo"]
+        model_dir = snapshot_download(self._repo, token=token, revision=self._revision,
+                                      ignore_patterns=ignore)
         sys.path.insert(0, model_dir)
         from indic_transcribe import IndicTranscribe       # custom package in the snapshot
         from long_form import transcribe_long, identify_long
@@ -116,5 +122,10 @@ class _IndicTranscribeEngine(BaseASREngine):
         self._loaded = False
 
 
-register("indic_core", lambda: _IndicTranscribeEngine("indic_core", "bodhan-ai/indic-transcribe-core", supports_modes=False))
-register("indic_flex", lambda: _IndicTranscribeEngine("indic_flex", "bodhan-ai/indic-transcribe-flex", supports_modes=True))
+# Pinned to the revisions validated on the box (2026-12-23); override via {NAME}_REVISION.
+register("indic_core", lambda: _IndicTranscribeEngine(
+    "indic_core", "bodhan-ai/indic-transcribe-core", supports_modes=False,
+    default_revision="e083ab7dfeeddcb5c0b4a2d7df53f53e7b0f1537"))
+register("indic_flex", lambda: _IndicTranscribeEngine(
+    "indic_flex", "bodhan-ai/indic-transcribe-flex", supports_modes=True,
+    default_revision="ecba9bac9013c0340fe814b336897ee51ed80be9"))
