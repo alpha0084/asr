@@ -22,6 +22,13 @@ Living development log (spec §42). Branch `feat/asr-v2` off `development`. No p
 - Isolated packaging: `requirements-v2.txt`, `requirements-indictrans2.txt`, `deploy/Dockerfile.v2`, `deploy/Dockerfile.indictrans2`, `deploy/docker-compose.v2.yml`.
 - Benchmark harness: `benchmarks/asr_bench.py` (Experiment B).
 
+## Phases 3-8 authored (code-complete, pending GPU validation — benchmark run deferred by user)
+- **Phase 3/4/5** wired into `pipeline/runner_v2.py` (the V2 orchestrator): diarize-first → SpeechBrain LID profile → speaker-aware chunk → per-chunk route → quality-gated ASR (1 retry) → translation router → call-level roles → V1-compatible result + additive V2 fields.
+- **Phase 6:** `infrastructure/gpu_scheduler.py` (serialized VRAM-gated slot), `model_manager.py` (bounded ASR residency, LRU evict), `perf.py` (real per-stage ms + peak VRAM + RTF); `engines/asr/quality_validator.py` (8 unit tests, auto-catches wrong-script).
+- **Phase 7:** `pipeline/gemini_fallback.py` — local-first quality_fallback / explicit_override / disabled modes, permission + shared-quota gated, reasons logged, never silent; hooked into runner_v2 (off by default).
+- **Phase 8:** `pipeline/shadow.py` (compare-only, never touches live jobs/webhooks), `benchmarks/pipeline_bench.py` (V1-vs-V2 end-to-end), docs ASR_V2_ARCHITECTURE / DIARIZATION_STRATEGY / TRANSLATION_STRATEGY / GPU_MANAGEMENT / PRODUCTION_ROLLOUT / ROLLBACK_GUIDE / KNOWN_LIMITATIONS / MODEL_LICENSES / BENCHMARK_RESULTS(template).
+- Unit tests green: router, chunker, quality_validator. Nothing GPU-run end-to-end yet — that is the remaining validation (Phase-8 dev run → benchmark → shadow).
+
 ## Pending (needs the box + approvals)
 - **Hardware report** (read-only diagnostics prompt issued) to confirm prod GPU/CUDA/VRAM and set the Dockerfile base tag + residency.
 - **Model-download approval** (gated): build `app-v2`, validate gated access with the fresh HF_TOKEN, pull Core/Flex/SpeechBrain/pyannote weights, pin verified revisions.
