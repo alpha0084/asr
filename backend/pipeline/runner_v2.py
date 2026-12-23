@@ -26,6 +26,9 @@ STAGES = ["Ingesting", "Preprocessing", "Checking speech", "Diarizing",
           "Profiling language", "Chunking", "Transcribing", "Translating", "Assembling"]
 
 _lid = None   # SpeechBrain detector cached across calls
+# Rough per-engine load VRAM estimates (MB) for the gpu_slot free-VRAM gate; conservative.
+_VRAM_EST = {"indic_core": 4000, "indic_flex": 4000,
+             "whisper_large_v3": 4000, "whisper_turbo": 2500}
 
 
 def _get_lid():
@@ -57,12 +60,17 @@ def _transcribe_chunk(chunk_audio, seg_lang, duration_s):
     attempts = []
     best = None
     for name in candidates[:2]:                 # primary + one fallback (bounded retry)
-        eng = model_manager.get_asr(name)
-        if eng is None:
-            attempts.append({"engine": name, "status": "unavailable"})
-            continue
+        # Gate full model VRAM only when it isn't already resident; an already-loaded engine
+        # just needs a small inference working set. Load + inference both happen under the
+        # slot so they're serialized and the free-VRAM wait actually runs (protects prod).
+        newly = name not in model_manager.resident()
+        est = (_VRAM_EST.get(name, 4000) if newly else 400)
         try:
-            with gpu_slot(label=f"asr:{name}"):
+            with gpu_slot(est_vram_mb=est, label=f"asr:{name}"):
+                eng = model_manager.get_asr(name)
+                if eng is None:
+                    attempts.append({"engine": name, "status": "unavailable"})
+                    continue
                 res = eng.transcribe(chunk_audio, TranscribeOptions(language=seg_lang, task="transcribe"))
         except Exception as e:
             attempts.append({"engine": name, "status": f"error:{type(e).__name__}"})
@@ -163,7 +171,7 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         t["role"] = roles_map.get(t["speaker"], "UNKNOWN")
 
     stats = assemble.talk_stats(
-        [{"start": s["start"], "end": s["end"], "speaker": s["speakerId"]} for s in diar.segments],
+        [{"start": s["start"], "end": s["end"], "speaker": s["speaker"]} for s in diar.segments],
         duration)
 
     if _prev["name"]:

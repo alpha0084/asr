@@ -59,9 +59,23 @@ Engines now pin these by default (override `{NAME}_REVISION`) and skip `*.nemo` 
   won't install on torch 2.7.1; box V1 already runs 2.8.0). Dockerfile.v2 updated.
 - **SpeechBrain 1.1.2 resolves with transformers 5.23.0** — NO separate env needed for LID
   (supersedes the earlier `<5.0` concern in MODEL_COMPATIBILITY §4).
-- **Dataset integrity:** all 56 calls have English `ref_en` + speaker turns; **no native
-  Malayalam reference** → native WER/CER not computable, only the translation (chrF/BLEU)
-  comparison. Audio resolves with ft-data mounted at /data (464 min total).
+- **Dataset integrity (CORRECTED):** 52 of 56 calls DO have native Malayalam references
+  (inside each call's turns — initially missed). Native WER/CER IS computable for those 52;
+  references are imperfect (CER spread 9-112% → some incomplete/mismatched). A separate
+  dataset copy with `ref_native` lives at `D:\project\asr-v2-data` (47 clean / 5 flagged);
+  original unchanged. Audio resolves with ft-data mounted at /data (464 min total).
+
+## Production incidents during V2 setup (2026-12-23) — both mitigated, V1 never restarted
+- **~4 min tunnel outage:** V2 weight downloads saturated the uplink shared with cloudflared,
+  dropping `asr.cnits.co` connections (recovered 41s after stop). Mitigation: throttle +
+  off-peak downloads, stop on first tunnel error. (A pyannote-pin requirements change also
+  forces a full uncached rebuild that re-downloads everything → the box now adds new code to
+  the existing image offline instead.)
+- **~1 min Ollama stall:** a V2 translation request hit PRODUCTION's Ollama; the V2 ctx
+  (8192) differed from prod's (16384), forcing a model reload, and with no output cap the
+  generation ran long. Mitigation: dedicated `ollama-v2` container + `num_predict=2500` cap +
+  request timeout. Confirmed fixed — V2 translations now run on ollama-v2 with no prod impact.
+- Off-peak window: prod Ollama busy ~05:00-14:00 UTC, near-idle after 15:00 UTC.
 - **Contamination:** the 56 calls were used in earlier *eval/model-selection* (translate_eval)
   → treat as a DEV set, not held-out test. The Nov-20 LoRA (`model-v1`) trained on 100 clips
   from 7 OTHER calls — no text overlap with these 56. Core/Whisper are zero-shot here.

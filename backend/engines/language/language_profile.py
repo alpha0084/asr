@@ -23,13 +23,13 @@ def _slice(waveform, start_s, end_s):
 
 def build_recording_profile(detector: BaseLanguageDetector, waveform, speech_intervals,
                             diar_segments=None) -> LanguageProfile:
-    """speech_intervals: [(start,end)] from VAD. Samples up to _MAX_SAMPLES windows
-    spread across speech, votes the primary, lists all detected. Optional diar_segments
-    [{start,end,speaker}] adds per-speaker languages."""
+    """speech_intervals: [(start,end)] from VAD/diarization. Samples up to _MAX_SAMPLES
+    fixed-length (>=_WINDOW_S) windows spread across speech, votes the primary, lists all
+    detected. Optional diar_segments [{start,end,speaker}] adds per-speaker languages."""
     picks = _spread_windows(speech_intervals, _MAX_SAMPLES)
     votes: Counter[str] = Counter()
     for (s, e) in picks:
-        r = detector.detect(_slice(waveform, s, min(e, s + _WINDOW_S)))
+        r = detector.detect(_slice(waveform, s, e))   # _spread_windows guarantees a real window
         if r.code != UNKNOWN:
             votes[r.code] += 1
     detected = [c for c, _ in votes.most_common()]
@@ -61,37 +61,44 @@ def _speaker_profile(detector, waveform, diar_segments) -> dict[str, list[str]]:
 
 def segment_language(detector, chunk_audio, *, profile: LanguageProfile | None = None,
                      speaker: str | None = None) -> LanguageResult:
-    """Per-chunk code with context fallback: a confident LID wins; otherwise inherit the
-    speaker's dominant language, then the recording primary, then UNKNOWN."""
+    """Per-chunk code with context fallback. A confident chunk LID wins ONLY if it agrees
+    with what the whole call/speaker actually showed — a lone chunk claiming Telugu/Swahili
+    on a Malayalam call (observed: spurious 90%+ hits) is rejected in favour of the
+    speaker's, then the recording's, dominant language. Prevents routing a chunk to an
+    engine for a language the call never contained."""
     dur = len(chunk_audio) / _SR
+    spk_langs = (profile.speaker_languages.get(speaker) if (profile and speaker) else None) or []
     if dur >= _MIN_SEG_S:
         r = detector.detect(chunk_audio)
         if r.code != UNKNOWN:
-            return r
-    # fallback chain
-    if profile and speaker and profile.speaker_languages.get(speaker):
-        return LanguageResult(code=profile.speaker_languages[speaker][0], source="context")
+            seen = set(spk_langs) | set(profile.detected if profile else [])
+            if not seen or r.code in seen:
+                return r
+            # confident but out-of-profile -> treat as a misdetection, fall through to context
+    if spk_langs:
+        return LanguageResult(code=spk_langs[0], source="context")
     if profile and profile.primary != UNKNOWN:
         return LanguageResult(code=profile.primary, source="context")
     return LanguageResult(code=UNKNOWN, source="unknown")
 
 
 def _spread_windows(intervals, n):
-    """Pick up to n windows spread across the speech timeline (not just the start)."""
-    if not intervals:
-        return []
-    merged = sorted(intervals)
-    total = sum(e - s for s, e in merged)
-    if total <= 0:
-        return merged[:n]
-    step = total / n
-    out, acc, target = [], 0.0, step / 2
-    i = 0
-    for s, e in merged:
-        length = e - s
-        while target <= acc + length and len(out) < n:
-            out.append((s + (target - acc), e))
-            target += step
-        acc += length
-        i += 1
-    return out or merged[:n]
+    """Pick up to n fixed-length (_WINDOW_S) windows spread across the speech timeline.
+    Only intervals long enough to hold a real window are used; each returned (start,end)
+    is a genuine >= min(_WINDOW_S, interval) slice — never a millisecond sliver (which
+    crashed SpeechBrain). If no interval is long enough, use the single longest one."""
+    usable = sorted(((s, e) for s, e in intervals if (e - s) >= 1.0), key=lambda x: x[0])
+    if not usable:
+        longest = max(intervals, key=lambda x: x[1] - x[0], default=None)
+        return [longest] if longest and (longest[1] - longest[0]) >= 0.5 else []
+    if len(usable) <= n:
+        picks = usable
+    else:
+        stride = len(usable) / n
+        picks = [usable[min(len(usable) - 1, int(i * stride))] for i in range(n)]
+    out = []
+    for s, e in picks:
+        end = min(e, s + _WINDOW_S)
+        if end - s >= 0.5:
+            out.append((s, end))
+    return out

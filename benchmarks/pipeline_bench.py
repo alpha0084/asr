@@ -45,8 +45,14 @@ def run_v2(ds, translate):
             rows.append({"id": e["id"], "error": f"{type(ex).__name__}: {str(ex)[:120]}"})
             continue
         secs = round(time.time() - t0, 1)
+        turns = res.get("turns", [])
         row = {"id": e["id"], "elapsed_s": secs, "language": res.get("language"),
-               "n_turns": len(res.get("turns", [])),
+               "n_turns": len(turns),
+               "roles": res.get("roles", {}),
+               "role_assignment_source": res.get("role_assignment_source"),
+               "quality_warning_turns": sum(1 for t in turns if t.get("quality_warnings")),
+               "quality_warnings": sorted({w for t in turns for w in t.get("quality_warnings", [])}),
+               "model_attempts": res.get("model_attempts", []),
                "performance": res.get("performance", {}),
                "gemini": res.get("gemini_decision", {})}
         if translate and e.get("ref_en"):

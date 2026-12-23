@@ -13,6 +13,10 @@ data/
 # Eval harness — keep refs (ground truth), ignore generated output
 eval/out/
 
+# Benchmark + V2 outputs — generated transcripts (customer content), never commit
+benchmarks/out/
+deploy/out_v2/
+
 # Secrets
 .env
 .DS_Store

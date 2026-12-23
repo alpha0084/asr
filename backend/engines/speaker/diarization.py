@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 @dataclass
 class DiarResult:
     speakers: list[str]
-    segments: list[dict]                       # [{speakerId, start, end}]
+    segments: list[dict]                       # [{speaker, start, end}] (internal key)
     overlapping_speech: list[dict] = field(default_factory=list)  # [{start, end, speakers:[...]}]
 
 
@@ -38,6 +38,8 @@ def diarize(waveform, sr, num_speakers=None) -> DiarResult:
     from ...pipeline.diarize import diarize as _v1_diarize   # reuse the working pyannote call
     segs = _v1_diarize(waveform, sr, num_speakers=num_speakers)   # [{start,end,speaker}] sorted
     speakers = sorted({s["speaker"] for s in segs})
-    out_segs = [{"speakerId": s["speaker"], "start": round(s["start"], 3), "end": round(s["end"], 3)}
+    # Keep the INTERNAL key "speaker" (what chunker/profile/talk_stats all expect) — the
+    # external spec's "speakerId" naming is applied only where the result is serialized.
+    out_segs = [{"speaker": s["speaker"], "start": round(s["start"], 3), "end": round(s["end"], 3)}
                 for s in segs]
     return DiarResult(speakers=speakers, segments=out_segs, overlapping_speech=_find_overlaps(segs))

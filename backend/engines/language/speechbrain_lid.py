@@ -36,6 +36,10 @@ class SpeechBrainLID(BaseLanguageDetector):
 
     def detect(self, audio) -> LanguageResult:
         import torch
+        # Too-short audio makes ECAPA's pooling crash — a sub-0.5s sliver isn't a reliable
+        # language sample anyway, so return UNKNOWN and let the caller use context.
+        if audio is None or len(audio) < int(0.5 * 16000):
+            return LanguageResult(code=UNKNOWN, source="unknown")
         sig = torch.as_tensor(audio).float().unsqueeze(0)       # (1, N)
         out_prob, score, index, text_lab = self._clf.classify_batch(sig)
         label = text_lab[0] if isinstance(text_lab, (list, tuple)) else str(text_lab)
