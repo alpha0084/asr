@@ -1,0 +1,48 @@
+# ASR V2 — isolated engine + benchmark stack. SEPARATE from docker-compose.yml so it
+# can be built/run without touching the live V1 app, postgres, or ollama containers.
+# It reuses the existing `ollama` service (V2 translation Option B = Qwen) over the
+# shared network; it does NOT publish any port and does NOT serve customer traffic.
+#
+#   docker compose -f deploy/docker-compose.v2.yml --project-name asr run --rm app-v2 \
+#       python -m benchmarks.asr_bench --data finetune/data/dataset.json \
+#       --engines whisper_turbo,whisper_large_v3,indic_core --lang ml
+#
+# Join the existing `asr` project network so `ollama` resolves. HF_TOKEN comes from the
+# box env / .env (never baked into the image).
+name: asr
+
+services:
+  app-v2:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.v2
+    env_file: ../.env            # HF_TOKEN, GEMINI_* etc. — gitignored, box-owned
+    environment:
+      OLLAMA_HOST: ollama:11434
+      ASR_PIPELINE_VERSION: v2
+      ASR_V2_ENABLED: "true"
+      GEMINI_ROUTING_MODE: disabled   # Phase-2 local ASR comparison must not hit cloud
+    volumes:
+      - appdata_v2:/app/data          # separate HF/model cache from V1's appdata
+    gpus: all
+    restart: "no"
+
+  # IndicTrans2 translation sidecar — isolated transformers 4.38.2 env (Phase 5).
+  # Only built/started when benchmarking IndicTrans2 translation; not needed for ASR
+  # Experiment B. Exposes a thin local translate() endpoint consumed by app-v2.
+  indictrans2:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.indictrans2
+    env_file: ../.env
+    environment:
+      INDICTRANS2_PORT: "8732"
+    volumes:
+      - appdata_it2:/app/data
+    gpus: all
+    restart: "no"
+    profiles: ["translation-bench"]   # off unless explicitly enabled
+
+volumes:
+  appdata_v2:
+  appdata_it2:

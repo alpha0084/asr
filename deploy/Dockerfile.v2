@@ -1,0 +1,34 @@
+# ASR V2 engine container — ISOLATED from deploy/Dockerfile (the live V1 app).
+# Rebuilding this must never touch the running production image.
+#
+# Base: a CUDA PyTorch image so torch/torchaudio match the box GPU. The exact tag MUST
+# match the box driver/CUDA — confirm from the hardware report before building. The dev
+# box is an RTX 5090 (Blackwell / sm_120) which needs the cu128 build, as the finetune
+# image already uses. Do NOT pip-install torch (it comes from this base).
+ARG BASE=pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime
+FROM ${BASE}
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg curl ca-certificates git && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY requirements-v2.txt .
+RUN pip install --no-cache-dir -r requirements-v2.txt
+
+# HF + model caches on a mounted volume so gated weights persist across rebuilds.
+ENV HF_HOME=/app/data/hf \
+    XDG_CACHE_HOME=/app/data/cache \
+    HF_HUB_DISABLE_XET=1 \
+    ASR_PIPELINE_VERSION=v2 \
+    ASR_V2_ENABLED=true \
+    ASR_BACKEND=cuda \
+    GEMINI_ROUTING_MODE=disabled
+
+COPY backend/ ./backend/
+COPY benchmarks/ ./benchmarks/
+COPY finetune/ ./finetune/
+
+# This image is for V2 engine inference + benchmarking; it does NOT serve the public API
+# in Phase 2 (the live V1 app keeps doing that). Default to an idle shell; the box runs
+# `python -m benchmarks.asr_bench ...` or (later) a V2 worker explicitly.
+CMD ["sleep", "infinity"]

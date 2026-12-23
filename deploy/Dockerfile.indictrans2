@@ -1,0 +1,18 @@
+# IndicTrans2 translation sidecar — isolated transformers 4.38.2 (Phase 5 only).
+# Separate from Dockerfile.v2 precisely because IndicTrans2 breaks on transformers >=4.51
+# and 5.x, which the V2 engine image uses for Indic-Transcribe Core.
+ARG BASE=pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime
+FROM ${BASE}
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg ca-certificates git && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY requirements-indictrans2.txt .
+RUN pip install --no-cache-dir -r requirements-indictrans2.txt
+
+ENV HF_HOME=/app/data/hf XDG_CACHE_HOME=/app/data/cache HF_HUB_DISABLE_XET=1
+COPY backend/engines/translation/ ./backend/engines/translation/
+
+# A thin FastAPI app (added in Phase 5) exposes POST /translate consumed by app-v2.
+CMD ["sleep", "infinity"]

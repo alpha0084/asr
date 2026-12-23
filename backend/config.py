@@ -140,3 +140,26 @@ GEMINI_LIVE_ROUTING_ENABLED = os.getenv("GEMINI_LIVE_ROUTING_ENABLED", "false").
 # 429/503 each cost an extra real request our counter doesn't see) — this margin
 # covers that, on top of the live-routing path no longer retrying at all.
 GEMINI_DAILY_BUDGET = int(os.getenv("GEMINI_DAILY_BUDGET", "400"))
+
+# --- ASR V2 (language-aware multi-engine pipeline) ---
+# All additive and OFF by default: V1 stays the production path until V2 is benchmarked
+# and explicitly rolled out. Flipping these never mutates V1 behavior.
+#   v1 = current single-Whisper pipeline (runner.transcribe_only)
+#   v2 = diarize-first + LID + ASR router + translation router (backend/engines/*)
+ASR_PIPELINE_VERSION = os.getenv("ASR_PIPELINE_VERSION", "v1").strip().lower()
+ASR_V2_ENABLED = os.getenv("ASR_V2_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+# Shadow mode: run V2 alongside V1 for comparison WITHOUT replacing the V1 result or
+# firing duplicate customer webhooks (spec §40 step 3). Off by default.
+ASR_SHADOW_MODE = os.getenv("ASR_SHADOW_MODE", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+# V2 denoising defaults OFF (spec §8: telephony denoise can remove speech info; prove it
+# helps before enabling). V1's AUDIO_CLEANUP above is unchanged. Benchmark raw vs denoised.
+ASR_V2_AUDIO_CLEANUP = os.getenv("ASR_V2_AUDIO_CLEANUP", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+# Gemini routing mode (spec §26). V1 production stays legacy_capacity_first until V2
+# validated. For Phase-2 ASR benchmarking, set GEMINI_ROUTING_MODE=disabled so cloud
+# routing can't interfere with local ASR comparisons.
+#   disabled | legacy_capacity_first | quality_fallback | explicit_override
+GEMINI_ROUTING_MODE = os.getenv("GEMINI_ROUTING_MODE", "legacy_capacity_first").strip().lower()
+# Require per-tenant cloud-processing permission before any Gemini upload (spec §26).
+GEMINI_REQUIRE_CLOUD_PERMISSION = os.getenv("GEMINI_REQUIRE_CLOUD_PERMISSION", "true").strip().lower() in {"1", "true", "yes", "on"}
