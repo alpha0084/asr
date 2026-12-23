@@ -15,8 +15,8 @@ from __future__ import annotations
 
 import os
 
-from ... import settings
 from ...config import WHISPER_NUM_WORKERS
+from .. import _env
 from .base import ASRResult, ASRSegment, BaseASREngine, EngineCapabilities, TranscribeOptions
 from .registry import register
 
@@ -41,7 +41,7 @@ class FasterWhisperEngine(BaseASREngine):
         # Honor the configured backend: cuda on the box, cpu otherwise. We do NOT
         # silently fall back cuda->cpu here (V1 does); the registry treats a cuda
         # load failure as engine-unavailable so routing/GPU scheduling stays explicit.
-        backend = settings.asr_backend().lower()
+        backend = _env.asr_backend()
         self._device = "cuda" if backend == "cuda" else "cpu"
         compute_type = (os.getenv("WHISPER_COMPUTE_TYPE", "").strip()
                         or ("float16" if self._device == "cuda" else "int8"))

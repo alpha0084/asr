@@ -16,9 +16,9 @@ DEFAULT_TRANSLATION_ROUTES: dict[str, str] = {
     "_default": "ollama_qwen",
 }
 
+# Lazy: translators load on first use (translate() self-loads), so importing this module
+# doesn't require the ollama client/package unless translation actually runs.
 _TRANSLATORS = {"ollama_qwen": OllamaTranslator()}
-for _t in _TRANSLATORS.values():
-    _t.load()
 
 
 def translate_items(items: list[TranslationItem], tgt_lang: str = "en",

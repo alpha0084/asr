@@ -1,24 +1,27 @@
 # ASR V2 engine container — ISOLATED from the live V1 app image (requirements-server.txt).
 # Rebuilding/benchmarking V2 must never perturb the running production container's deps.
 #
-# torch/torchaudio come from the CUDA base image (see deploy/Dockerfile.v2); do NOT pip
-# them here — the build must match the box's driver/CUDA (pending the hardware report).
+# torch/torchaudio come from the CUDA base image (deploy/Dockerfile.v2 = pytorch 2.8.0 /
+# cu128, confirmed on the box); do NOT pip them here.
 #
-# transformers: Indic-Transcribe Core/Flex run via trust_remote_code and need a modern
-# (5.x-era) transformers; their exact pin is gated/unverified — confirm on first box load
-# and pin here then. faster-whisper does NOT import transformers (safe either way);
-# pyannote uses transformers only as an unused optional extra.
+# Versions pinned to the set the box confirmed working together on this GPU
+# (transformers 5.23.0 / huggingface_hub 2.8.0 / faster-whisper 1.2.1 / ctranslate2 4.9.4 /
+# speechbrain 1.1.2). faster-whisper does NOT import transformers (safe either way);
+# pyannote uses transformers only as an unused optional extra; speechbrain 1.1.2 resolves
+# cleanly with transformers 5.23.0 (no separate LID env needed).
 #
 # IndicTrans2 is NOT here — it needs transformers 4.38.2 and runs in its own sidecar
-# (requirements-indictrans2.txt). Keeping it out avoids the hard tf5-vs-tf4 conflict.
+# (requirements-indictrans2.txt), avoiding the hard tf5-vs-tf4 conflict.
 
-faster-whisper            # CTranslate2 Whisper (turbo + large-v3); no transformers at runtime
-transformers              # for Indic-Transcribe Core/Flex trust_remote_code (pin after box verify)
-sentencepiece             # Core/Flex tokenizer
-soundfile                 # chunk wav IO
-huggingface-hub           # snapshot_download + gated access validation
-pyannote.audio            # diarization community-1 (already used by V1)
-speechbrain               # VoxLingua107 LID (install needs a build allowing the box transformers)
-sacrebleu>=2.4            # chrF/BLEU scoring (reuse the finetune eval metric)
-jiwer>=3.0                # WER/CER scoring
-psycopg[binary]           # if the V2 service also serves jobs later
+transformers==5.23.0
+huggingface-hub==2.8.0
+faster-whisper==1.2.1
+ctranslate2==4.9.4
+speechbrain==1.1.2
+pyannote.audio            # 4.x (needs torch>=2.8); pin exact version after the build passes
+sentencepiece
+soundfile
+ollama                    # V2 translator calls the Ollama client directly (no DB/settings)
+python-dotenv             # backend.config loads .env at import; required or the bench crashes
+sacrebleu>=2.4            # chrF/BLEU (reuse finetune eval metric)
+jiwer>=3.0                # WER/CER

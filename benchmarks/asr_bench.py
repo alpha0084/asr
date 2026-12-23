@@ -179,25 +179,25 @@ def write_reports(results):
     (OUT / "experiment_b.json").write_text(json.dumps(results, ensure_ascii=False, indent=2))
     with open(OUT / "experiment_b.csv", "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["engine", "mode", "available", "lang", "cold_load_s", "engine_vram_mb",
+        w.writerow(["engine", "mode", "available", "lang", "cold_load_s", "vram_load_footprint_mb",
                     "warm_p50", "warm_p95", "empty", "failed", "repetitive", "chrf", "bleu"])
         for r in results:
             t, lat = r.get("translation", {}), r.get("latency", {})
             w.writerow([r["engine"], r["mode"], r.get("available"), r.get("lang"),
-                        r.get("cold_load_seconds"), r.get("engine_vram_mb"),
+                        r.get("cold_load_seconds"), r.get("vram_load_footprint_mb"),
                         lat.get("warm_p50"), lat.get("warm_p95"),
                         r.get("rates", {}).get("empty"), r.get("rates", {}).get("failed"),
                         r.get("rates", {}).get("repetitive"), t.get("chrf"), t.get("bleu")])
     lines = ["# Experiment B — ASR comparison (controlled)\n",
              f"Decoding `{DECODING}` · engines sequential · Gemini/fallback/retry OFF\n",
-             "| engine | mode | chrF | BLEU | empty | failed | repet | cold s | warm p50 | VRAM MB |",
+             "| engine | mode | chrF | BLEU | empty | failed | repet | cold s | warm p50 | VRAM load MB |",
              "|---|---|---|---|---|---|---|---|---|---|"]
     for r in results:
         t, lat = r.get("translation", {}), r.get("latency", {})
         lines.append(f"| {r['engine']} | {r['mode']} | {t.get('chrf','-')} | {t.get('bleu','-')} | "
                      f"{r.get('rates',{}).get('empty','-')} | {r.get('rates',{}).get('failed','-')} | "
                      f"{r.get('rates',{}).get('repetitive','-')} | {r.get('cold_load_seconds','-')} | "
-                     f"{lat.get('warm_p50','-')} | {r.get('engine_vram_mb','-')} |")
+                     f"{lat.get('warm_p50','-')} | {r.get('vram_load_footprint_mb','-')} |")
     (OUT / "experiment_b.md").write_text("\n".join(lines) + "\n")
 
 
@@ -228,18 +228,18 @@ def main():
         eng = registry.get(name)
         cold = round(time.time() - t0, 2)
         after_vram = _nvsmi_used_mb()
-        engine_vram = (after_vram - base_vram) if (after_vram and base_vram) else None
+        vram_load = (after_vram - base_vram) if (after_vram and base_vram) else None
         if eng is None:
             print(f"\n=== {name}: UNAVAILABLE (load failed) ===", flush=True)
             results.append({"engine": name, "mode": "-", "available": False,
                             "error": "load failed / unavailable", "cold_load_seconds": cold})
             continue
-        print(f"\n=== {name} loaded in {cold}s, ~{engine_vram}MB VRAM ===", flush=True)
+        print(f"\n=== {name} loaded in {cold}s, ~{vram_load}MB load footprint ===", flush=True)
         for mode in modes:
             print(f"  -- mode={mode} --", flush=True)
             r = transcribe_pass(eng, name, ds, mode, args.forced_lang)
             r["cold_load_seconds"] = cold
-            r["engine_vram_mb"] = engine_vram
+            r["vram_load_footprint_mb"] = vram_load
             results.append(r)
             results_by_engine[f"{name}__{mode}"] = r
             print(f"     rates={r['rates']} warm_p50={r['latency']['warm_p50']}", flush=True)
