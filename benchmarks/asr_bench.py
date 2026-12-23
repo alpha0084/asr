@@ -1,7 +1,7 @@
 """Phase-2 Experiment B — controlled ASR engine comparison (spec §8-§13).
 
 Isolates the ASR variable: every engine runs transcribe-only on IDENTICAL audio with
-IDENTICAL preprocessing (denoise OFF), NO router, NO fallback, NO retry, Gemini OFF.
+IDENTICAL preprocessing (denoise OFF), NO router, NO fallback, NO retry. Fully self-hosted.
 Two result sections, kept separate (spec §10):
 
   NATIVE ASR  : engine native transcript vs a NATIVE-language reference (WER/CER) —
@@ -232,7 +232,7 @@ def write_reports(results):
                         r.get("rates", {}).get("empty"), r.get("rates", {}).get("failed"),
                         r.get("rates", {}).get("repetitive"), t.get("chrf"), t.get("bleu")])
     lines = ["# Experiment B — ASR comparison (controlled)\n",
-             f"Decoding `{DECODING}` · engines sequential · Gemini/fallback/retry OFF\n",
+             f"Decoding `{DECODING}` · engines sequential · self-hosted, fallback/retry OFF\n",
              "| engine | mode | chrF | BLEU | empty | failed | repet | cold s | warm p50 | VRAM load MB |",
              "|---|---|---|---|---|---|---|---|---|---|"]
     for r in results:

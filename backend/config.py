@@ -156,10 +156,6 @@ ASR_SHADOW_MODE = os.getenv("ASR_SHADOW_MODE", "false").strip().lower() in {"1",
 # helps before enabling). V1's AUDIO_CLEANUP above is unchanged. Benchmark raw vs denoised.
 ASR_V2_AUDIO_CLEANUP = os.getenv("ASR_V2_AUDIO_CLEANUP", "false").strip().lower() in {"1", "true", "yes", "on"}
 
-# Gemini routing mode (spec §26). V1 production stays legacy_capacity_first until V2
-# validated. For Phase-2 ASR benchmarking, set GEMINI_ROUTING_MODE=disabled so cloud
-# routing can't interfere with local ASR comparisons.
-#   disabled | legacy_capacity_first | quality_fallback | explicit_override
-GEMINI_ROUTING_MODE = os.getenv("GEMINI_ROUTING_MODE", "legacy_capacity_first").strip().lower()
-# Require per-tenant cloud-processing permission before any Gemini upload (spec §26).
-GEMINI_REQUIRE_CLOUD_PERMISSION = os.getenv("GEMINI_REQUIRE_CLOUD_PERMISSION", "true").strip().lower() in {"1", "true", "yes", "on"}
+# NOTE: V2 is fully self-hosted — it has NO Gemini/cloud path. The V1 Gemini settings above
+# (GEMINI_API_KEY / GEMINI_LIVE_ROUTING_ENABLED / GEMINI_DAILY_BUDGET) belong to the live V1
+# service only and are intentionally left untouched. No V2-specific Gemini config exists.

@@ -21,8 +21,8 @@ services:
       OLLAMA_HOST: ollama-v2:11434    # V2's OWN ollama, NOT production's (reload-stall fix)
       ASR_PIPELINE_VERSION: v2
       ASR_V2_ENABLED: "true"
-      GEMINI_ROUTING_MODE: disabled   # Phase-2 local ASR comparison must not hit cloud
       DIARIZE_DEVICE: cuda            # pyannote on GPU (CPU took ~20s/45s); V2 container only
+      # (no GEMINI_* — V2 is fully self-hosted, no cloud path)
     volumes:
       - appdata_v2:/app/data          # HF/model cache, separate from V1's appdata
       - ${FT_DATA:-/d/project/ft-data}:/data:ro   # dataset.json + call audio (read-only)

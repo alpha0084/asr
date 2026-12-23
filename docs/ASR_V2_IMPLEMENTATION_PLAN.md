@@ -43,8 +43,11 @@ flowchart TD
     ROLE --> ASM[Conversation assembly + overlap-aware talk-stats]
     ASM --> DB[(Persist — additive schema)]
     DB --> WH[Existing webhook contract]
-    DB -.unresolved quality + tenant permission.-> GEM[Gemini quality-fallback]
 ```
+
+> **UPDATE (final decision): V2 is fully self-hosted — the Gemini quality-fallback was
+> removed entirely (not flag-disabled). No V2 path sends audio/transcripts to any paid API.
+> Local failures are handled by the per-chunk fallback walk + quality validator only.**
 
 Difference from V1: diarization-first (not after ASR), an **independent LID** feeding a **language-aware router** (not Whisper's own guess), **speaker-aware chunking**, a **quality-validate/retry** loop, and a **translation router** (not mandatory Qwen). Pyannote community-1, the Postgres queue, the webhook/response contracts, and summary/analytics are **kept as-is**.
 
@@ -76,7 +79,7 @@ Keep `backend/pipeline/*`. Add `backend/engines/{asr,language,speaker,translatio
 4. **Phase 4 — diarization-first + chunker.** `SpeakerAwareChunker`, overlap handling, timestamp-source tracking. Benchmark speaker-first vs hybrid.
 5. **Phase 5 — translation router + role resolver.** Decide A/B/C from §2 on evidence; call-level `SpeakerRoleResolver`.
 6. **Phase 6 — quality validator, retries, GPU scheduler, observability.**
-7. **Phase 7 — Gemini quality-fallback** (modes: disabled / legacy_capacity_first / quality_fallback / explicit_override) + cloud-permission check. Don't change live routing until approved.
+7. **Phase 7 — ~~Gemini quality-fallback~~ REMOVED.** Final decision: V2 is fully self-hosted, no paid-API path. The Gemini fallback module was deleted; local failures rely on the per-chunk fallback walk + quality validator. (V1's own Gemini is untouched.)
 8. **Phase 8 — benchmark V1 vs V2, shadow, canary, rollout.**
 
 ---
@@ -110,7 +113,7 @@ Keeping Core + Whisper(s) + pyannote + LID + Qwen co-resident is **plausible on 
 
 ## 7. Decisions needed before Phase 2
 1. Translation strategy start point — **A/B/C** (§2); recommendation B.
-2. Routing target — replace Whisper, or Core-primary with Whisper fallback, or keep Gemini-first? (spec §19 table is candidates, not validated).
+2. Routing target — replace Whisper, or Core-primary with Whisper fallback? All self-hosted; no Gemini. (routing table is candidates, decided by benchmarks).
 3. Confirm production hardware (may differ from the 5090 dev box).
 4. Rotate + provision a single HF token with all four gated licenses accepted.
 5. Denoise default — flip `AUDIO_CLEANUP` to off and benchmark, or keep (spec §8 says off-by-default + benchmark).

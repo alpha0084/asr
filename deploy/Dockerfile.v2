@@ -20,8 +20,7 @@ ENV HF_HOME=/app/data/hf \
     HF_HUB_DISABLE_XET=1 \
     ASR_PIPELINE_VERSION=v2 \
     ASR_V2_ENABLED=true \
-    ASR_BACKEND=cuda \
-    GEMINI_ROUTING_MODE=disabled
+    ASR_BACKEND=cuda
 
 # CTranslate2 (faster-whisper) dlopens libcublas.so.12 / libcudnn by bare name; the torch
 # CUDA wheels ship them under these nvidia/* folders. Without this on LD_LIBRARY_PATH,

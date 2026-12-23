@@ -9,7 +9,7 @@ engine numbers / the recorded V1 production results instead.
 
     python -m benchmarks.pipeline_bench --data /data/dataset.json --v2-only --translate
 
-Writes benchmarks/out/pipeline_bench.{json,md}. Gemini stays OFF (GEMINI_ROUTING_MODE=disabled).
+Writes benchmarks/out/pipeline_bench.{json,md}. V2 is fully self-hosted (no cloud path).
 """
 from __future__ import annotations
 
@@ -53,8 +53,7 @@ def run_v2(ds, translate):
                "quality_warning_turns": sum(1 for t in turns if t.get("quality_warnings")),
                "quality_warnings": sorted({w for t in turns for w in t.get("quality_warnings", [])}),
                "model_attempts": res.get("model_attempts", []),
-               "performance": res.get("performance", {}),
-               "gemini": res.get("gemini_decision", {})}
+               "performance": res.get("performance", {})}
         if translate and e.get("ref_en"):
             hyp = res.get("full_text_translated", "")
             row["chrf"] = round(sacrebleu.sentence_chrf(hyp, [e["ref_en"]]).score, 1)

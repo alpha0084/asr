@@ -88,8 +88,7 @@ def _transcribe_chunk(chunk_audio, seg_lang, duration_s):
 
 
 def transcribe_only_v2(src, language=None, speakers=None, target_language="English",
-                       on_stage=None, on_progress=None, work_id=None,
-                       tenant_allows_cloud=False) -> dict:
+                       on_stage=None, on_progress=None, work_id=None) -> dict:
     import numpy as np  # noqa: F401  (ensures numpy present; preprocess returns ndarray)
 
     from ..infrastructure.perf import Perf
@@ -203,18 +202,10 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
                    "stage_timings": timings, "target_language": target_language},
     }
 
-    # Local-first Gemini fallback (spec §26): escalate ONLY if local quality is insufficient
-    # AND the tenant permits cloud AND quota remains. Off unless GEMINI_ROUTING_MODE opts in.
-    from .gemini_fallback import escalate, should_escalate
-    esc, reason = should_escalate(result, tenant_allows_cloud=tenant_allows_cloud)
-    result["gemini_decision"] = {"escalated": esc, "reason": reason}
-    if esc:
-        g = escalate(src, duration)
-        if g is not None:
-            g["pipeline_version"] = "v2+gemini"
-            g["gemini_decision"] = {"escalated": True, "reason": reason}
-            return g
-        result["gemini_decision"]["reason"] = reason + "+gemini_unavailable"
+    # V2 is fully self-hosted: NO cloud/Gemini escalation path exists. Local failures are
+    # handled by the per-chunk fallback walk + quality validator above (recorded in
+    # model_attempts); a chunk with no usable transcript returns empty text + warnings
+    # rather than ever leaving the box.
     return result
 
 

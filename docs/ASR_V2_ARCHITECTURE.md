@@ -21,11 +21,12 @@ flowchart TD
   L --> M[translation router — Qwen default, windowed]
   M --> N[call-level role resolver — one LLM call]
   N --> O[talk-stats + perf]
-  O --> P{gemini_fallback: quality_fallback mode + permission + quota?}
-  P -->|yes & insufficient| Q[Gemini escalation]
-  P -->|no| R[V1-compatible result + V2 fields]
-  Q --> R
+  O --> R[V1-compatible result + V2 fields]
 ```
+
+**Fully self-hosted — no cloud/Gemini path.** Local failures are handled entirely by the
+per-chunk fallback walk + quality validator (stage 8); a chunk with no usable transcript
+returns empty text + warnings, never leaving the box.
 
 ## Components (file → role)
 - `engines/asr/base.py` — `BaseASREngine`/`ASRResult`/`EngineCapabilities`/`TranscribeOptions`.
@@ -39,7 +40,7 @@ flowchart TD
 - `engines/speaker/role_resolver.py` — call-level Agent/Customer/IVR/UNKNOWN (one LLM call).
 - `engines/translation/*` — abstraction + Qwen default (windowed) + IndicTrans2/Whisper-translate stubs + router.
 - `infrastructure/{gpu_scheduler,model_manager,perf}.py` — serialized VRAM-gated GPU slot, bounded residency, per-stage metrics.
-- `pipeline/runner_v2.py` — the orchestrator; `pipeline/shadow.py` — compare-only runner; `pipeline/gemini_fallback.py` — local-first escalation.
+- `pipeline/runner_v2.py` — the orchestrator; `pipeline/shadow.py` — compare-only runner. (No Gemini module — V2 is self-hosted.)
 
 ## Result contract
-V1-compatible keys (so API/webhook/admin need no change) + additive: `pipeline_version`, `language_profile`, `speakers`, `overlapping_speech`, per-turn `language/asr_engine/timestamp_source/quality_warnings/has_overlap`, `model_attempts`, `performance`, `gemini_decision`.
+V1-compatible keys (so API/webhook/admin need no change) + additive: `pipeline_version`, `language_profile`, `speakers`, `overlapping_speech`, per-turn `language/asr_engine/timestamp_source/quality_warnings/has_overlap`, `model_attempts`, `performance`. (No `gemini_decision` — removed with the cloud path.)

@@ -7,7 +7,7 @@ Living development log (spec §42). Branch `feat/asr-v2` off `development`. No p
 - **ASR = language-aware multi-model**: Indic-Transcribe Core primary for supported Indic langs, Whisper (turbo for English, large-v3 for Arabic/unknown/fallback). Independent SpeechBrain LID decides routing.
 - **Isolation**: V2 engines run in a **separate container** (`deploy/Dockerfile.v2` + `docker-compose.v2.yml`), never the live V1 image. IndicTrans2 gets its own tf-4.38.2 sidecar.
 - **Benchmarking**: reuse+extend the finetune eval (chrF/BLEU) with WER/CER via the V2 registry (`benchmarks/asr_bench.py`).
-- **Gemini**: keep V1 capacity-first live; V2 target is quality-fallback; **disabled during Phase-2 benchmarking**.
+- **Gemini**: FINAL DECISION — V2 is fully self-hosted, Gemini REMOVED from V2 entirely (module deleted, no cloud path, no V2 Gemini config/env). V1's own Gemini is untouched.
 - **Denoise**: OFF by default in V2 (`ASR_V2_AUDIO_CLEANUP=false`); V1 unchanged; benchmark raw vs denoised.
 - **Safety**: no silent cuda→CPU fallback (registry marks engine unavailable); turbo refuses translate; HF token from env only, never source/log/commit.
 
@@ -18,14 +18,14 @@ Living development log (spec §42). Branch `feat/asr-v2` off `development`. No p
 - Independent LID: `engines/language/{base,speechbrain_lid,language_profile}.py`.
 - Speaker-aware chunker: `pipeline/speaker_chunker.py`.
 - Translation abstraction: `engines/translation/{base,ollama_translator,router}.py` + stubs `indictrans2.py`, `whisper_translate.py`.
-- Config flags: `ASR_PIPELINE_VERSION`, `ASR_V2_ENABLED`, `ASR_SHADOW_MODE`, `ASR_V2_AUDIO_CLEANUP`, `GEMINI_ROUTING_MODE`, `GEMINI_REQUIRE_CLOUD_PERMISSION`.
+- Config flags: `ASR_PIPELINE_VERSION`, `ASR_V2_ENABLED`, `ASR_SHADOW_MODE`, `ASR_V2_AUDIO_CLEANUP`. (The two V2 Gemini vars were removed when Gemini was dropped from V2.)
 - Isolated packaging: `requirements-v2.txt`, `requirements-indictrans2.txt`, `deploy/Dockerfile.v2`, `deploy/Dockerfile.indictrans2`, `deploy/docker-compose.v2.yml`.
 - Benchmark harness: `benchmarks/asr_bench.py` (Experiment B).
 
 ## Phases 3-8 authored (code-complete, pending GPU validation — benchmark run deferred by user)
 - **Phase 3/4/5** wired into `pipeline/runner_v2.py` (the V2 orchestrator): diarize-first → SpeechBrain LID profile → speaker-aware chunk → per-chunk route → quality-gated ASR (1 retry) → translation router → call-level roles → V1-compatible result + additive V2 fields.
 - **Phase 6:** `infrastructure/gpu_scheduler.py` (serialized VRAM-gated slot), `model_manager.py` (bounded ASR residency, LRU evict), `perf.py` (real per-stage ms + peak VRAM + RTF); `engines/asr/quality_validator.py` (8 unit tests, auto-catches wrong-script).
-- **Phase 7:** `pipeline/gemini_fallback.py` — local-first quality_fallback / explicit_override / disabled modes, permission + shared-quota gated, reasons logged, never silent; hooked into runner_v2 (off by default).
+- **Phase 7:** REMOVED — V2 is fully self-hosted. `pipeline/gemini_fallback.py` deleted; the runner_v2 escalation hook, `tenant_allows_cloud` param, `gemini_decision` field, and the two V2 Gemini config/env/compose entries are all gone. No V2 path reaches any paid API. (V1 Gemini untouched.)
 - **Phase 8:** `pipeline/shadow.py` (compare-only, never touches live jobs/webhooks), `benchmarks/pipeline_bench.py` (V1-vs-V2 end-to-end), docs ASR_V2_ARCHITECTURE / DIARIZATION_STRATEGY / TRANSLATION_STRATEGY / GPU_MANAGEMENT / PRODUCTION_ROLLOUT / ROLLBACK_GUIDE / KNOWN_LIMITATIONS / MODEL_LICENSES / BENCHMARK_RESULTS(template).
 - Unit tests green: router, chunker, quality_validator. Nothing GPU-run end-to-end yet — that is the remaining validation (Phase-8 dev run → benchmark → shadow).
 
@@ -39,7 +39,7 @@ Living development log (spec §42). Branch `feat/asr-v2` off `development`. No p
 ## Blockers / open items
 - Core/Flex tf5 runtime status unverified (gated) — first box load decides.
 - SpeechBrain telephony/8 kHz LID accuracy unverified — eval before it drives routing.
-- Gemini endpoint shape (`v1beta/interactions`) needs a live smoke test.
+- (Gemini endpoint smoke test is no longer a V2 concern — V2 has no Gemini path; it remains only a V1 matter.)
 - HF token: BOTH tokens shared so far were exposed in chat. Phase-2 blocked on a THIRD,
   never-shared token placed by the user directly in the box `.env` (all 4 gated licenses
   accepted). Rotate it after validation too.
