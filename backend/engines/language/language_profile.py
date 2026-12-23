@@ -32,13 +32,35 @@ def build_recording_profile(detector: BaseLanguageDetector, waveform, speech_int
         r = detector.detect(_slice(waveform, s, e))   # _spread_windows guarantees a real window
         if r.code != UNKNOWN:
             votes[r.code] += 1
-    detected = [c for c, _ in votes.most_common()]
-    primary = detected[0] if detected else UNKNOWN
+    total = sum(votes.values())
+    primary = votes.most_common(1)[0][0] if votes else UNKNOWN
+    # ACCEPTED = languages we trust enough to route a chunk to. The primary always counts;
+    # English always counts (these calls genuinely code-mix English); any OTHER language
+    # must win >=2 samples AND >=25% share — one spurious early guess (e.g. a speaker
+    # mislabeled Telugu) no longer opens the gate. Everything else routes to the call's
+    # dominant language.
+    accepted = set()
+    if primary != UNKNOWN:
+        accepted.add(primary)
+    accepted.add("en")
+    for lang, c in votes.items():
+        if c >= 2 and total and (c / total) >= 0.25:
+            accepted.add(lang)
     spk_langs: dict[str, list[str]] = {}
     if diar_segments:
         spk_langs = _speaker_profile(detector, waveform, diar_segments)
+    # drop per-speaker languages that didn't clear the call-level bar (kills the Telugu leak)
+    spk_langs = {s: [l for l in langs if l in accepted] for s, langs in spk_langs.items()}
+    detected = sorted(accepted)
+    # multilingual = more than one genuinely-present language. English only counts toward
+    # "multilingual" if it actually earned a real vote share (not the free-pass we give it
+    # for routing), so an all-Malayalam call isn't mislabeled multilingual.
+    real = {l for l in accepted if l != "en"}
+    if total and votes.get("en", 0) / total >= 0.25:
+        real.add("en")
+    multilingual = len(real) > 1
     return LanguageProfile(primary=primary, detected=detected,
-                           is_multilingual=len(detected) > 1, speaker_languages=spk_langs)
+                           is_multilingual=multilingual, speaker_languages=spk_langs)
 
 
 def _speaker_profile(detector, waveform, diar_segments) -> dict[str, list[str]]:

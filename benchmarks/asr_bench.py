@@ -52,11 +52,18 @@ def _to_wav_array(src):
     return np.frombuffer(raw, dtype=np.float32)
 
 
+_ZW = {"‌", "‍"}   # ZWNJ / ZWJ — invisible joiners; present in refs, not real word diffs
+
+
+def _strip_zw(s):
+    return "".join(ch for ch in (s or "") if ch not in _ZW)
+
+
 def _norm(s):
-    # Strip punctuation + collapse whitespace, but PRESERVE Malayalam letters AND combining
-    # vowel signs (category Mn) — a \w+ tokenizer drops the vowel signs and corrupts Indic
-    # words, inflating WER. Keep everything that isn't a Unicode punctuation char.
-    s = (s or "").lower()
+    # Strip punctuation + zero-width joiners + collapse whitespace, but PRESERVE Malayalam
+    # letters AND combining vowel signs (category Mn) — a \w+ tokenizer drops the vowel
+    # signs and corrupts Indic words, inflating WER.
+    s = _strip_zw((s or "").lower())
     kept = "".join(" " if unicodedata.category(ch).startswith("P") else ch for ch in s)
     return " ".join(kept.split())
 
@@ -85,6 +92,7 @@ def _nvsmi_used_mb():
 
 def _wer_cer(ref, hyp):
     from jiwer import cer, process_words
+    ref, hyp = _strip_zw(ref), _strip_zw(hyp)   # drop invisible joiners from BOTH sides (neutral)
     pw = process_words(ref, hyp)
     return {"wer": round(pw.wer * 100, 2), "sub": pw.substitutions, "del": pw.deletions,
             "ins": pw.insertions, "cer": round(cer(ref, hyp) * 100, 2)}
@@ -145,6 +153,36 @@ def transcribe_pass(eng, name, ds, mode, forced_lang):
             "latency": _latency_stats(latencies),
             "rates": {"n": len(ds), "empty": empty, "failed": failed, "repetitive": repetitive},
             "per_call": per_call}
+
+
+def _native_ref(e):
+    return e.get("ref_native") or e.get("native") or e.get("ref_ml")
+
+
+def reference_ceiling(ds, results):
+    """Translate the NATIVE references through the SAME Qwen path -> English, scored vs
+    ref_en. This is the ceiling: the best chrF/BLEU a PERFECT transcript could earn given
+    Qwen's translation. An engine's translation chrF is only meaningful relative to this —
+    it separates 'ASR was wrong' from 'Qwen read the script imperfectly' (box's caution)."""
+    import sacrebleu
+    from backend.engines.translation.base import TranslationItem
+    from backend.engines.translation.router import translate_items
+    items, ids = [], []
+    for e in ds:
+        nref = _native_ref(e)
+        if nref and e.get("ref_en"):
+            items.append(TranslationItem(i=len(items), text=nref, src_lang="ml"))
+            ids.append(e["id"])
+    if not items:
+        return
+    trans = translate_items(items, tgt_lang="en")
+    hyps = [t.text for t in trans]
+    refs = [next(e["ref_en"] for e in ds if e["id"] == i) for i in ids]
+    results.append({"engine": "REFERENCE_CEILING", "mode": "ref->qwen->en", "available": True,
+                    "translation": {"engine": "ollama_qwen",
+                                    "chrf": round(sacrebleu.corpus_chrf(hyps, [refs]).score, 1),
+                                    "bleu": round(sacrebleu.corpus_bleu(hyps, [refs]).score, 1),
+                                    "n": len(hyps)}})
 
 
 def score_translation(results_by_engine, ds):
@@ -214,6 +252,8 @@ def main():
     ap.add_argument("--forced-lang", default="ml")
     ap.add_argument("--ids", default="")
     ap.add_argument("--translate", action="store_true")
+    ap.add_argument("--ref-ceiling", action="store_true",
+                    help="also translate the native references through Qwen for the ceiling score")
     args = ap.parse_args()
 
     engines = [e.strip() for e in args.engines.split(",") if e.strip()]
@@ -257,6 +297,9 @@ def main():
     if args.translate:
         print("\n=== translation section (held-constant Qwen, windowed) ===", flush=True)
         score_translation(results_by_engine, ds)
+        if args.ref_ceiling:
+            print("=== reference ceiling (native refs -> Qwen -> en) ===", flush=True)
+            reference_ceiling(ds, results)
 
     write_reports(results)
     print(f"\nreports -> {OUT}/experiment_b.{{json,csv,md}}", flush=True)
