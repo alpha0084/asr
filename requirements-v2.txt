@@ -18,7 +18,7 @@ huggingface-hub==2.8.0
 faster-whisper==1.2.1
 ctranslate2==4.9.4
 speechbrain==1.1.2
-pyannote.audio            # 4.x (needs torch>=2.8); pin exact version after the build passes
+pyannote.audio==4.2.0     # box-resolved with torch 2.8.0; pip check clean
 sentencepiece
 soundfile
 ollama                    # V2 translator calls the Ollama client directly (no DB/settings)
