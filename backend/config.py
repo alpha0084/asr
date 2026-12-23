@@ -124,19 +124,9 @@ DATA_DIR.mkdir(exist_ok=True)
 DOWNLOAD_DIR = DATA_DIR / "_downloads"
 DB_PATH = str(DATA_DIR / "tasks.db")   # legacy SQLite (kept for reference/migration)
 
-# --- Gemini draft page (/gemini-draft) ---
-# Manual escape hatch for the data provider: upload/URL a call recording, get back a
-# bilingual-verbatim draft transcript (Malayalam + English) to correct in the Call
-# Transcriber tool. Fully separate from the Tasks API / job queue — no GPU, no worker
-# pool involvement, just one outbound call to Gemini per submission.
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-# Single shared password gating that one page (HTTP Basic) — intentionally NOT the
-# admin login, so handing it to the data provider doesn't also hand out admin access.
-GEMINI_DRAFT_PASSWORD = os.getenv("GEMINI_DRAFT_PASSWORD", "").strip()
-GEMINI_DRAFT_DIR = DATA_DIR / "_gemini_drafts"
-GEMINI_DRAFT_DIR.mkdir(exist_ok=True)
 
-# --- Gemini LIVE routing (real calls, not the manual draft page) ---
+# --- Gemini LIVE routing (real calls) ---
 # Tries Gemini first on real incoming calls (any language, auto-detected — no upfront
 # language routing needed); falls back to the existing Whisper+diarization pipeline the
 # moment the shared daily budget is used up OR Gemini errors for any reason. Off by
