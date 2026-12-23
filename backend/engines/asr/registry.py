@@ -77,3 +77,16 @@ def reset_failed(name: str | None = None) -> None:
         _failed.clear()
     else:
         _failed.pop(name, None)
+
+
+def evict(name: str) -> None:
+    """Unload AND drop the cached instance so the next get() builds+loads fresh. Needed
+    for sequential benchmarking: without this, a get() after unload() returns the cached
+    but now-unloaded instance (its weights are gone), which silently breaks subsequent
+    runs. Pair unload with evict whenever you intend to reload later."""
+    eng = _instances.pop(name, None)
+    if eng is not None:
+        try:
+            eng.unload()
+        except Exception:
+            pass

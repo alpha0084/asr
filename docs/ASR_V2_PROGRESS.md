@@ -33,4 +33,31 @@ Living development log (spec §42). Branch `feat/asr-v2` off `development`. No p
 - Core/Flex tf5 runtime status unverified (gated) — first box load decides.
 - SpeechBrain telephony/8 kHz LID accuracy unverified — eval before it drives routing.
 - Gemini endpoint shape (`v1beta/interactions`) needs a live smoke test.
-- Fresh HF_TOKEN provided (box env); **rotate after Phase-2 validation** (exposed in chat).
+- HF token: BOTH tokens shared so far were exposed in chat. Phase-2 blocked on a THIRD,
+  never-shared token placed by the user directly in the box `.env` (all 4 gated licenses
+  accepted). Rotate it after validation too.
+
+## Box findings (2026-12-23, hardware + pre-build review — nothing built/downloaded yet)
+- **Hardware:** RTX 5090, 32,607 MiB VRAM (~16 GB free with V1+ollama loaded), driver
+  610.88 / CUDA 13.3, Ryzen 9 9950X3D 16c / 61.6 GB RAM (10.4 free), C: 528 GB / D: 654 GB
+  free, Docker 29.9.2 with working GPU passthrough. Ollama qwen2.5:7b holds 5.6 GB on GPU.
+- **Base image corrected → `pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime`** (pyannote 4
+  won't install on torch 2.7.1; box V1 already runs 2.8.0). Dockerfile.v2 updated.
+- **SpeechBrain 1.1.2 resolves with transformers 5.23.0** — NO separate env needed for LID
+  (supersedes the earlier `<5.0` concern in MODEL_COMPATIBILITY §4).
+- **Dataset integrity:** all 56 calls have English `ref_en` + speaker turns; **no native
+  Malayalam reference** → native WER/CER not computable, only the translation (chrF/BLEU)
+  comparison. Audio resolves with ft-data mounted at /data (464 min total).
+- **Contamination:** the 56 calls were used in earlier *eval/model-selection* (translate_eval)
+  → treat as a DEV set, not held-out test. The Nov-20 LoRA (`model-v1`) trained on 100 clips
+  from 7 OTHER calls — no text overlap with these 56. Core/Whisper are zero-shot here.
+- **Early Core check (throwaway container, cached weights e083ab7):** 2×~28 s clips → Malayalam
+  script on GPU, ~3 s each, 14-15 s load, ~2.5 GB peak VRAM. (Not app-v2; indicative only.)
+- **Packaging fixes applied:** requirements-v2.txt / requirements-indictrans2.txt committed
+  (were missing from the pushed tree); Dockerfile.v2 no longer COPYs finetune/ (dataset
+  mounted at runtime); compose.v2 isolated to project `asr-v2`, mounts ft-data→/data, joins
+  the external ollama network.
+- **Harness bugs fixed (this commit):** (1) auto-mode dead-instance — engines now load once,
+  run all modes, then unload+`registry.evict`; (2) translation ctx overflow — Qwen translator
+  windows text (≤60 words) + char-budgeted batches; (3) VRAM now read via nvidia-smi delta
+  (captures CTranslate2); (4) Core auto-LID passed a path to identify_long — now passes audio.

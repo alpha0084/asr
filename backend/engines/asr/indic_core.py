@@ -68,10 +68,13 @@ class _IndicTranscribeEngine(BaseASREngine):
         sf.write(str(tmp), audio, 16000)
         try:
             if lang is None:
-                # let the model's own LID decide (we still prefer the external LID upstream)
+                # let the model's own LID decide (we still prefer the external LID upstream).
+                # identify_long expects AUDIO DATA (a tensor), not a path — passing a path
+                # silently yields no language. transcribe_long below DOES take the path.
                 detected = None
                 try:
-                    detected = self._identify_long(self._asr, str(tmp))
+                    import torch
+                    detected = self._identify_long(self._asr, torch.from_numpy(audio).float())
                 except Exception as e:
                     warnings.append(f"{self.name}: identify_long failed ({type(e).__name__})")
                 lang = detected

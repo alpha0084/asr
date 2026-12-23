@@ -1,0 +1,12 @@
+# IndicTrans2 translation SIDECAR — isolated transformers 4.x environment.
+# Separate container/process from the V2 engine image (which runs transformers 5.x for
+# Indic-Transcribe Core). CONFIRMED: IndicTrans2's trust_remote_code breaks on
+# transformers >=4.51 and 5.x; 4.38.2 is documented-working (IndicTransToolkit issue #29).
+# torch from the CUDA base image — do NOT pip torch here.
+transformers==4.38.2
+IndicTransToolkit          # IndicProcessor pre/post-processing (required)
+sentencepiece
+soundfile
+# A thin FastAPI endpoint exposes translate(items) to the V2 container over local RPC.
+fastapi
+uvicorn[standard]

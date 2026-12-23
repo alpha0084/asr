@@ -1,11 +1,10 @@
 # ASR V2 engine container — ISOLATED from deploy/Dockerfile (the live V1 app).
 # Rebuilding this must never touch the running production image.
 #
-# Base: a CUDA PyTorch image so torch/torchaudio match the box GPU. The exact tag MUST
-# match the box driver/CUDA — confirm from the hardware report before building. The dev
-# box is an RTX 5090 (Blackwell / sm_120) which needs the cu128 build, as the finetune
-# image already uses. Do NOT pip-install torch (it comes from this base).
-ARG BASE=pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime
+# Base: a CUDA PyTorch image so torch/torchaudio match the box GPU. torch 2.8.0 / cu128
+# is confirmed working on the box (driver 610.88 / CUDA 13.3, RTX 5090 Blackwell), and
+# pyannote.audio 4 requires torch>=2.8 (2.7.1 fails to install it). Do NOT pip torch.
+ARG BASE=pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime
 FROM ${BASE}
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -26,7 +25,9 @@ ENV HF_HOME=/app/data/hf \
 
 COPY backend/ ./backend/
 COPY benchmarks/ ./benchmarks/
-COPY finetune/ ./finetune/
+# NOTE: finetune/ is NOT copied — it lives on a different branch. The benchmark dataset +
+# audio are MOUNTED at runtime (see docker-compose.v2.yml: ft-data -> /data), and the bench
+# is run with --data /data/dataset.json. This keeps the image branch-independent.
 
 # This image is for V2 engine inference + benchmarking; it does NOT serve the public API
 # in Phase 2 (the live V1 app keeps doing that). Default to an idle shell; the box runs
