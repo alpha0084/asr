@@ -42,7 +42,7 @@ OUT.mkdir(parents=True, exist_ok=True)
 
 DECODING = {"beam_size": 5, "word_timestamps": True, "vad_filter": True,
             "denoise": False, "task": "transcribe"}
-_WORD = re.compile(r"\w+", re.UNICODE)
+import unicodedata
 
 
 def _to_wav_array(src):
@@ -53,7 +53,12 @@ def _to_wav_array(src):
 
 
 def _norm(s):
-    return " ".join(_WORD.findall((s or "").lower()))
+    # Strip punctuation + collapse whitespace, but PRESERVE Malayalam letters AND combining
+    # vowel signs (category Mn) — a \w+ tokenizer drops the vowel signs and corrupts Indic
+    # words, inflating WER. Keep everything that isn't a Unicode punctuation char.
+    s = (s or "").lower()
+    kept = "".join(" " if unicodedata.category(ch).startswith("P") else ch for ch in s)
+    return " ".join(kept.split())
 
 
 def _repetitive(text):
