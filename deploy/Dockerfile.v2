@@ -23,6 +23,12 @@ ENV HF_HOME=/app/data/hf \
     ASR_BACKEND=cuda \
     GEMINI_ROUTING_MODE=disabled
 
+# CTranslate2 (faster-whisper) dlopens libcublas.so.12 / libcudnn by bare name; the torch
+# CUDA wheels ship them under these nvidia/* folders. Without this on LD_LIBRARY_PATH,
+# Whisper crashes at inference ("libcublas.so.12 not found") — confirmed on the box.
+# Mirrors the V1 image's baked path. /opt/conda/lib keeps the base image's own libs too.
+ENV LD_LIBRARY_PATH=/opt/conda/lib/python3.11/site-packages/nvidia/cublas/lib:/opt/conda/lib/python3.11/site-packages/nvidia/cudnn/lib:/opt/conda/lib
+
 COPY backend/ ./backend/
 COPY benchmarks/ ./benchmarks/
 # NOTE: finetune/ is NOT copied — it lives on a different branch. The benchmark dataset +

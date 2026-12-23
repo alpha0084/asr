@@ -11,6 +11,7 @@ A missing window yields "" WITH a warning (never a silent fake). Native text is 
 from __future__ import annotations
 
 import json
+import os
 
 from .. import _env
 from .base import BaseTranslator, TranslationItem, TranslationOut
@@ -18,6 +19,11 @@ from .base import BaseTranslator, TranslationItem, TranslationOut
 MAX_WORDS = 60
 CHAR_BUDGET = 3000          # per-prompt input cap; box-measured safe against the 8192 ctx
 MAX_WINDOWS_PER_BATCH = 20
+# Cap output so a runaway/looping generation can't pin the GPU indefinitely (a live test
+# with no cap stalled the shared Ollama ~60s). A translation batch can't legitimately need
+# more than this; a batch that hits the cap or the timeout is recorded as a FAILURE.
+NUM_PREDICT = int(os.getenv("OLLAMA_NUM_PREDICT", "2500"))
+REQUEST_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "120"))
 _SYSTEM = ("You are a professional translator. Translate faithfully and naturally, "
            "preserving meaning, names, numbers and tone. Return only valid JSON.")
 
@@ -48,15 +54,17 @@ class OllamaTranslator(BaseTranslator):
 
     def load(self) -> None:
         import ollama
-        # explicit host so V2 reaches the shared ollama service (no settings/DB lookup)
-        self._client = ollama.Client(host=f"http://{_env.ollama_host()}")
+        # explicit host so V2 reaches its OWN dedicated ollama (OLLAMA_HOST=ollama-v2),
+        # never production's — a shared instance caused a model-reload stall. timeout
+        # bounds a hung request.
+        self._client = ollama.Client(host=f"http://{_env.ollama_host()}", timeout=REQUEST_TIMEOUT)
 
     def _chat_json(self, prompt: str) -> dict:
         resp = self._client.chat(
             model=self._model, format="json",
             messages=[{"role": "system", "content": _SYSTEM},
                       {"role": "user", "content": prompt}],
-            options={"temperature": 0.2, "num_ctx": 8192})
+            options={"temperature": 0.2, "num_ctx": 8192, "num_predict": NUM_PREDICT})
         return json.loads(_strip_fences(resp["message"]["content"]))
 
     def translate(self, items: list[TranslationItem], tgt_lang: str = "en") -> list[TranslationOut]:

@@ -18,13 +18,31 @@ services:
       dockerfile: deploy/Dockerfile.v2
     env_file: ../.env                 # HF_TOKEN etc. — never baked into the image
     environment:
-      OLLAMA_HOST: ollama:11434
+      OLLAMA_HOST: ollama-v2:11434    # V2's OWN ollama, NOT production's (reload-stall fix)
       ASR_PIPELINE_VERSION: v2
       ASR_V2_ENABLED: "true"
       GEMINI_ROUTING_MODE: disabled   # Phase-2 local ASR comparison must not hit cloud
     volumes:
       - appdata_v2:/app/data          # HF/model cache, separate from V1's appdata
       - ${FT_DATA:-/d/project/ft-data}:/data:ro   # dataset.json + call audio (read-only)
+      - ./out_v2:/app/benchmarks/out  # persist benchmark results outside the container
+    networks: [ollamanet]
+    depends_on: [ollama-v2]
+    gpus: all
+    restart: "no"
+
+  # Dedicated V2 Ollama — isolates translation from production's ollama so a V2 request
+  # can never trigger a model reload / block the live queue (root cause of the ~60s stall).
+  # Seed its model volume ONCE from production's, locally (NO network pull):
+  #   docker run --rm -v asr_ollama:/src:ro -v asr-v2_ollama_v2:/dst alpine \
+  #     sh -c 'cp -a /src/. /dst/'
+  # (confirm the real prod volume name via `docker volume ls | grep ollama`.)
+  ollama-v2:
+    image: ollama/ollama:latest
+    environment:
+      OLLAMA_KEEP_ALIVE: 10m
+    volumes:
+      - ollama_v2:/root/.ollama       # own writable copy of the models (seeded locally)
     networks: [ollamanet]
     gpus: all
     restart: "no"
@@ -53,3 +71,4 @@ networks:
 volumes:
   appdata_v2:
   appdata_it2:
+  ollama_v2:        # V2's own ollama model store (seeded locally from prod, no network)
