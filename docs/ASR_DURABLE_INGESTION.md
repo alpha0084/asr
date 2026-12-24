@@ -13,6 +13,23 @@ Capture the audio to durable local storage **at acceptance**, before the URL can
 from the local file. Acquisition is a distinct queue stage that is **not** blocked by the
 maintenance pause, so recordings keep being preserved while transcription is paused.
 
+## Executable flow — ASYNCHRONOUS durable ingestion (review §1)
+This is **asynchronous durable ingestion**: the API returns before the audio is on disk.
+```
+1. public API receives {recording URL, params}
+2. create_job(): parse URL expiry, pick tenant → db.enqueue_recording(..., ingest_status='queued')
+3. API returns the job id (HTTP 202)                     ← BEFORE download; audio NOT yet durable
+4. a DEDICATED ingestion worker claims it (expiry-first), downloads via recording_store.acquire
+5. on success: file fsync'd+atomically published → set_ingest_result('done', local_path, sha256)
+                                                          ← recording is now DURABLY RECOVERABLE
+6. a transcription worker claims it (requires ingest_status='done'); transcribes from the local file
+```
+**Honesty note:** the job row existing at step 3 does **not** mean the recording is durable — that
+only holds from step 5. The window 3→5 is the residual exposure (bounded by ingestion-pool
+throughput + expiry-first ordering). A permanent acquisition failure sets `status='error'` with an
+`ingest_error` reason AND emits the existing **"error" webhook**, so callers learn via the normal
+status + webhook contract. Audio is never silently discarded.
+
 ## Lifecycle (`recordings.ingest_status`)
 ```
 accept (flag on, URL) → ingest_status='queued'
@@ -38,10 +55,30 @@ legacy/lazy row (flag off) → ingest_status NULL → claimed+downloaded at proc
   ssrf_rejected, too_many_redirects, `url_expired` (fails fast, zero attempts if already expired).
 - **No silent discard**: every failure ends as a visible `error` with a reason code.
 
-## Storage
-`RECORDING_STORE_DIR = data/recordings/<tenant>/` (per-tenant subdir isolation). Tenant derived
-from the submitting api-key id, sanitized to a safe dirname. Retention target
-`INGEST_RETENTION_DAYS=14` (a reaper to enforce it + storage-capacity accounting = open P2 items).
+## Storage, capacity, retention (review §3/§4/§8)
+`RECORDING_STORE_DIR = /app/data/recordings/<tenant>/`. Tenant = sanitized api-key id (alnum/-/_).
+**Persistence (§8):** `data/` is the Docker named volume `appdata` in `deploy/docker-compose.yml`
+(`appdata:/app/data`), so acquired audio survives container restarts — the same durable volume V1
+already uses for downloads. File ownership/backup remain deployment-level concerns.
+**Capacity admission (§3):** the ingestion loop checks `storage_status()` before claiming; under a
+free-disk-reserve (`INGEST_MIN_FREE_DISK_BYTES`, keeps room for one worst-case download per worker)
+or explicit `INGEST_MAX_STORAGE_BYTES` cap, it backs off and leaves rows durably `queued` — never a
+silent drop; surfaced via logs + `GET /admin/api/ingest/storage`. Partial downloads live as `.part`
+files, cleaned on failure and swept by the reaper.
+**Retention (§4):** configurable `INGEST_RETENTION_DAYS` (default 14, override per reap call).
+`recording_store.reap(dry_run=)` deletes audio only for terminal, aged-out recordings (safety-boundary
+query excludes pending/running/recoverable), plus orphan files and stale partials; dry-run + stats;
+exposed at `POST /admin/api/ingest/reap`. Not auto-scheduled yet (manual/triggered — a daily timer is
+a small follow-up once capacity numbers are in).
+
+## Retry lifecycle across restarts (review §7)
+`ingest_attempts` is persisted and accumulated (`attempts0 + this-run attempts`). A single `acquire`
+call does the bounded full-jitter burst for momentary failures (e.g. the 40×502 seen in prod); if a
+restart interrupts acquisition, `requeue_running()` returns `ingest_status='running' → 'queued'` and
+a worker re-claims it, continuing from the persisted attempt count. Retry deadlines respect the URL's
+remaining TTL; permanent security rejections and expired URLs are never retried. **Not yet persisted:**
+an explicit *next-retry timestamp* for long-horizon spread across the 6 h window — current behavior is
+burst-then-terminal within one claim; a scheduled re-drive is a documented P2 enhancement.
 
 ## Observability
 `maintenance_status()` / `queue_counts()` now report `ingest_queued`, `ingest_running`,

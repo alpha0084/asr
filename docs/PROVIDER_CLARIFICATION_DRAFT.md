@@ -1,6 +1,7 @@
-# Provider clarification — recording URL lifecycle (DRAFT, not sent)
+# Provider clarification — recording URL lifecycle (FINAL draft, ready to send)
 
-**Status:** DRAFT for the user's review. **Do not send without explicit authorization** (Decision 4).
+**Status:** FINAL — ready for the user to send. **Agent will NOT send it** (Decision 4/9). Copy the
+body below.
 Purpose: confirm the recording-delivery guarantees so we can finalize durable storage/retention.
 Our own measurements (14 days, 51,805 jobs) show signed URLs with a ~6 h validity and no
 re-sign path on our side — this note asks the provider to confirm/correct that and answer the

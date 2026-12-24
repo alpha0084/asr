@@ -68,6 +68,19 @@ ASR V2 is **code-complete and CPU-test-green**, but it is **not runtime-validate
 | Maintenance pause (durable, race-free) | CODE + **REAL-PG + SANDBOX-APP VERIFIED** | `db.py`/`jobs.py`/`admin_api.py`; Agent B 2026-12-24: 11-scenario pass **+ admin endpoints (200/401) + app&Postgres restart durability** |
 | 47 CPU tests | PASS (Mac, 2026-12-24) | `.venv` pytest: `47 passed` |
 
+## Durable ingestion — review-remediation round 2 (2026-12-24, commits c25fd8f/ef65b26/6462288)
+Addressed the implementation-review items: **§6 SSRF** now pins the connection to a validated public
+IP (closes TOCTOU/DNS-rebinding), ignores env proxies, blocks the metadata endpoint + IPv6 ULA,
+re-validates every redirect, and adds a whole-download wall-clock timeout; **§5 crash-consistency**
+fsyncs + atomically publishes before marking done, with a transcribe-time file-exists fallback;
+**§2 starvation** fixed via a DEDICATED ingestion thread pool (expiry-first ordering) separate from
+transcription; **§1 visibility** permanent ingest failures now emit the "error" webhook; **§3 storage**
+admission backpressure (free-disk reserve + optional cap) with `GET /admin/api/ingest/storage`;
+**§4 retention** reaper with dry-run + stats at `POST /admin/api/ingest/reap`; **§8** confirmed
+`data/` → durable `appdata` Docker volume; **§1** classified as asynchronous durable ingestion
+(durable from set_ingest_result('done'), not at HTTP 202). Tests: 16 offline primitive checks +
+real-HTTP e2e; real-PG scenarios now 17 (adds reaper). All 48 CPU tests pass.
+
 ## Durable ingestion (Strategy A) — progress 2026-12-24
 Approved for immediate parallel build. Implemented flag-gated (`V2_DURABLE_INGEST`, default off; V1/`4bec7dd` untouched) in three reviewable commits: `73bcaed` acquisition primitive (SSRF/redirect/size/timeout/checksum + transient-vs-permanent bounded-retry respecting URL TTL), `f831b8c` DB lifecycle + `claim_ingest` (pause-independent) + audio-ready transcribe gate + acceptance wiring + autoscaler, and the tests/docs commit. **Validated:** 12 offline unit checks + real-HTTP end-to-end on Mac. **Pending box:** real-PG DB scenarios 12–16; full flag-on run against the real provider. Design: `ASR_DURABLE_INGESTION.md`. Open: provider facts (`PROVIDER_CLARIFICATION_DRAFT.md`, awaiting send auth), retention reaper + capacity (P2), Decision-9 capacity measurements (box).
 
