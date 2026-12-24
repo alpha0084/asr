@@ -201,6 +201,14 @@ def test_v1_compatible_serialization():
     assert pub["roles"] == {"agent": "SPEAKER_00", "customer": "SPEAKER_01"}
 
 
+def test_registry_populated_by_importing_runner():
+    # regression: importing runner_v2 must populate the ASR registry via adapter registration
+    # side effects (the empty-registry bug that made every transcript come back empty).
+    from backend.engines.asr import registry
+    names = set(registry.available_names())
+    assert {"whisper_turbo", "whisper_large_v3", "indic_core", "indic_flex"} <= names, names
+
+
 def test_no_gemini_or_prod_ollama_invoked():
     # the whole V2 module graph must contain no gemini import and no prod-ollama default
     import backend.pipeline.runner_v2 as rv

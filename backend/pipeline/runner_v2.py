@@ -21,6 +21,11 @@ from ..config import (ASR_V2_AUDIO_CLEANUP, ASR_V2_AUDIO_CLEANUP_FILTERS, DATA_D
                       MIN_SPEECH_SECONDS, VAD_GATE_ENABLED)
 from . import assemble, ingest, preprocess, vad
 from .speaker_chunker import chunk_speakers
+# Import the ASR engine adapters for their REGISTRATION side effect: their module-level
+# register() calls populate the registry. Without this, runner_v2 (unlike asr_bench, which
+# imports them explicitly) left the registry EMPTY, so is_available()/get_asr() skipped every
+# engine and every chunk came back empty. Light imports — heavy deps load lazily in load().
+from ..engines.asr import indic_core, whisper_engine  # noqa: F401 (registration side effect)
 
 log = logging.getLogger(__name__)
 _SR = 16000
