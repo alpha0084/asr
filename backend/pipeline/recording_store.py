@@ -83,30 +83,51 @@ def _dir_bytes(root: Path) -> int:
     return total
 
 
+_store_cache = {"at": -1e9, "bytes": None}
+
+
+def _store_bytes_cached(root: Path) -> int:
+    """Store-size walk, cached for INGEST_STORE_WALK_CACHE_S so the per-claim admission check stays
+    cheap under load (the free-disk statvfs is already cheap; the recursive walk is not)."""
+    now = time.monotonic()
+    if _store_cache["bytes"] is None or now - _store_cache["at"] > config.INGEST_STORE_WALK_CACHE_S:
+        _store_cache["bytes"] = _dir_bytes(root)
+        _store_cache["at"] = now
+    return _store_cache["bytes"]
+
+
 def storage_status(root=None, *, count_store_bytes: bool = False) -> dict:
-    """Disk + capacity view for admission. `admit` is False under free-disk or cap pressure.
-    `count_store_bytes` walks the store (costlier) to enforce an explicit INGEST_MAX_STORAGE_BYTES
-    cap; the per-download free-disk reserve alone needs only a cheap statvfs."""
+    """Disk + capacity view for admission + observability. `admit` is False under free-disk or
+    budget pressure. `level` ∈ ok|warn|critical from the configured thresholds. `count_store_bytes`
+    uses the cached store walk to enforce the INGEST_MAX_STORAGE_BYTES budget."""
     root = Path(root or config.RECORDING_STORE_DIR)
-    # disk_usage needs an existing path — walk up to the nearest parent that exists.
-    probe = root
+    probe = root                                          # disk_usage needs an existing path
     while not probe.exists() and probe != probe.parent:
         probe = probe.parent
     du = shutil.disk_usage(str(probe))
     reserve = config.INGEST_MIN_FREE_DISK_BYTES
     per_download = config.INGEST_MAX_BYTES
+    cap = config.INGEST_MAX_STORAGE_BYTES
     admit, reason = True, ""
-    # keep room for one worst-case download AND the configured free-disk floor
-    if du.free - per_download < reserve:
+    if du.free - per_download < reserve:                  # room for one worst-case download + floor
         admit, reason = False, f"free {du.free} - {per_download} < reserve {reserve}"
     store_bytes = None
-    if count_store_bytes and config.INGEST_MAX_STORAGE_BYTES > 0:
-        store_bytes = _dir_bytes(root)
-        if store_bytes + per_download > config.INGEST_MAX_STORAGE_BYTES:
-            admit, reason = False, f"store {store_bytes} + {per_download} > cap {config.INGEST_MAX_STORAGE_BYTES}"
-    return {"admit": admit, "reason": reason, "disk_total": du.total, "disk_free": du.free,
-            "reserve": reserve, "store_cap": config.INGEST_MAX_STORAGE_BYTES,
-            "store_bytes": store_bytes, "per_download_max": per_download}
+    used_pct = None
+    if count_store_bytes and cap > 0:
+        store_bytes = _store_bytes_cached(root)
+        used_pct = round(store_bytes / cap * 100, 1)
+        if store_bytes + per_download > cap:
+            admit, reason = False, f"store {store_bytes} + {per_download} > budget {cap}"
+    level = "ok"
+    if used_pct is not None:
+        if used_pct >= config.INGEST_STORAGE_CRIT_PCT:
+            level = "critical"
+        elif used_pct >= config.INGEST_STORAGE_WARN_PCT:
+            level = "warn"
+    return {"admit": admit, "reason": reason, "level": level, "disk_total": du.total,
+            "disk_free": du.free, "reserve": reserve, "store_cap": cap, "store_bytes": store_bytes,
+            "store_used_pct": used_pct, "per_download_max": per_download,
+            "warn_pct": config.INGEST_STORAGE_WARN_PCT, "crit_pct": config.INGEST_STORAGE_CRIT_PCT}
 
 
 # ---------------------------------------------------------------- retention / cleanup

@@ -469,6 +469,11 @@ def ingest_reap(dry_run: bool = True, retention_days: int | None = None):
     return recording_store.reap(dry_run=dry_run, retention_days=retention_days)
 
 
+@router.get("/ingest/reap-last", dependencies=_ADMIN, summary="Last automatic-reap stats")
+def ingest_reap_last():
+    return db.get_setting("ingest_reap_last") or {"status": "no automatic reap has run"}
+
+
 @router.post("/webhooks/{eid}/redeliver", dependencies=_ADMIN, summary="Re-fire a webhook event")
 def redeliver(eid: str):
     if not webhooks.redeliver(eid):

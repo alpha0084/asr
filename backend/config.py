@@ -172,8 +172,9 @@ ASR_V2_AUDIO_CLEANUP_FILTERS = os.getenv(
 V2_DURABLE_INGEST = os.getenv("V2_DURABLE_INGEST", "false").strip().lower() in {"1", "true", "yes", "on"}
 # Durable store for acquired audio (separate from the lazy _downloads cache). Tenant-subdir'd.
 RECORDING_STORE_DIR = DATA_DIR / "recordings"
-# Acquisition limits (SSRF/DoS hardening). A telephony call rarely exceeds a few hundred MB.
-INGEST_MAX_BYTES = int(os.getenv("INGEST_MAX_BYTES", str(500 * 1024 * 1024)))   # 500 MB hard cap
+# Acquisition limits (SSRF/DoS hardening). Measured prod: max recording 8.0 MB, p95 0.67 MB —
+# a 50 MiB cap is generous headroom (subject to provider confirmation per the clarification email).
+INGEST_MAX_BYTES = int(os.getenv("INGEST_MAX_BYTES", str(50 * 1024 * 1024)))    # 50 MiB per download
 INGEST_CONNECT_TIMEOUT = float(os.getenv("INGEST_CONNECT_TIMEOUT", "10"))       # seconds
 INGEST_READ_TIMEOUT = float(os.getenv("INGEST_READ_TIMEOUT", "60"))             # per-socket-op
 INGEST_WALL_TIMEOUT = float(os.getenv("INGEST_WALL_TIMEOUT", "600"))            # whole-download cap (anti-slow-loris)
@@ -181,10 +182,14 @@ INGEST_MAX_REDIRECTS = int(os.getenv("INGEST_MAX_REDIRECTS", "3"))
 # Dedicated acquisition threads, separate from the transcription pool so ingestion is never
 # starved by long/queued transcriptions. Only spawned when V2_DURABLE_INGEST is on.
 INGEST_WORKERS = int(os.getenv("INGEST_WORKERS", "3"))
-# Storage admission: refuse to start a download that would breach the cap or the free-disk reserve.
-# 0 = no explicit cap (bounded only by the free-disk reserve). Set from measured host capacity.
-INGEST_MAX_STORAGE_BYTES = int(os.getenv("INGEST_MAX_STORAGE_BYTES", "0"))
-INGEST_MIN_FREE_DISK_BYTES = int(os.getenv("INGEST_MIN_FREE_DISK_BYTES", str(5 * 1024 * 1024 * 1024)))  # 5 GB floor
+# Storage admission: refuse to start a download that would breach the budget or the free-disk
+# reserve. Defaults from measured host capacity (269 GiB vol, V2 budget 50 GB; 14-day retention
+# estimate ~14-20 GB). 0 budget = bounded only by the free-disk reserve.
+INGEST_MAX_STORAGE_BYTES = int(os.getenv("INGEST_MAX_STORAGE_BYTES", str(50 * 1024 * 1024 * 1024)))   # 50 GB budget
+INGEST_MIN_FREE_DISK_BYTES = int(os.getenv("INGEST_MIN_FREE_DISK_BYTES", str(50 * 1024 * 1024 * 1024)))  # 50 GiB reserve
+INGEST_STORAGE_WARN_PCT = float(os.getenv("INGEST_STORAGE_WARN_PCT", "80"))     # observability
+INGEST_STORAGE_CRIT_PCT = float(os.getenv("INGEST_STORAGE_CRIT_PCT", "90"))
+INGEST_STORE_WALK_CACHE_S = float(os.getenv("INGEST_STORE_WALK_CACHE_S", "60")) # cache the store-size walk
 INGEST_MAX_RETRIES = int(os.getenv("INGEST_MAX_RETRIES", "5"))                  # transient only
 INGEST_BACKOFF_BASE = float(os.getenv("INGEST_BACKOFF_BASE", "2"))              # seconds, exponential
 INGEST_BACKOFF_CAP = float(os.getenv("INGEST_BACKOFF_CAP", "120"))             # per-attempt ceiling
@@ -195,7 +200,11 @@ INGEST_INCLAIM_RETRIES = int(os.getenv("INGEST_INCLAIM_RETRIES", "1"))          
 INGEST_INCLAIM_BACKOFF_CAP = float(os.getenv("INGEST_INCLAIM_BACKOFF_CAP", "3"))  # keep the thread brief
 INGEST_RETRY_MAX_INTERVAL = float(os.getenv("INGEST_RETRY_MAX_INTERVAL", "600"))  # DB reschedule cap (s)
 INGEST_UNKNOWN_DEADLINE_S = float(os.getenv("INGEST_UNKNOWN_DEADLINE_S", "3600"))  # when URL TTL unknown
-# Keep acquired audio this long after a job finishes; a reaper (future) enforces it.
+# Keep acquired audio this long after a job finishes; the reaper enforces it.
 INGEST_RETENTION_DAYS = int(os.getenv("INGEST_RETENTION_DAYS", "14"))
+# Automatic retention sweep: OFF by default (manual endpoint always available). When on, a single
+# owner (Postgres advisory lock) runs reap() every INGEST_REAP_INTERVAL_S; last stats are persisted.
+INGEST_REAP_ENABLED = os.getenv("INGEST_REAP_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+INGEST_REAP_INTERVAL_S = float(os.getenv("INGEST_REAP_INTERVAL_S", "86400"))    # daily
 # Allow acquisition from private/loopback hosts — ONLY for isolated tests. NEVER set in prod.
 INGEST_ALLOW_PRIVATE_HOSTS = os.getenv("INGEST_ALLOW_PRIVATE_HOSTS", "false").strip().lower() in {"1", "true", "yes", "on"}

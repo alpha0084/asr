@@ -389,6 +389,21 @@ def clear_local_path(tid: str):
                     (_now(), tid))
 
 
+_REAP_LOCK_KEY = 982451653      # arbitrary constant for pg_advisory_lock (single-owner reaper)
+
+
+def acquire_reap_lock():
+    """Try to become the SOLE reaper via a Postgres advisory lock. Returns a held connection on
+    success (caller .close()s it to release), or None if another instance owns this cycle."""
+    c = psycopg.connect(DATABASE_URL, autocommit=True)
+    with c.cursor() as cur:
+        cur.execute("SELECT pg_try_advisory_lock(%s)", (_REAP_LOCK_KEY,))
+        if cur.fetchone()[0]:
+            return c
+    c.close()
+    return None
+
+
 def known_local_paths() -> set:
     """All non-null local_path values — to tell live audio from orphaned files during a sweep."""
     with _conn() as c, c.cursor() as cur:

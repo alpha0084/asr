@@ -408,6 +408,9 @@ def start():
         for i in range(n):
             threading.Thread(target=_ingest_loop, name=f"asr-ingest-{i}", daemon=True).start()
         print(f"[jobs] ingestion pool started: {n} workers", flush=True)
+        if config.INGEST_REAP_ENABLED:
+            threading.Thread(target=_reap_loop, name="asr-ingest-reap", daemon=True).start()
+            print("[jobs] automatic retention reaper started", flush=True)
 
 
 def _worker_loop():
@@ -465,6 +468,31 @@ def _ingest_loop():
         else:
             _wake.wait(timeout=2.0)
             _wake.clear()
+
+
+def _reap_loop():
+    """Automatic retention sweep (opt-in). A single owner runs it per cycle via a Postgres advisory
+    lock, so multiple app instances don't race. Observable: last stats persisted to settings; errors
+    logged. The candidate query + exists-guard keep it safe against live claims/retries."""
+    while not _ingest_stop.wait(timeout=config.INGEST_REAP_INTERVAL_S):   # wait first; don't reap on boot
+        conn = None
+        try:
+            conn = db.acquire_reap_lock()
+            if conn is None:
+                continue                                 # another instance owns this cycle
+            stats = recording_store.reap(dry_run=False)
+            db.set_setting("ingest_reap_last", {**stats, "at": _now()})
+            if stats.get("errors"):
+                log.warning("reap completed WITH ERRORS: %s", stats)
+            else:
+                log.info("reap: retained=%d orphans=%d partials=%d",
+                         stats.get("retained_deleted", 0), stats.get("orphans_deleted", 0),
+                         stats.get("partials_deleted", 0))
+        except Exception as e:
+            log.warning("reap loop error: %s", e)
+        finally:
+            if conn is not None:
+                conn.close()                             # release the advisory lock
 
 
 def _process_one() -> bool:
