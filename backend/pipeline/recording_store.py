@@ -105,6 +105,72 @@ def storage_status(root=None, *, count_store_bytes: bool = False) -> dict:
             "store_bytes": store_bytes, "per_download_max": per_download}
 
 
+# ---------------------------------------------------------------- retention / cleanup
+def reap(*, dry_run: bool = True, retention_days: int | None = None, now=None) -> dict:
+    """Delete audio no longer needed: (a) terminal recordings older than retention (via the DB
+    safety-boundary query — never a pending/running/recoverable job), (b) ORPHAN files on disk with
+    no matching DB row, (c) stale partial '.part' downloads. dry_run=True reports what WOULD go
+    without touching anything. Returns observable stats. Coordinates with workers via the candidate
+    query + the transcribe-time exists-guard (a reaped file simply falls back to the source URL)."""
+    from .. import db
+    days = config.INGEST_RETENTION_DAYS if retention_days is None else retention_days
+    now = now or datetime.now(timezone.utc)
+    cutoff = (now - _timedelta_days(days)).isoformat()
+    root = Path(config.RECORDING_STORE_DIR)
+    stats = {"dry_run": dry_run, "retention_days": days, "cutoff": cutoff,
+             "retained_deleted": 0, "retained_bytes": 0, "orphans_deleted": 0,
+             "orphans_bytes": 0, "partials_deleted": 0, "errors": 0, "examples": []}
+
+    # (a) retention: terminal + aged-out recordings
+    for row in db.ingest_reap_candidates(cutoff):
+        p = row.get("local_path")
+        try:
+            size = Path(p).stat().st_size if p and Path(p).exists() else 0
+        except OSError:
+            size = 0
+        stats["retained_deleted"] += 1
+        stats["retained_bytes"] += size
+        if len(stats["examples"]) < 10:
+            stats["examples"].append({"id": row["id"], "path": p, "bytes": size})
+        if not dry_run:
+            try:
+                if p and Path(p).exists():
+                    Path(p).unlink()
+                db.clear_local_path(row["id"])
+            except OSError:
+                stats["errors"] += 1
+
+    # (b)/(c) disk sweep: orphan files (no DB row references them) + stale partials
+    if root.exists():
+        live = db.known_local_paths()
+        for f in root.rglob("*"):
+            try:
+                if not f.is_file():
+                    continue
+                if f.name.endswith(".part"):
+                    stats["partials_deleted"] += 1
+                    if not dry_run:
+                        f.unlink(missing_ok=True)
+                    continue
+                if str(f) not in live:
+                    try:
+                        size = f.stat().st_size
+                    except OSError:
+                        size = 0
+                    stats["orphans_deleted"] += 1
+                    stats["orphans_bytes"] += size
+                    if not dry_run:
+                        f.unlink(missing_ok=True)
+            except OSError:
+                stats["errors"] += 1
+    return stats
+
+
+def _timedelta_days(days):
+    from datetime import timedelta
+    return timedelta(days=days)
+
+
 # ---------------------------------------------------------------- URL expiry
 def parse_url_expiry(url: str) -> datetime | None:
     """Best-effort absolute expiry of a signed URL (tz-aware UTC), or None if unknown."""

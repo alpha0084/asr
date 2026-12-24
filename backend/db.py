@@ -338,6 +338,40 @@ def claim_stage(stage: str) -> dict | None:
         return cur.fetchone()
 
 
+def ingest_reap_candidates(cutoff_iso: str, limit: int = 1000) -> list:
+    """Recordings whose acquired audio is safe to delete: they have a stored file, are OLDER than
+    the retention cutoff, and are in a TERMINAL state with NO pending/running/recoverable work
+    attached (transcription done/failed, no queued-or-running stage, not mid-acquisition). This
+    query is the safety boundary — a reaper must never delete audio a live job still needs."""
+    with _conn() as c, c.cursor(row_factory=dict_row) as cur:
+        cur.execute("""
+            SELECT id, local_path, tenant FROM recordings
+            WHERE local_path IS NOT NULL
+              AND updated_at < %s::timestamptz
+              AND status IN ('done','error')
+              AND COALESCE(summary_status,'')  NOT IN ('queued','running')
+              AND COALESCE(analytics_status,'') NOT IN ('queued','running')
+              AND COALESCE(ingest_status,'')    NOT IN ('queued','running')
+            ORDER BY updated_at
+            LIMIT %s
+        """, (cutoff_iso, int(limit)))
+        return cur.fetchall()
+
+
+def clear_local_path(tid: str):
+    """Null out a reaped recording's stored path (the row + result stay; only the audio is gone)."""
+    with _conn() as c, c.cursor() as cur:
+        cur.execute("UPDATE recordings SET local_path=NULL, updated_at=%s WHERE id=%s",
+                    (_now(), tid))
+
+
+def known_local_paths() -> set:
+    """All non-null local_path values — to tell live audio from orphaned files during a sweep."""
+    with _conn() as c, c.cursor() as cur:
+        cur.execute("SELECT local_path FROM recordings WHERE local_path IS NOT NULL")
+        return {r[0] for r in cur.fetchall()}
+
+
 def set_recording(tid: str, **fields):
     """Patch a recording's columns (pass result=<dict> to store the result blob)."""
     if "result" in fields:

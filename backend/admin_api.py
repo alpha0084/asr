@@ -454,6 +454,21 @@ def webhook_log(task_id: str | None = None, limit: int = 200):
     return db.list_webhook_events(limit=limit, task_id=task_id)
 
 
+@router.get("/ingest/storage", dependencies=_ADMIN, summary="Durable-ingestion storage status")
+def ingest_storage():
+    from .pipeline import recording_store
+    return recording_store.storage_status(count_store_bytes=True)
+
+
+@router.post("/ingest/reap", dependencies=_ADMIN,
+             summary="Reap aged/orphaned ingestion audio (dry_run=true by default)")
+def ingest_reap(dry_run: bool = True, retention_days: int | None = None):
+    # Safe: only deletes audio for terminal, aged-out recordings (never pending/running/
+    # recoverable) + true orphans/partials. dry_run reports what WOULD be removed.
+    from .pipeline import recording_store
+    return recording_store.reap(dry_run=dry_run, retention_days=retention_days)
+
+
 @router.post("/webhooks/{eid}/redeliver", dependencies=_ADMIN, summary="Re-fire a webhook event")
 def redeliver(eid: str):
     if not webhooks.redeliver(eid):

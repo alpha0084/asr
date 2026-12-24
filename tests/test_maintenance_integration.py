@@ -222,7 +222,40 @@ def main():
         assert st["paused_at"] is None and st["paused_by"] is None, f"16: paused_* null after resume: {st}"
         assert st["changed_by"] == "opsuser2", f"16: changed_* reflects resume: {st}"
 
-        print("maintenance integration tests OK — 16 scenarios "
+        # --- 17: retention reaper deletes terminal aged audio, protects active/recoverable rows
+        import tempfile
+        from backend.pipeline import recording_store
+        _cleanup()
+        tmpd = tempfile.mkdtemp(prefix="mtest_reap_")
+        # aged, done row with a real file → should be reaped
+        old = _PREFIX + uuid.uuid4().hex[:10]
+        fp = os.path.join(tmpd, f"{old}_r.wav")
+        with open(fp, "wb") as fh:
+            fh.write(b"x" * 100)
+        db.enqueue_recording(old, "r.wav", "https://p.invalid/r.wav", {})
+        db.set_recording(old, status="done", local_path=fp, created_at="2000-01-01T00:00:00+00:00")
+        with db._conn() as c, c.cursor() as cur:   # force updated_at older than cutoff
+            cur.execute("UPDATE recordings SET updated_at='2000-01-01T00:00:00+00:00' WHERE id=%s", (old,))
+        # fresh, still-queued row with a file → must be PROTECTED
+        fresh = _PREFIX + uuid.uuid4().hex[:10]
+        fp2 = os.path.join(tmpd, f"{fresh}_r.wav")
+        with open(fp2, "wb") as fh:
+            fh.write(b"y" * 100)
+        db.enqueue_recording(fresh, "r.wav", "https://p.invalid/r.wav", {}, ingest_status="queued")
+        db.set_recording(fresh, local_path=fp2)
+
+        dry = recording_store.reap(dry_run=True, retention_days=1)
+        assert dry["retained_deleted"] == 1 and os.path.exists(fp), f"17 dry-run deletes nothing: {dry}"
+        real = recording_store.reap(dry_run=False, retention_days=1)
+        assert real["retained_deleted"] == 1 and not os.path.exists(fp), f"17 reaped aged file: {real}"
+        assert os.path.exists(fp2), "17 protected the active/queued row's file"
+        with db._conn() as c, c.cursor() as cur:
+            cur.execute("SELECT local_path FROM recordings WHERE id=%s", (old,))
+            assert cur.fetchone()[0] is None, "17 cleared local_path on reap"
+        import shutil as _sh
+        _sh.rmtree(tmpd, ignore_errors=True)
+
+        print("maintenance integration tests OK — 17 scenarios "
               f"(FIFO order {order == [a, b, cjob]}, concurrency {len(jobs)} jobs no-loss/no-dup, "
               "durable-ingest claim/gate/requeue/resume)")
     finally:
