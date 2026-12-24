@@ -41,6 +41,8 @@ _baseline: int | None = None
 _autoscale = False
 _autoscale_max: int | None = None    # live ceiling a burst may reach (falls back to config.AUTOSCALE_MAX)
 _autoscale_stop = threading.Event()
+_ingest_stop = threading.Event()         # stops the dedicated ingestion pool
+_ingest_started = False
 
 
 def _now() -> str:
@@ -392,6 +394,15 @@ def start():
     threading.Thread(target=_autoscaler_loop, name="asr-autoscaler", daemon=True).start()
     print(f"[jobs] worker pool started: {_baseline} workers "
           f"(autoscale={'on' if _autoscale else 'off'})", flush=True)
+    # Dedicated ingestion pool — only when durable ingestion is enabled, so prod (flag off) is
+    # unchanged. Separate from the transcription pool → acquisition can't be starved.
+    global _ingest_started
+    if config.V2_DURABLE_INGEST and not _ingest_started:
+        _ingest_started = True
+        n = max(1, config.INGEST_WORKERS)
+        for i in range(n):
+            threading.Thread(target=_ingest_loop, name=f"asr-ingest-{i}", daemon=True).start()
+        print(f"[jobs] ingestion pool started: {n} workers", flush=True)
 
 
 def _worker_loop():
@@ -414,13 +425,46 @@ def _worker_loop():
             _wake.clear()
 
 
+def _ingest_loop():
+    """Dedicated acquisition thread — ONLY does durable ingestion, on its own pool so it is never
+    starved by long/queued transcriptions or GPU pressure (review §2). Pause-independent."""
+    pressured = False
+    while not _ingest_stop.is_set():
+        # Storage admission (review §3): under disk/cap pressure, DON'T claim — leave rows durably
+        # 'queued' and back off, rather than start a download we can't land. Surfaced loudly, never
+        # a silent drop. (Jobs whose URL expires meanwhile become visible url_expired errors.)
+        try:
+            st = recording_store.storage_status(
+                count_store_bytes=config.INGEST_MAX_STORAGE_BYTES > 0)
+        except Exception as e:
+            st = {"admit": True, "reason": f"status-check failed: {e}"}
+        if not st.get("admit", True):
+            if not pressured:
+                log.warning("ingest STORAGE PRESSURE — pausing acquisition: %s", st.get("reason"))
+                pressured = True
+            _ingest_stop.wait(timeout=15.0)
+            continue
+        if pressured:
+            log.warning("ingest storage recovered — resuming acquisition")
+            pressured = False
+        try:
+            claim = db.claim_ingest()
+        except Exception as e:
+            print(f"[ingest] claim error: {e}", flush=True)
+            claim = None
+        if claim:
+            try:
+                _run_ingest(claim)
+            except Exception as e:
+                print(f"[ingest] run error: {e}", flush=True)
+        else:
+            _wake.wait(timeout=2.0)
+            _wake.clear()
+
+
 def _process_one() -> bool:
-    # Acquire first (TTL-sensitive, and NOT blocked by maintenance) so accepted audio is captured
-    # before its signed URL can expire; then transcribe/stages.
-    claim = db.claim_ingest()
-    if claim:
-        _run_ingest(claim)
-        return True
+    # Transcription pool: ingestion runs on its OWN pool (_ingest_loop), so acquisition capacity is
+    # guaranteed and never starved by transcription. This pool only transcribes + runs stages.
     claim = db.claim_transcribe()
     if claim:
         _run_transcribe(claim)
@@ -456,6 +500,7 @@ def _run_ingest(claim):
         db.set_ingest_result(jid, ingest_status="error", ingest_attempts=attempts0 + 1,
                              ingest_error=f"acquire_crash:{type(e).__name__}",
                              status="error", error=f"ingest: {type(e).__name__}: {e}")
+        webhooks.emit(get_job(jid), "error")      # communicate via the existing contract
         _clear_live(jid)
         return
     total = attempts0 + res.attempts
@@ -473,13 +518,20 @@ def _run_ingest(claim):
                              error=f"download_failed:{res.reason}")
         log.warning("ingest FAILED %s reason=%s attempts=%d detail=%s",
                     jid, reason, total, res.detail)
+        webhooks.emit(get_job(jid), "error")      # permanent ingest failure is a visible error
     _clear_live(jid)
 
 
 def _run_transcribe(claim):
     jid = claim["id"]
     # Prefer the durably-acquired local file (Strategy A); fall back to the URL for legacy/lazy rows.
-    src = claim.get("local_path") or claim["source"]
+    local = claim.get("local_path")
+    if local and not Path(local).exists():
+        # Acquired file vanished (disk sweep, manual delete, volume issue) — don't trust a stale
+        # path. Fall back to the source URL (may still be valid); the runner re-downloads lazily.
+        log.warning("local_path missing for %s (%s) — falling back to source URL", jid, local)
+        local = None
+    src = local or claim["source"]
     p = claim.get("request_params") or {}
 
     def on_stage(name):

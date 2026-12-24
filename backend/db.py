@@ -289,7 +289,9 @@ def claim_ingest() -> dict | None:
         cur.execute("""
             UPDATE recordings SET ingest_status='running', updated_at=%s
             WHERE id = (SELECT id FROM recordings WHERE ingest_status='queued'
-                        ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
+                        -- soonest-expiring URL first (NULLS LAST), then FIFO: beat expiry
+                        ORDER BY url_expires_at ASC NULLS LAST, created_at
+                        FOR UPDATE SKIP LOCKED LIMIT 1)
             RETURNING id, source, url_expires_at, tenant, ingest_attempts, request_params
         """, (_now(),))
         return cur.fetchone()

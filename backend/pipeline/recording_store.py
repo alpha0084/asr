@@ -27,6 +27,7 @@ import hashlib
 import http.client
 import ipaddress
 import os
+import shutil
 import socket
 import ssl
 import time
@@ -62,6 +63,46 @@ class AcquireResult:
         return {"ok": self.ok, "path": str(self.path) if self.path else None,
                 "sha256": self.sha256, "bytes": self.nbytes, "reason": self.reason,
                 "detail": self.detail, "attempts": self.attempts, "transient": self.transient}
+
+
+# ---------------------------------------------------------------- storage admission
+def _dir_bytes(root: Path) -> int:
+    total = 0
+    if not root.exists():
+        return 0
+    for p in root.rglob("*"):
+        try:
+            if p.is_file():
+                total += p.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def storage_status(root=None, *, count_store_bytes: bool = False) -> dict:
+    """Disk + capacity view for admission. `admit` is False under free-disk or cap pressure.
+    `count_store_bytes` walks the store (costlier) to enforce an explicit INGEST_MAX_STORAGE_BYTES
+    cap; the per-download free-disk reserve alone needs only a cheap statvfs."""
+    root = Path(root or config.RECORDING_STORE_DIR)
+    # disk_usage needs an existing path — walk up to the nearest parent that exists.
+    probe = root
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    du = shutil.disk_usage(str(probe))
+    reserve = config.INGEST_MIN_FREE_DISK_BYTES
+    per_download = config.INGEST_MAX_BYTES
+    admit, reason = True, ""
+    # keep room for one worst-case download AND the configured free-disk floor
+    if du.free - per_download < reserve:
+        admit, reason = False, f"free {du.free} - {per_download} < reserve {reserve}"
+    store_bytes = None
+    if count_store_bytes and config.INGEST_MAX_STORAGE_BYTES > 0:
+        store_bytes = _dir_bytes(root)
+        if store_bytes + per_download > config.INGEST_MAX_STORAGE_BYTES:
+            admit, reason = False, f"store {store_bytes} + {per_download} > cap {config.INGEST_MAX_STORAGE_BYTES}"
+    return {"admit": admit, "reason": reason, "disk_total": du.total, "disk_free": du.free,
+            "reserve": reserve, "store_cap": config.INGEST_MAX_STORAGE_BYTES,
+            "store_bytes": store_bytes, "per_download_max": per_download}
 
 
 # ---------------------------------------------------------------- URL expiry
