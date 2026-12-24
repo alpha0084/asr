@@ -163,3 +163,24 @@ ASR_V2_AUDIO_CLEANUP_FILTERS = os.getenv(
 # NOTE: V2 is fully self-hosted — it has NO Gemini/cloud path. The V1 Gemini settings above
 # (GEMINI_API_KEY / GEMINI_LIVE_ROUTING_ENABLED / GEMINI_DAILY_BUDGET) belong to the live V1
 # service only and are intentionally left untouched. No V2-specific Gemini config exists.
+
+# ---------------------------------------------------------------- durable recording ingestion
+# Strategy A: capture the recording to durable local storage AT ACCEPTANCE, before its signed
+# URL (~6 h TTL, no re-sign) can expire — so a maintenance pause / backlog can never outlive the
+# link and lose accepted audio. OFF by default: when off, acceptance behaves exactly as today
+# (download lazily at process time). V1 behavior is unchanged unless this is explicitly enabled.
+V2_DURABLE_INGEST = os.getenv("V2_DURABLE_INGEST", "false").strip().lower() in {"1", "true", "yes", "on"}
+# Durable store for acquired audio (separate from the lazy _downloads cache). Tenant-subdir'd.
+RECORDING_STORE_DIR = DATA_DIR / "recordings"
+# Acquisition limits (SSRF/DoS hardening). A telephony call rarely exceeds a few hundred MB.
+INGEST_MAX_BYTES = int(os.getenv("INGEST_MAX_BYTES", str(500 * 1024 * 1024)))   # 500 MB hard cap
+INGEST_CONNECT_TIMEOUT = float(os.getenv("INGEST_CONNECT_TIMEOUT", "10"))       # seconds
+INGEST_READ_TIMEOUT = float(os.getenv("INGEST_READ_TIMEOUT", "60"))             # seconds per read
+INGEST_MAX_REDIRECTS = int(os.getenv("INGEST_MAX_REDIRECTS", "3"))
+INGEST_MAX_RETRIES = int(os.getenv("INGEST_MAX_RETRIES", "5"))                  # transient only
+INGEST_BACKOFF_BASE = float(os.getenv("INGEST_BACKOFF_BASE", "2"))              # seconds, exponential
+INGEST_BACKOFF_CAP = float(os.getenv("INGEST_BACKOFF_CAP", "120"))             # per-attempt ceiling
+# Keep acquired audio this long after a job finishes; a reaper (future) enforces it.
+INGEST_RETENTION_DAYS = int(os.getenv("INGEST_RETENTION_DAYS", "14"))
+# Allow acquisition from private/loopback hosts — ONLY for isolated tests. NEVER set in prod.
+INGEST_ALLOW_PRIVATE_HOSTS = os.getenv("INGEST_ALLOW_PRIVATE_HOSTS", "false").strip().lower() in {"1", "true", "yes", "on"}
