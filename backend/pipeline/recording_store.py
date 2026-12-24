@@ -373,9 +373,11 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 class _DeadlineResponse:
     """Wraps an http.client response + its connection + a watchdog timer. The timer closes the socket
     at the HARD deadline, so a blocked getresponse()/read() raises instead of hanging forever. Delegates
-    .status/.getheader/.read; close() cancels the timer and shuts the connection."""
-    def __init__(self, resp, conn, timer):
-        self._resp, self._conn, self._timer = resp, conn, timer
+    .status/.getheader/.read; close() cancels the timer and shuts the connection. `deadline_fired()`
+    reports whether the watchdog tripped — the caller MUST check it before treating a forced EOF (e.g.
+    a no-Content-Length body whose read() returned b'' because we shut the socket) as success."""
+    def __init__(self, resp, conn, timer, expired):
+        self._resp, self._conn, self._timer, self._expired = resp, conn, timer, expired
         self.status = getattr(resp, "status", 200)
 
     def getheader(self, name, default=None):
@@ -383,6 +385,9 @@ class _DeadlineResponse:
 
     def read(self, n=-1):
         return self._resp.read(n)
+
+    def deadline_fired(self) -> bool:
+        return self._expired.is_set()
 
     def close(self):
         try:
@@ -416,8 +421,10 @@ def _pinned_opener(url: str, timeout: float):
     else:
         conn = _PinnedHTTPConnection(host, ip, port=port, timeout=sock_timeout)
     # Arm the watchdog BEFORE request/getresponse so hung headers are cut too; it stays armed through
-    # the body read and is cancelled by _DeadlineResponse.close() when the caller is done.
-    timer = threading.Timer(deadline, _force_shutdown, args=(conn,)) if deadline else None
+    # the body read and is cancelled by _DeadlineResponse.close() when the caller is done. The timer
+    # SETS `expired` before shutting the socket, so a forced EOF can't be mistaken for success.
+    expired = threading.Event()
+    timer = threading.Timer(deadline, _on_deadline, args=(conn, expired)) if deadline else None
     if timer:
         timer.daemon = True
         timer.start()
@@ -429,7 +436,12 @@ def _pinned_opener(url: str, timeout: float):
             timer.cancel()
         conn.close()
         raise
-    return _DeadlineResponse(resp, conn, timer) if timer else resp
+    return _DeadlineResponse(resp, conn, timer, expired) if timer else resp
+
+
+def _on_deadline(conn, expired):
+    expired.set()                        # flag FIRST, then interrupt — so the reader can't publish
+    _force_shutdown(conn)
 
 
 def _force_shutdown(conn):
@@ -571,6 +583,12 @@ def _attempt_once(url, dest_dir, job_id, opener) -> AcquireResult:
                 except OSError as e:
                     return AcquireResult(False, reason="disk_error",
                                          detail=f"fsync: {e}", transient=True)
+            # DEADLINE/COMPLETION race: if the watchdog fired, read() may have returned b'' (forced
+            # EOF) on a no-Content-Length body — that is NOT a complete download. Check the flag
+            # BEFORE any success path and discard the partial. (transient → retried)
+            if getattr(resp, "deadline_fired", lambda: False)():
+                return AcquireResult(False, reason="read_timeout",
+                                     detail="deadline fired mid-body (forced EOF)", transient=True)
             if total == 0:
                 return AcquireResult(False, reason="empty_file", detail="0 bytes", transient=False)
             # completeness: a short body vs advertised Content-Length is a truncated download (defect 2)

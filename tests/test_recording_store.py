@@ -430,8 +430,48 @@ def _real_http_test(tmp):
             sv.shutdown()
             check((not r.ok) and r.transient and el < 5, f"{label} cut at deadline ({el:.1f}s): {r.as_dict()}")
 
+        # No-Content-Length EOF-delimited body: a watchdog-forced EOF must NOT be mistaken for a
+        # complete download (the deadline flag is checked before publishing).
+        class NoCLTrickle(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"          # EOF-delimited, no Content-Length
+            def do_GET(self):
+                self.send_response(200); self.end_headers()
+                try:
+                    self.wfile.write(b"x" * 16); self.wfile.flush()
+                except OSError:
+                    return
+                _t2.sleep(30)
+            def log_message(self, *a):
+                pass
+        sv = http.server.HTTPServer(("127.0.0.1", 0), NoCLTrickle)
+        p = sv.server_address[1]
+        threading.Thread(target=sv.serve_forever, daemon=True).start()
+        config.INGEST_ATTEMPT_DEADLINE_S = 1.0
+        r = rs.acquire(f"http://127.0.0.1:{p}/rec.mp3", tmp, "nocl-trickle",
+                       max_retries=0, sleep=NOSLEEP, rng=RNG)
+        config.INGEST_ATTEMPT_DEADLINE_S = _saved_dl
+        sv.shutdown()
+        check((not r.ok) and r.transient and r.path is None,
+              f"no-CL forced EOF not published: {r.as_dict()}")
+
+        # Legitimate EOF-delimited download (no Content-Length, full body then close) still succeeds.
+        payload2 = b"COMPLETE" * 200
+        class NoCLComplete(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+            def do_GET(self):
+                self.send_response(200); self.end_headers()
+                self.wfile.write(payload2)         # whole body, then return → connection close = EOF
+            def log_message(self, *a):
+                pass
+        sv = http.server.HTTPServer(("127.0.0.1", 0), NoCLComplete)
+        p = sv.server_address[1]
+        threading.Thread(target=sv.serve_forever, daemon=True).start()
+        r = rs.acquire(f"http://127.0.0.1:{p}/rec.mp3", tmp, "nocl-complete", sleep=NOSLEEP, rng=RNG)
+        sv.shutdown()
+        check(r.ok and r.nbytes == len(payload2), f"legit EOF-delimited succeeds: {r.as_dict()}")
+
         _https_deadline_case(tmp)                  # HTTPS trickle + cert-validation (openssl-guarded)
-        print("recording_store REAL-HTTP test OK (deadline: silent/http1.0/conn-close/https)")
+        print("recording_store REAL-HTTP test OK (deadline: silent/http1.0/conn-close/no-CL/https)")
     finally:
         srv.shutdown()
         stall.shutdown()
