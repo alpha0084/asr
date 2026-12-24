@@ -10,16 +10,16 @@ os.environ.setdefault("INGEST_ALLOW_PRIVATE_HOSTS", "false")
 from backend import config  # noqa: E402
 from backend.pipeline import recording_store as rs  # noqa: E402
 
-import urllib.error  # noqa: E402
-
-
-# ---- fake network ----
+# ---- fake network (new opener contract: returns a response with .status/.getheader/.read) ----
 class _FakeResp:
-    def __init__(self, data, status=200):
+    def __init__(self, data=b"", status=200, headers=None):
         self._data = data
         self.status = status
-        self.headers = {}
+        self.headers = headers or {}
         self._pos = 0
+
+    def getheader(self, name, default=None):
+        return self.headers.get(name, default)
 
     def read(self, n=-1):
         if self._pos >= len(self._data):
@@ -30,15 +30,11 @@ class _FakeResp:
 
 
 def _ok_opener(payload=b"AUDIODATA"):
-    def opener(url, timeout):
-        return _FakeResp(payload)
-    return opener
+    return lambda url, timeout: _FakeResp(payload)
 
 
 def _http_error_opener(code):
-    def opener(url, timeout):
-        raise urllib.error.HTTPError(url, code, f"HTTP {code}", {}, None)
-    return opener
+    return lambda url, timeout: _FakeResp(b"", code)
 
 
 def _flaky_opener(fail_times, code=502, payload=b"AUDIO"):
@@ -46,7 +42,17 @@ def _flaky_opener(fail_times, code=502, payload=b"AUDIO"):
     def opener(url, timeout):
         if state["n"] < fail_times:
             state["n"] += 1
-            raise urllib.error.HTTPError(url, code, f"HTTP {code}", {}, None)
+            return _FakeResp(b"", code)
+        return _FakeResp(payload)
+    return opener
+
+
+def _redirect_opener(target, payload=b"REDIRECTED"):
+    state = {"n": 0}
+    def opener(url, timeout):
+        if state["n"] == 0:
+            state["n"] += 1
+            return _FakeResp(b"", 302, {"Location": target})
         return _FakeResp(payload)
     return opener
 
@@ -131,7 +137,32 @@ def main(tmp):
     r = rs.acquire(GOOD, tmp, "job12", opener=_ok_opener(b""), sleep=NOSLEEP, rng=RNG)
     check((not r.ok) and r.reason == "empty_file", f"12 empty: {r.as_dict()}")
 
-    print("recording_store unit tests OK — 12 checks")
+    # 13: redirect to a valid target is followed and acquired
+    r = rs.acquire(GOOD, tmp, "job13",
+                   opener=_redirect_opener("https://cdn.example.com/rec.mp3", b"VIA302"),
+                   sleep=NOSLEEP, rng=RNG)
+    check(r.ok and r.nbytes == 6, f"13 redirect-follow: {r.as_dict()}")
+
+    # 14: SSRF — cloud metadata endpoint (link-local) rejected
+    r = rs.acquire("http://169.254.169.254/latest/meta-data/", tmp, "job14",
+                   opener=_ok_opener(), sleep=NOSLEEP, rng=RNG)
+    check((not r.ok) and r.reason == "ssrf_rejected", f"14 metadata: {r.as_dict()}")
+
+    # 15: DNS-rebind style — a hostname resolving to a PRIVATE address is rejected
+    saved = rs.socket.getaddrinfo
+    rs.socket.getaddrinfo = lambda *a, **k: [(2, 1, 6, "", ("10.1.2.3", a[1] if len(a) > 1 else 0))]
+    try:
+        r = rs.acquire("https://rebind.example.com/rec.mp3", tmp, "job15",
+                       opener=_ok_opener(), sleep=NOSLEEP, rng=RNG)
+    finally:
+        rs.socket.getaddrinfo = saved
+    check((not r.ok) and r.reason == "ssrf_rejected", f"15 rebind-private: {r.as_dict()}")
+
+    # 16: IPv6 ULA (private) literal rejected
+    r = rs.acquire("http://[fd00::1]/rec.mp3", tmp, "job16", opener=_ok_opener(), sleep=NOSLEEP, rng=RNG)
+    check((not r.ok) and r.reason == "ssrf_rejected", f"16 ipv6-ula: {r.as_dict()}")
+
+    print("recording_store unit tests OK — 16 checks")
 
 
 def test_recording_store(tmp_path):

@@ -175,8 +175,16 @@ RECORDING_STORE_DIR = DATA_DIR / "recordings"
 # Acquisition limits (SSRF/DoS hardening). A telephony call rarely exceeds a few hundred MB.
 INGEST_MAX_BYTES = int(os.getenv("INGEST_MAX_BYTES", str(500 * 1024 * 1024)))   # 500 MB hard cap
 INGEST_CONNECT_TIMEOUT = float(os.getenv("INGEST_CONNECT_TIMEOUT", "10"))       # seconds
-INGEST_READ_TIMEOUT = float(os.getenv("INGEST_READ_TIMEOUT", "60"))             # seconds per read
+INGEST_READ_TIMEOUT = float(os.getenv("INGEST_READ_TIMEOUT", "60"))             # per-socket-op
+INGEST_WALL_TIMEOUT = float(os.getenv("INGEST_WALL_TIMEOUT", "600"))            # whole-download cap (anti-slow-loris)
 INGEST_MAX_REDIRECTS = int(os.getenv("INGEST_MAX_REDIRECTS", "3"))
+# Dedicated acquisition threads, separate from the transcription pool so ingestion is never
+# starved by long/queued transcriptions. Only spawned when V2_DURABLE_INGEST is on.
+INGEST_WORKERS = int(os.getenv("INGEST_WORKERS", "3"))
+# Storage admission: refuse to start a download that would breach the cap or the free-disk reserve.
+# 0 = no explicit cap (bounded only by the free-disk reserve). Set from measured host capacity.
+INGEST_MAX_STORAGE_BYTES = int(os.getenv("INGEST_MAX_STORAGE_BYTES", "0"))
+INGEST_MIN_FREE_DISK_BYTES = int(os.getenv("INGEST_MIN_FREE_DISK_BYTES", str(5 * 1024 * 1024 * 1024)))  # 5 GB floor
 INGEST_MAX_RETRIES = int(os.getenv("INGEST_MAX_RETRIES", "5"))                  # transient only
 INGEST_BACKOFF_BASE = float(os.getenv("INGEST_BACKOFF_BASE", "2"))              # seconds, exponential
 INGEST_BACKOFF_CAP = float(os.getenv("INGEST_BACKOFF_CAP", "120"))             # per-attempt ceiling

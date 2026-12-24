@@ -2,29 +2,34 @@
 
 Capture a recording to durable local storage the moment it is accepted — before its signed URL
 (~6 h TTL, no re-sign) can expire — so a maintenance pause or backlog can never outlive the link
-and lose accepted audio. This module is the acquisition PRIMITIVE: SSRF-guarded, size-capped,
-timed-out, checksummed download with failure classification and bounded retry. It does NOT touch
-the DB or the queue (jobs.py wires it in); that separation keeps it unit-testable without network.
+and lose accepted audio. This is the acquisition PRIMITIVE: SSRF-hardened, size-capped, timed-out,
+checksummed download with failure classification and bounded retry. It does NOT touch the DB or the
+queue (jobs.py wires it in); that separation keeps it unit-testable without network.
 
-Security posture (urllib-only, no new deps):
-- scheme restricted to http/https;
-- every host (initial + each redirect hop) is DNS-resolved and rejected if ANY resolved address
-  is private/loopback/link-local/reserved/multicast (unless INGEST_ALLOW_PRIVATE_HOSTS — tests only);
-- redirects are followed MANUALLY (auto-redirect disabled) up to a cap, re-validating each hop;
-- streaming read with a hard byte cap (abort mid-stream on oversize);
-- a single socket timeout governs connect+read (urllib limitation; documented).
-Residual: a TOCTOU gap exists between DNS validation and urllib's own resolve. Acceptable for a
-first version against a known provider; a pinned-IP opener is the future hardening.
+Security posture (stdlib only, no new deps):
+- scheme restricted to http/https; no proxies honored (http.client direct — env proxies ignored);
+- the host is DNS-resolved to a PUBLIC address and the connection is PINNED to that exact IP
+  (http.client subclass), while TLS still validates the certificate against the original hostname
+  (SNI). This closes the validate-then-reconnect TOCTOU and DNS-rebinding: urllib never re-resolves.
+- every redirect hop is followed MANUALLY and independently re-resolved/re-pinned/re-validated;
+- IPv4 and IPv6 private/loopback/link-local/reserved/multicast/ULA are rejected (covers the cloud
+  metadata endpoint 169.254.169.254 and fd00::/8);
+- streaming read with a hard byte cap (abort mid-stream) + a per-op socket timeout + a whole-download
+  WALL-CLOCK timeout (a slow-loris trickle can't hold a worker forever);
+- audio is published atomically: temp file is fsync'd, renamed into place, and the directory fsync'd,
+  so ingest_status='done' is only ever set after the bytes are durably on disk.
+`INGEST_ALLOW_PRIVATE_HOSTS` relaxes the IP checks for isolated loopback tests ONLY — never in prod.
 
-The network opener, sleep and RNG are injectable so acquire() can be driven deterministically in
-tests with no real HTTP, no real waiting, and reproducible jitter.
+The network opener / sleep / RNG are injectable so acquire() runs deterministically in tests with no
+real HTTP, no real waiting, and reproducible jitter.
 """
 import hashlib
+import http.client
 import ipaddress
+import os
 import socket
+import ssl
 import time
-import urllib.error
-import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,14 +37,12 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 from .. import config
 
-# Failure reason codes (persisted verbatim so an operator can see WHY a job didn't acquire).
 TRANSIENT_HTTP = {429, 502, 503, 504}
+_REDIRECT_CODES = {301, 302, 303, 307, 308}
 
-# These classify as retryable; everything else is permanent (fail fast, don't loop forever).
-_TRANSIENT_REASONS = {
-    "connect_timeout", "read_timeout", "connection_reset",
-    "http_429", "http_502", "http_503", "http_504",
-}
+
+class SSRFError(Exception):
+    """A URL/host failed the SSRF policy (scheme, resolution, or address class)."""
 
 
 class AcquireResult:
@@ -50,10 +53,10 @@ class AcquireResult:
         self.path = path
         self.sha256 = sha256
         self.nbytes = nbytes
-        self.reason = reason              # None on success, else a reason code above
-        self.detail = detail              # human-readable context
+        self.reason = reason
+        self.detail = detail
         self.attempts = attempts
-        self.transient = transient        # last failure was transient (exhausted retries)
+        self.transient = transient
 
     def as_dict(self):
         return {"ok": self.ok, "path": str(self.path) if self.path else None,
@@ -63,10 +66,7 @@ class AcquireResult:
 
 # ---------------------------------------------------------------- URL expiry
 def parse_url_expiry(url: str) -> datetime | None:
-    """Best-effort absolute expiry of a signed URL (tz-aware UTC), or None if unknown.
-
-    Handles the provider's `exp=<epoch>` plus common S3 forms (`Expires=<epoch>`,
-    `X-Amz-Date` + `X-Amz-Expires`). Returns None rather than guessing when absent."""
+    """Best-effort absolute expiry of a signed URL (tz-aware UTC), or None if unknown."""
     q = parse_qs(urlparse(url).query)
 
     def _first_int(key):
@@ -95,53 +95,94 @@ def parse_url_expiry(url: str) -> datetime | None:
 
 
 # ---------------------------------------------------------------- SSRF guard
-def _host_is_safe(host: str) -> tuple[bool, str]:
-    """True iff `host` resolves ONLY to public, routable addresses. Fail-closed on resolve error."""
-    if config.INGEST_ALLOW_PRIVATE_HOSTS:
-        return True, ""
-    if not host:
-        return False, "empty host"
+def _ip_is_public(ip_str: str) -> bool:
     try:
-        infos = socket.getaddrinfo(host, None)
+        ip = ipaddress.ip_address(ip_str.split("%")[0])   # strip scope id
+    except ValueError:
+        return False
+    return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+                or ip.is_multicast or ip.is_unspecified)
+
+
+def _resolve_and_validate(host: str, port: int) -> str:
+    """Resolve `host` and return a single address to connect to. Raises SSRFError unless every
+    resolved address is public (or INGEST_ALLOW_PRIVATE_HOSTS). Prefers IPv4 for a stable pin."""
+    if not host:
+        raise SSRFError("empty host")
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as e:
-        return False, f"dns resolution failed: {e}"
-    for info in infos:
-        addr = info[4][0]
-        try:
-            ip = ipaddress.ip_address(addr.split("%")[0])  # strip scope id
-        except ValueError:
-            return False, f"unparseable address {addr}"
-        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
-                or ip.is_multicast or ip.is_unspecified):
-            return False, f"host resolves to non-public address {ip}"
-    return True, ""
+        raise SSRFError(f"dns resolution failed: {e}")
+    addrs = [info[4][0] for info in infos]
+    if not addrs:
+        raise SSRFError("no addresses resolved")
+    if not config.INGEST_ALLOW_PRIVATE_HOSTS:
+        for a in addrs:
+            if not _ip_is_public(a):
+                raise SSRFError(f"host resolves to non-public address {a}")
+    # pin one address; prefer IPv4 for connection stability
+    v4 = [a for a in addrs if ":" not in a]
+    return (v4 or addrs)[0]
 
 
 def _validate_url(url: str) -> tuple[bool, str]:
     p = urlparse(url)
     if p.scheme not in ("http", "https"):
         return False, f"scheme not allowed: {p.scheme or '(none)'}"
-    ok, why = _host_is_safe(p.hostname or "")
-    return ok, why
+    try:
+        _resolve_and_validate(p.hostname or "", p.port or (443 if p.scheme == "https" else 80))
+    except SSRFError as e:
+        return False, str(e)
+    return True, ""
 
 
-# ---------------------------------------------------------------- default network opener
-def _default_opener(url: str, timeout: float):
-    """Open `url` WITHOUT following redirects. Returns an http.client.HTTPResponse-like object
-    exposing .status, .headers, .read(n). Raises urllib.error.HTTPError for >=400."""
-    class _NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *a, **k):
-            return None
-    opener = urllib.request.build_opener(_NoRedirect)
-    req = urllib.request.Request(url, headers={"User-Agent": "asr-ingest/1.0"})
-    return opener.open(req, timeout=timeout)
+# ---------------------------------------------------------------- pinned-IP opener (no proxies)
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, ip, **kw):
+        super().__init__(host, **kw)
+        self._ip = ip
+
+    def connect(self):
+        self.sock = socket.create_connection((self._ip, self.port), self.timeout)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, ip, **kw):
+        super().__init__(host, **kw)
+        self._ip = ip
+
+    def connect(self):
+        sock = socket.create_connection((self._ip, self.port), self.timeout)
+        # validate the cert against the real hostname (SNI), but stay connected to the pinned IP
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def _pinned_opener(url: str, timeout: float):
+    """Open `url` with NO auto-redirect and NO proxy, pinned to a validated public IP.
+    Returns an http.client.HTTPResponse (.status, .getheader, .read). Raises SSRFError / OSError."""
+    p = urlparse(url)
+    host, scheme = p.hostname, p.scheme
+    port = p.port or (443 if scheme == "https" else 80)
+    ip = _resolve_and_validate(host, port)
+    path = p.path or "/"
+    if p.query:
+        path += "?" + p.query
+    if scheme == "https":
+        conn = _PinnedHTTPSConnection(host, ip, port=port, timeout=timeout,
+                                      context=ssl.create_default_context())
+    else:
+        conn = _PinnedHTTPConnection(host, ip, port=port, timeout=timeout)
+    conn.request("GET", path, headers={"User-Agent": "asr-ingest/1.0", "Host": host})
+    return conn.getresponse()
 
 
 def _classify_http(code: int) -> tuple[str, bool]:
     if code in TRANSIENT_HTTP:
         return f"http_{code}", True
-    if code in (401, 403):
-        return "http_403_unauthorized" if code == 403 else "http_401_unauthorized", False
+    if code == 403:
+        return "http_403_unauthorized", False
+    if code == 401:
+        return "http_401_unauthorized", False
     if code == 404:
         return "http_404_not_found", False
     return f"http_{code}", False
@@ -156,39 +197,39 @@ def _attempt_once(url, dest_dir, job_id, opener) -> AcquireResult:
             return AcquireResult(False, reason="ssrf_rejected", detail=why, transient=False)
         try:
             resp = opener(current, config.INGEST_READ_TIMEOUT)
-        except urllib.error.HTTPError as e:
-            # Redirect (handler returns None → urllib raises HTTPError for 3xx here).
-            if e.code in (301, 302, 303, 307, 308):
-                loc = e.headers.get("Location") if e.headers else None
-                if not loc:
-                    return AcquireResult(False, reason="redirect_rejected",
-                                         detail="3xx without Location", transient=False)
-                current = urljoin(current, loc)
-                continue
-            reason, transient = _classify_http(e.code)
-            return AcquireResult(False, reason=reason, detail=f"HTTP {e.code}", transient=transient)
+        except SSRFError as e:
+            return AcquireResult(False, reason="ssrf_rejected", detail=str(e), transient=False)
         except socket.timeout:
-            return AcquireResult(False, reason="read_timeout", detail="socket timeout", transient=True)
-        except urllib.error.URLError as e:
-            r = getattr(e, "reason", e)
-            if isinstance(r, socket.timeout):
-                return AcquireResult(False, reason="connect_timeout", detail=str(r), transient=True)
-            if isinstance(r, ConnectionResetError):
-                return AcquireResult(False, reason="connection_reset", detail=str(r), transient=True)
-            return AcquireResult(False, reason="network_error", detail=str(r), transient=True)
+            return AcquireResult(False, reason="connect_timeout", detail="socket timeout", transient=True)
+        except (ConnectionResetError, ConnectionError) as e:
+            return AcquireResult(False, reason="connection_reset", detail=str(e), transient=True)
+        except OSError as e:
+            return AcquireResult(False, reason="network_error", detail=str(e), transient=True)
 
-        # Got a 2xx response — stream it to a temp file under the byte cap, checksumming as we go.
-        status = getattr(resp, "status", 200) or 200
+        status = int(getattr(resp, "status", 200) or 200)
+        if status in _REDIRECT_CODES:
+            loc = resp.getheader("Location") if hasattr(resp, "getheader") else None
+            if not loc:
+                return AcquireResult(False, reason="redirect_rejected",
+                                     detail="3xx without Location", transient=False)
+            current = urljoin(current, loc)
+            continue
         if status >= 400:
             reason, transient = _classify_http(status)
             return AcquireResult(False, reason=reason, detail=f"HTTP {status}", transient=transient)
+
+        # 2xx → stream to a temp file under the byte cap + wall-clock timeout, checksumming.
         Path(dest_dir).mkdir(parents=True, exist_ok=True)
         tmp = Path(dest_dir) / f".{job_id}.{uuid.uuid4().hex}.part"
         sha = hashlib.sha256()
         total = 0
+        started = time.monotonic()
         try:
             with open(tmp, "wb") as f:
                 while True:
+                    if time.monotonic() - started > config.INGEST_WALL_TIMEOUT:
+                        return AcquireResult(False, reason="read_timeout",
+                                             detail="whole-download wall timeout", transient=True)
                     try:
                         chunk = resp.read(1 << 20)
                     except socket.timeout:
@@ -202,12 +243,22 @@ def _attempt_once(url, dest_dir, job_id, opener) -> AcquireResult:
                                              detail=f">{config.INGEST_MAX_BYTES} bytes", transient=False)
                     sha.update(chunk)
                     f.write(chunk)
+                f.flush()
+                os.fsync(f.fileno())                      # bytes durable before we publish
             if total == 0:
                 return AcquireResult(False, reason="empty_file", detail="0 bytes", transient=False)
             name = Path(unquote(urlparse(url).path)).name or "recording"
             final = Path(dest_dir) / f"{job_id}_{name}"
-            tmp.replace(final)
+            os.replace(tmp, final)                        # atomic publish
             tmp = None
+            try:                                          # fsync the directory entry too
+                dfd = os.open(str(dest_dir), os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass                                      # best-effort (not all FS/platforms)
             return AcquireResult(True, path=final, sha256=sha.hexdigest(), nbytes=total)
         finally:
             if tmp is not None and Path(tmp).exists():
@@ -219,22 +270,21 @@ def _attempt_once(url, dest_dir, job_id, opener) -> AcquireResult:
 def _backoff_seconds(attempt: int, rng) -> float:
     """Exponential backoff with full jitter, capped. `attempt` is 1-based."""
     raw = min(config.INGEST_BACKOFF_CAP, config.INGEST_BACKOFF_BASE ** attempt)
-    return rng.uniform(0, raw)   # full jitter
+    return rng.uniform(0, raw)
 
 
 def acquire(url: str, dest_dir, job_id: str, *, remaining_ttl_s: float | None = None,
-            opener=_default_opener, sleep=time.sleep, rng=None) -> AcquireResult:
+            opener=_pinned_opener, sleep=time.sleep, rng=None) -> AcquireResult:
     """Acquire `url` into `dest_dir` as `<job_id>_<name>`, with bounded retry on transient failures.
 
-    - Permanent failures (403/404/oversize/ssrf/expired) fail fast, no retry.
+    - Permanent failures (401/403/404/oversize/ssrf/expired/redirect) fail fast — no retry.
     - Transient failures (timeouts, resets, 429/502/503/504) retry with exponential full-jitter
-      backoff up to INGEST_MAX_RETRIES, and NEVER sleep past the URL's remaining TTL (a retry that
-      can't complete before expiry is pointless and risks losing the window).
-    - Pre-flight: if the URL is already expired, fail fast with `url_expired` (no attempt).
+      backoff up to INGEST_MAX_RETRIES, NEVER sleeping past the URL's remaining TTL.
+    - Pre-flight: an already-expired URL fails fast with `url_expired`, zero attempts.
     Returns AcquireResult; the caller persists reason/attempts and decides queue disposition.
     """
     import random
-    rng = rng or random.Random(job_id)   # seeded by job_id → reproducible, no global RNG
+    rng = rng or random.Random(job_id)      # seeded by job_id → reproducible, no global RNG
 
     if remaining_ttl_s is not None and remaining_ttl_s <= 0:
         return AcquireResult(False, reason="url_expired", detail="URL already expired",
