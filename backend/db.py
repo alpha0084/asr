@@ -448,7 +448,7 @@ def transcription_paused() -> bool:
 
 def set_transcription_paused(paused: bool, by: str | None = None):
     """Durably toggle the maintenance pause. Records who/when for the ops audit trail."""
-    set_setting("maintenance", {"paused": bool(paused), "by": by, "at": _now().isoformat()})
+    set_setting("maintenance", {"paused": bool(paused), "by": by, "at": _now()})
 
 
 def maintenance_status() -> dict:
@@ -468,7 +468,9 @@ def maintenance_status() -> dict:
         """)
         row = cur.fetchone() or {}
     oldest = row.get("oldest_queued_at")
-    row["oldest_queued_age_s"] = round((_now() - oldest).total_seconds(), 1) if oldest else None
+    # _now() returns text; subtract from a live tz-aware datetime (created_at is TIMESTAMPTZ)
+    row["oldest_queued_age_s"] = (
+        round((datetime.now(timezone.utc) - oldest).total_seconds(), 1) if oldest else None)
     row["oldest_queued_at"] = oldest.isoformat() if oldest else None
     row["paused"] = bool(m.get("paused", False))
     row["paused_by"] = m.get("by")
