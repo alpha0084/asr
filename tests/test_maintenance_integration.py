@@ -21,6 +21,11 @@ Covered (all on real Postgres):
   9  concurrency       -> N threads claim M jobs: each job claimed exactly once (no double-claim)
  10  concurrency+pause -> N threads under pause all get None (no claim leaks through)
  11  restart recovery  -> requeue_running() returns a 'running' job to 'queued'
+ 12  ingest gate       -> a row awaiting acquisition is NOT transcribable yet
+ 13  ingest under pause-> claim_ingest proceeds while transcription is paused
+ 14  ingest requeue    -> requeue_running() returns an interrupted acquisition to 'queued'
+ 15  ingest done       -> set_ingest_result('done') makes the row transcribable + returns local_path
+ 16  pause field truth -> paused_at/paused_by additive, populated only while paused; changed_* always
 """
 import os
 import sys
@@ -180,8 +185,46 @@ def main():
         assert st["running"] == 0, f"11: requeue_running clears running: {st}"
         assert st["queued"] >= 1, f"11: recovered jobs are queued again: {st}"
 
-        print("maintenance integration tests OK — 11 scenarios "
-              f"(FIFO order {order == [a, b, cjob]}, concurrency {len(jobs)} jobs no-loss/no-dup)")
+        # --- 12: durable ingestion — a row awaiting acquisition is NOT transcribable yet
+        _cleanup()
+        db.set_transcription_paused(False)
+        ij = _PREFIX + uuid.uuid4().hex[:10]
+        db.enqueue_recording(ij, "r.mp3", "https://p.invalid/r.mp3", {"language": "ml"},
+                             ingest_status="queued")
+        assert db.claim_transcribe() is None, "12: audio-not-ready row must not be transcribable"
+
+        # --- 13: claim_ingest works and is NOT blocked by the maintenance pause
+        db.set_transcription_paused(True, by="itest")
+        g = db.claim_ingest()
+        assert g and g["id"] == ij, f"13: ingestion must proceed under pause: {g}"
+        assert db.claim_transcribe() is None, "13: transcribe still paused"
+
+        # --- 14: requeue returns an interrupted acquisition to the ingest queue
+        db.requeue_running()
+        st = db.maintenance_status()
+        assert st["ingest_queued"] == 1 and st["ingest_running"] == 0, f"14: {st}"
+
+        # --- 15: set_ingest_result('done') makes the row transcribable (after resume)
+        db.set_transcription_paused(False)
+        db.set_ingest_result(ij, ingest_status="done", local_path="/tmp/x.wav",
+                             audio_sha256="deadbeef", audio_bytes=123, ingest_attempts=1)
+        g = db.claim_transcribe()
+        assert g and g["id"] == ij and g["local_path"] == "/tmp/x.wav", \
+            f"15: acquired row transcribable, local_path returned: {g}"
+
+        # --- 16: paused_at/paused_by additive + truthful (Decision 8)
+        db.set_transcription_paused(True, by="opsuser")
+        st = db.maintenance_status()
+        assert st["paused_at"] and st["paused_by"] == "opsuser", f"16: paused_* set while paused: {st}"
+        assert st["changed_by"] == "opsuser", f"16: changed_* set: {st}"
+        db.set_transcription_paused(False, by="opsuser2")
+        st = db.maintenance_status()
+        assert st["paused_at"] is None and st["paused_by"] is None, f"16: paused_* null after resume: {st}"
+        assert st["changed_by"] == "opsuser2", f"16: changed_* reflects resume: {st}"
+
+        print("maintenance integration tests OK — 16 scenarios "
+              f"(FIFO order {order == [a, b, cjob]}, concurrency {len(jobs)} jobs no-loss/no-dup, "
+              "durable-ingest claim/gate/requeue/resume)")
     finally:
         db.set_transcription_paused(False)
         _cleanup()

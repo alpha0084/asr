@@ -7,14 +7,14 @@ Classification: **P0** blocks safe testing / risks data loss · **P1** blocks ac
 ## P0 — safe testing / data-loss risk
 | # | Task | Owner | Status | Why P0 | Effort |
 |---|---|---|---|---|---|
-| P0-1 | Durable recording ingestion (Strategy A: download-at-acceptance → durable store, path on `recordings`, runner resolves local-first) | A | NOT_STARTED | ~6 h signed-URL TTL + no re-sign ⇒ a pause/backlog >6 h loses accepted audio. Violates "every accepted request recoverable". | 1–2 sessions |
+| P0-1 | Durable recording ingestion (Strategy A: download-at-acceptance → durable store, path on `recordings`, runner resolves local-first) | A | **IMPLEMENTED (flag-gated), real-PG DB tests PENDING box** | ~6 h signed-URL TTL + no re-sign ⇒ a pause/backlog >6 h loses accepted audio. Violates "every accepted request recoverable". | commits 73bcaed/f831b8c; box to run scenarios 12–16 |
 
 **P0-1 design constraints surfaced by Agent B's sandbox restart test (2026-12-24):**
 - **Current behaviour is fail-fast:** on resume, the 3 fake-URL jobs went to `error` within ~10 s — a failed download is **not retried**. An expired link today behaves the same way, so a post-pause backlog could be lost quickly. This is the concrete reason Strategy A is P0.
 - **Must distinguish transient vs hard failures:** production logged **40 `502 Bad Gateway`** download errors in 14 days. Strategy A must **retry transient failures** (502/timeout/connection-reset) with bounded backoff, and only **reject** on hard, non-retryable responses (404/403/expired-signature).
 - **Open decision (user):** on a non-retryable download failure, does the job go to `error` (reject) or stay `queued` for a later attempt/manual re-drive? Recommendation: bounded retry for transient → then `error` with a distinct reason code (`download_failed:<status>`), not silent requeue, so the backlog can't loop forever.
 - Download-at-acceptance also removes the TTL race entirely for accepted jobs (audio is captured before the link can expire).
-| P0-2 | Ingest hardening: SSRF guard (block private/link-local), download timeout, max-size cap, interrupted-download recovery, checksum | A | NOT_STARTED (assessment only: `INGEST_SECURITY_ASSESSMENT.md`) | Download-at-acceptance fetches attacker-influenceable URLs on the server. | 0.5 session, pairs with P0-1 |
+| P0-2 | Ingest hardening: SSRF guard (block private/link-local), download timeout, max-size cap, interrupted-download recovery, checksum | A | **IMPLEMENTED** in `recording_store` (SSRF+redirect-revalidation, timeout, byte-cap, sha256, atomic temp cleanup); retention reaper + capacity accounting remain P2 | Download-at-acceptance fetches attacker-influenceable URLs on the server. | commit 73bcaed |
 | P0-3 | Re-run 11-scenario maintenance integration test on `e63201a` | B | QUEUED | Confirms the fix commit didn't regress; pause core must be green on current HEAD. | <15 min |
 
 ## P1 — accuracy validation

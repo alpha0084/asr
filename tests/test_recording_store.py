@@ -66,11 +66,12 @@ def _install_fake_dns():
     any hostname resolves to a fixed PUBLIC IP (so the known provider host passes the guard)."""
     import ipaddress
     def fake(host, *a, **k):
+        port = a[0] if a else 0                       # preserve port so real connections still work
         try:
             ip = str(ipaddress.ip_address(host))      # literal → keep it (incl. 127.0.0.1)
         except ValueError:
             ip = "93.184.216.34"                      # hostname → public
-        return [(2, 1, 6, "", (ip, 0))]
+        return [(2, 1, 6, "", (ip, port or 0))]
     rs.socket.getaddrinfo = fake
 
 
@@ -137,7 +138,44 @@ def test_recording_store(tmp_path):
     main(str(tmp_path))
 
 
+def _real_http_test(tmp):
+    """Opt-in (INGEST_HTTP_TEST=1): drive acquire() against a real localhost HTTP server through
+    the real urllib opener, with INGEST_ALLOW_PRIVATE_HOSTS=1 so loopback is permitted. Verifies
+    the actual socket/stream/checksum path end-to-end. Runs on the box, not in the default suite."""
+    import http.server
+    import threading
+    payload = b"REALAUDIOBYTES" * 1000
+    config.INGEST_ALLOW_PRIVATE_HOSTS = True
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        import hashlib
+        r = rs.acquire(f"http://127.0.0.1:{port}/rec.mp3", tmp, "realjob", sleep=NOSLEEP, rng=RNG)
+        check(r.ok and r.nbytes == len(payload), f"real-http ok: {r.as_dict()}")
+        check(r.sha256 == hashlib.sha256(payload).hexdigest(), "real-http checksum matches")
+        check(Path(r.path).read_bytes() == payload, "real-http file bytes match")
+        print("recording_store REAL-HTTP test OK")
+    finally:
+        srv.shutdown()
+        config.INGEST_ALLOW_PRIVATE_HOSTS = False
+
+
 if __name__ == "__main__":
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         main(d)
+        if os.getenv("INGEST_HTTP_TEST", "").strip() in {"1", "true", "yes"}:
+            _real_http_test(d)

@@ -68,6 +68,9 @@ ASR V2 is **code-complete and CPU-test-green**, but it is **not runtime-validate
 | Maintenance pause (durable, race-free) | CODE + **REAL-PG + SANDBOX-APP VERIFIED** | `db.py`/`jobs.py`/`admin_api.py`; Agent B 2026-12-24: 11-scenario pass **+ admin endpoints (200/401) + app&Postgres restart durability** |
 | 47 CPU tests | PASS (Mac, 2026-12-24) | `.venv` pytest: `47 passed` |
 
+## Durable ingestion (Strategy A) — progress 2026-12-24
+Approved for immediate parallel build. Implemented flag-gated (`V2_DURABLE_INGEST`, default off; V1/`4bec7dd` untouched) in three reviewable commits: `73bcaed` acquisition primitive (SSRF/redirect/size/timeout/checksum + transient-vs-permanent bounded-retry respecting URL TTL), `f831b8c` DB lifecycle + `claim_ingest` (pause-independent) + audio-ready transcribe gate + acceptance wiring + autoscaler, and the tests/docs commit. **Validated:** 12 offline unit checks + real-HTTP end-to-end on Mac. **Pending box:** real-PG DB scenarios 12–16; full flag-on run against the real provider. Design: `ASR_DURABLE_INGESTION.md`. Open: provider facts (`PROVIDER_CLARIFICATION_DRAFT.md`, awaiting send auth), retention reaper + capacity (P2), Decision-9 capacity measurements (box).
+
 ## Work in progress (actually executing)
 - **Agent B:** idle-gate shell waiting for the 18:00 UTC window; pending re-run of the 11-scenario test on `e63201a`.
 - **Agent A:** none long-running at report time (audit just completed).
