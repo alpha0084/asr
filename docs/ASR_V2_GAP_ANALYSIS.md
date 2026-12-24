@@ -1,6 +1,20 @@
 # ASR_V2_GAP_ANALYSIS
 
-Prioritized gaps, Dec 2026 @ `c2cda15`. Priority = when it must be fixed. Each cites evidence; no unnecessary rewrites — minimum change to reach each milestone.
+Prioritized gaps, Dec 2026. Priority = when it must be fixed. Each cites evidence; no unnecessary rewrites — minimum change to reach each milestone.
+
+## REMEDIATION STATUS — P0 + P1 RESOLVED in `b491de3` (approved review)
+- **P0-1 GPU admission:** `gpu_scheduler` now FAILS CLOSED (`GpuAdmissionError`) unless `V2_GPU_FAIL_OPEN=1`; diarization, LID, translation, roles are admission-gated with VRAM estimates; stage-level admission rejection is fatal (not bypassed); ASR-chunk rejection degrades. Documented as best-effort, not hard isolation.
+- **P0-2 Ollama guard:** `_env.require_v2_ollama()` rejects a missing or known-production endpoint in CODE (not just compose); translator + role resolver use it; `tests/test_env_ollama_guard.py` proves prod hosts are refused.
+- **P1-3 wrong-script:** validator flags Latin-dominant Indic output (`script_mismatch`) while allowing code-mix; representative tests (ml/romanized-ml/mixed/hi/ta/te) added.
+- **P1-4 routing budget:** `candidates[:2]` → `V2_MAX_ASR_ATTEMPTS`; unavailable/admission-rejected engines don't consume the budget; load- vs inference-failure distinguished; all attempts recorded.
+- **P1-5 language decision:** context fallback retained; chunk LID accepted only with profile/speaker support (short-segment distrust); explicit override preserved; thresholds marked uncalibrated.
+- **P1-6 graceful failure:** diarization failure → single-speaker fallback (attribution unavailable, no invented roles); LID failure → explicit/unknown; both recoverable; admission rejection stays fatal.
+- **P1-7 roles contract:** result `roles` now emits the V1 `{"agent":id,"customer":id}` shape (so `public._role_of` resolves); rich map in additive `speaker_roles`; contract test via `public.public_result` added.
+- **P1-8 denoise:** `_effective_filters()` passes `ASR_V2_AUDIO_CLEANUP_FILTERS` to `to_wav`; default off; effective config recorded in `params`.
+- **P1-9 benchmark reproducibility:** shared `benchmarks/metrics.py` (Malayalam-safe) used by both benches; provenance (audio sha256, engines used, effective preprocessing); clean (47) vs flagged (5) native cohorts; failures counted, not dropped.
+- **P1-10 tests:** `tests/test_runner_v2_integration.py` — 14 mocked end-to-end cases incl. V1-serialization contract and no-Gemini/no-prod-Ollama assertions. All suites green.
+
+Everything below remains as originally assessed; **P2+ are still open** (rollout blockers / deferred).
 
 ## P0 — Blocker before the next GPU smoke test
 **None.** The 2–3 call smoke runs `runner_v2` on the box where `HF_TOKEN` + models are present, reads the raw result dict (not `public_result`), and denoise is off — so no identified defect blocks it. The smoke IS the next validation action. (Proceed on `c2cda15`.)

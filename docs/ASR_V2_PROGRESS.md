@@ -22,6 +22,9 @@ Living development log (spec §42). Branch `feat/asr-v2` off `development`. No p
 - Isolated packaging: `requirements-v2.txt`, `requirements-indictrans2.txt`, `deploy/Dockerfile.v2`, `deploy/Dockerfile.indictrans2`, `deploy/docker-compose.v2.yml`.
 - Benchmark harness: `benchmarks/asr_bench.py` (Experiment B).
 
+## P0+P1 remediation DONE (b491de3) — approved post-audit
+GPU admission fail-closed + diar/LID/translation/roles gated; dedicated-ollama code guard; wrong-script validator; configurable ASR attempt budget; sustained-evidence language decision; graceful diarization/LID failure (no invented roles); V1-compatible roles contract (+ rich `speaker_roles`); denoise flag fixed; shared Malayalam-safe benchmark metrics + provenance + clean/flagged cohorts; mocked end-to-end tests (14 cases). 5 unit/integration suites green. V1 untouched; V2 dormant. P2 (ingest SSRF/timeout, overlap talk-stats, lock file, pinned diar revision, shadow integration, rollback drill) remain rollout blockers. NEXT = nighttime GPU smoke (2-3 calls) → approval gate → Experiment B. Also pending: playground-vs-V2 controlled comparison (A-E) to confirm V2 doesn't degrade the known-good Indic-Core playground output.
+
 ## Phases 3-8 authored (code-complete, pending GPU validation — benchmark run deferred by user)
 - **Phase 3/4/5** wired into `pipeline/runner_v2.py` (the V2 orchestrator): diarize-first → SpeechBrain LID profile → speaker-aware chunk → per-chunk route → quality-gated ASR (1 retry) → translation router → call-level roles → V1-compatible result + additive V2 fields.
 - **Phase 6:** `infrastructure/gpu_scheduler.py` (serialized VRAM-gated slot), `model_manager.py` (bounded ASR residency, LRU evict), `perf.py` (real per-stage ms + peak VRAM + RTF); `engines/asr/quality_validator.py` (8 unit tests, auto-catches wrong-script).
