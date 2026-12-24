@@ -36,25 +36,46 @@ Highest 30-day maintenance backlog: 1h 976 · 2h 1,702 · 4h 3,205 · 6h 3,850 �
 - **V2 transcription throughput / backlog clearance:** **NOT_MEASURED** — depends on GPU RTF, which the
   smoke/benchmark will establish. This gates the *maintenance-window* math, not the durability math.
 
-## Async-exposure evaluation (review §5)
-**Architecture:** HTTP 202 is returned at acceptance, BEFORE durable acquisition — so the recording
-is durable only from `ingest_status='done'`, not at 202. We do **not** claim durability at 202.
+## Durability assessment (review §1 — CORRECTED)
+**Retraction of the earlier overclaim.** A prior report said the no-loss requirement was "met" because
+failures are visible. That was wrong: a visible `url_expired` error + "error" webhook prevent *silent*
+failure but do **not recover missing audio**. The requirement is recording *preservation*, not merely
+failure *visibility*. Corrected analysis below.
 
-**Is the residual accept→durable window acceptably controlled?** The controls:
-- **Dedicated ingestion pool** — keeps acquiring during a transcription pause / GPU stall / backlog.
-- **Expiry-first scheduling** — soonest-expiring URLs acquired first.
-- **Persistent retry** across the full URL TTL (not a one-shot burst), surviving restarts.
-- **Storage admission** — backpressure instead of disk exhaustion.
-- **Visible failure reporting** — permanent/expired failures become `status='error'` + "error" webhook.
+**Four distinct states (do not conflate):**
+1. *Accepted job metadata* — the `recordings` row exists (durable in Postgres from HTTP 202).
+2. *Durably acquired audio* — `ingest_status='done'`, bytes fsync'd on the `appdata` volume.
+3. *Recoverable source audio* — not yet stored, but the signed URL is still valid → we can still fetch.
+4. *Permanently unrecoverable audio* — URL expired/invalid AND no provider re-sign → **lost**.
 
-**Conclusion:** at measured traffic (peak 973/h, worst 8h backlog 5,235) the window is **minutes**,
-vs a ~6 h TTL — the "every accepted recording remains recoverable" requirement is met **without a
-public-API contract change**, provided (a) ingestion workers run, (b) storage admits, (c) the URL is
-still valid when received. Irreducible residuals — a URL already at/near expiry when accepted, an
-ingestion outage longer than the TTL, or storage exhaustion — surface as **visible** `url_expired`/
-error states (+ webhook), never silent loss.
+**Minimum reliable preservation per failure mode:**
+| Failure at/after acceptance | Current V2 behavior | Preserved? |
+|---|---|---|
+| URL near expiry when accepted | **sync-acquire-at-accept** (opt-in) grabs it before 202; else expiry-first async | Yes if sync-acquire on/fast; else race |
+| Provider briefly unavailable | persistent retry across the URL TTL (restart-surviving) | Yes if provider recovers before TTL |
+| Provider outage **>** remaining TTL | retries exhaust at the deadline → terminal `url_expired` | **NO — unrecoverable without provider re-sign** |
+| Local storage unavailable | storage admission backpressure; rows stay `queued` | Yes if storage returns before TTL; else as above |
+| Restart mid-acquisition | `requeue_running` → `queued`; schedule persists | Yes |
 
-**If stricter "durable at HTTP 202" is ever required** (not currently requested), the minimum contract
-change would be either synchronous acquisition before 202 (adds request latency + couples accept to
-provider availability) or a two-phase accept (202 now + a later `recording.durable` webhook). **Not
-implemented — flagged for approval; the public API contract is unchanged.**
+**Honest conclusion:** V2 **substantially** closes the window (sync-at-accept → ~0 for the common case;
+persistent retry covers transient blips; reconciliation makes any gap *detectable*), but V2 **alone**
+cannot guarantee preservation when an outage exceeds the remaining URL lifetime — because the ASR side
+has no re-sign / direct-object access.
+
+**Key fact (2026-12-24): recordings live in AWS S3; Rhymecall (our own app) presigns the URLs.** A URL
+expiring does NOT delete the S3 object — Rhymecall can regenerate a fresh presigned URL. So
+**recoverability is bounded by S3 object retention, not the 6 h URL TTL** — the TTL limits one fetch
+attempt, not preservation. This makes even a 24–48 h pause safe *if S3 keeps the objects*. Details +
+the exact Rhymecall checks: `RHYMECALL_RECORDING_RECOVERY.md`.
+
+**Minimum mechanisms, in preference order:**
+1. **Rhymecall regenerates a presigned URL for the EXISTING ASR job** (S3 object persists) — the real
+   zero-loss backstop, bounded only by S3 retention. Needs one approval-gated affordance (optional
+   `recording_id` persist, or a refresh-URL-for-job hook) — flagged, NOT built.
+2. **Sync-acquire-at-accept** (implemented, opt-in, no contract change) — removes the common-case race.
+3. Confirm **S3 lifecycle retention ≥ maintenance+recovery window** — the single gating fact for a safe
+   extended pause (investigation #6 in the Rhymecall doc).
+
+We will **not** claim guaranteed zero-loss until (3) is confirmed and (1) wired/approved; durable
+ingestion + reconciliation already make any gap **rare and detectable**. (2) shrinks the window to ~0
+for the common case.

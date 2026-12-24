@@ -1,7 +1,9 @@
-# Provider clarification — recording URL lifecycle (FINAL draft, ready to send)
+# Provider clarification — recording URL lifecycle (CANCELLED)
 
-**Status:** FINAL — ready for the user to send. **Agent will NOT send it** (Decision 4/9). Copy the
-body below.
+**Status: CANCELLED (2026-12-24).** The "provider" is **Rhymecall**, our own project — not an external
+vendor. There is nobody to email. Recording-recovery requirements are now tracked internally in
+`RHYMECALL_RECORDING_RECOVERY.md` (intake-side verification + integration). The questions below are kept
+only for history; act on the Rhymecall doc instead.
 Purpose: confirm the recording-delivery guarantees so we can finalize durable storage/retention.
 Our own measurements (14 days, 51,805 jobs) show signed URLs with a ~6 h validity and no
 re-sign path on our side — this note asks the provider to confirm/correct that and answer the
