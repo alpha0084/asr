@@ -236,12 +236,21 @@ def count_recordings(date_from=None, date_to=None, status=None, search=None) -> 
         return int(cur.fetchone()[0])
 
 
+# Maintenance pause folded INTO the claim WHERE clause so there is NO read-then-claim race
+# (§3): a single atomic statement either claims a row or doesn't, honoring the flag at claim
+# time. Defaults to NOT paused when the 'maintenance' setting is absent/false -> identical to
+# pre-maintenance behavior. Preserves FOR UPDATE SKIP LOCKED.
+_NOT_PAUSED = ("COALESCE((SELECT (value->>'paused')::boolean FROM settings "
+               "WHERE key='maintenance'), false) = false")
+
+
 def claim_transcribe() -> dict | None:
-    """Atomically claim the next queued recording for a worker (concurrency-safe)."""
+    """Atomically claim the next queued recording for a worker (concurrency-safe). Claims
+    nothing while transcription is paused (maintenance mode) — no new-claim race."""
     with _conn() as c, c.cursor(row_factory=dict_row) as cur:
-        cur.execute("""
+        cur.execute(f"""
             UPDATE recordings SET status='running', stage='Ingesting', updated_at=%s
-            WHERE id = (SELECT id FROM recordings WHERE status='queued'
+            WHERE id = (SELECT id FROM recordings WHERE status='queued' AND {_NOT_PAUSED}
                         ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
             RETURNING id, source, request_params
         """, (_now(),))
@@ -249,12 +258,14 @@ def claim_transcribe() -> dict | None:
 
 
 def claim_stage(stage: str) -> dict | None:
-    """Atomically claim a queued on-demand stage (summary|analytics) on a done recording."""
+    """Atomically claim a queued on-demand stage (summary|analytics) on a done recording.
+    Also paused by maintenance mode (these stages use the GPU/LLM too)."""
     col = "summary_status" if stage == "summary" else "analytics_status"
     with _conn() as c, c.cursor(row_factory=dict_row) as cur:
         cur.execute(f"""
             UPDATE recordings SET {col}='running', updated_at=%s
             WHERE id = (SELECT id FROM recordings WHERE {col}='queued' AND status='done'
+                        AND {_NOT_PAUSED}
                         ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
             RETURNING id, result_json, request_params
         """, (_now(),))
@@ -426,6 +437,45 @@ def set_setting(key: str, value):
     with _conn() as c, c.cursor() as cur:
         cur.execute("INSERT INTO settings(key, value) VALUES(%s, %s) "
                     "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", (key, Json(value)))
+
+
+# ---------------------------------------------------------------- maintenance mode
+def transcription_paused() -> bool:
+    """True if transcription claiming is paused for maintenance (durable, survives restarts)."""
+    m = get_setting("maintenance", {}) or {}
+    return bool(m.get("paused", False))
+
+
+def set_transcription_paused(paused: bool, by: str | None = None):
+    """Durably toggle the maintenance pause. Records who/when for the ops audit trail."""
+    set_setting("maintenance", {"paused": bool(paused), "by": by, "at": _now().isoformat()})
+
+
+def maintenance_status() -> dict:
+    """Operator view: pause state + live queue counts + oldest-queued age (for §10/§8)."""
+    m = get_setting("maintenance", {}) or {}
+    with _conn() as c, c.cursor(row_factory=dict_row) as cur:
+        cur.execute("""
+            SELECT
+              count(*) FILTER (WHERE status='queued')  AS queued,
+              count(*) FILTER (WHERE status='running') AS running,
+              count(*) FILTER (WHERE status='done')    AS done,
+              count(*) FILTER (WHERE status='error')   AS error,
+              count(*) FILTER (WHERE summary_status='queued')   AS summary_queued,
+              count(*) FILTER (WHERE analytics_status='queued') AS analytics_queued,
+              min(created_at) FILTER (WHERE status='queued')    AS oldest_queued_at
+            FROM recordings
+        """)
+        row = cur.fetchone() or {}
+    oldest = row.get("oldest_queued_at")
+    row["oldest_queued_age_s"] = round((_now() - oldest).total_seconds(), 1) if oldest else None
+    row["oldest_queued_at"] = oldest.isoformat() if oldest else None
+    row["paused"] = bool(m.get("paused", False))
+    row["paused_by"] = m.get("by")
+    row["paused_at"] = m.get("at")
+    # drained = paused AND nothing still running (safe to release GPU / start isolated V2)
+    row["drained"] = bool(row["paused"] and (row.get("running") or 0) == 0)
+    return row
 
 
 # ---------------------------------------------------------------- admin users

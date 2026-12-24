@@ -310,8 +310,14 @@ def _autoscaler_loop():
             if not _autoscale:
                 idle_since = None
                 continue
-            counts = db.queue_counts()
-            demand = counts.get("queued", 0) + counts.get("running", 0)
+            # Maintenance mode: claims are blocked at the DB, so don't burst the pool toward a
+            # growing (unclaimable) backlog — treat demand as 0 so workers settle to baseline.
+            if db.transcription_paused():
+                demand = 0
+                counts = {}
+            else:
+                counts = db.queue_counts()
+                demand = counts.get("queued", 0) + counts.get("running", 0)
             cur = current_concurrency()
             if demand > cur:
                 # scale UP toward the backlog, capped by the live headroom ceiling — drain fast

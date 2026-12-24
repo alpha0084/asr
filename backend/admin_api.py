@@ -436,6 +436,19 @@ def queue():
     return jobs.queue_status()
 
 
+@router.get("/maintenance", dependencies=_ADMIN, summary="Maintenance-mode status + queue drain view")
+def maintenance_status():
+    return db.maintenance_status()
+
+
+@router.put("/maintenance", dependencies=_ADMIN, summary="Toggle transcription maintenance pause")
+def set_maintenance(paused: bool, me: dict = Depends(admin_auth.require_admin)):
+    # Durable pause: workers stop CLAIMING new jobs (claim SQL is gated); API keeps accepting +
+    # persisting submissions; in-flight jobs finish. Admin-only. Survives restarts.
+    db.set_transcription_paused(paused, by=me.get("email") if isinstance(me, dict) else None)
+    return db.maintenance_status()
+
+
 @router.get("/webhooks", dependencies=_ADMIN, summary="Webhook delivery log")
 def webhook_log(task_id: str | None = None, limit: int = 200):
     return db.list_webhook_events(limit=limit, task_id=task_id)
