@@ -22,6 +22,11 @@ Living development log (spec §42). Branch `feat/asr-v2` off `development`. No p
 - Isolated packaging: `requirements-v2.txt`, `requirements-indictrans2.txt`, `deploy/Dockerfile.v2`, `deploy/Dockerfile.indictrans2`, `deploy/docker-compose.v2.yml`.
 - Benchmark harness: `benchmarks/asr_bench.py` (Experiment B).
 
+## Validation audit (4bec7dd) — VERIFIED-ONLY status
+- VERIFIED (Mac, code + CPU tests): baseline `4bec7dd`; V1 untouched (0 diff on jobs/runner/public/db/server/prod-compose); V2 dormant (no jobs.py hook); 47/47 CPU tests pass; Gemini absent from V2 graph (comment only); engine-registry blocker fixed; P0/P1 code markers all present; P2 NOT implemented (ingest.py 0-diff, no activation hook, no lock file, diar revision unpinned).
+- NOT_STARTED / NOT_VERIFIED (needs the box, nighttime): real-model smoke, experiments A–E, playground reproduction, Indic-Core-selected-at-runtime, LID accuracy, production-safety-during-test metrics, dataset counts on the box, container-commit match. All accuracy = NOT_MEASURED.
+- Full audit: docs/ASR_V2_VALIDATION_AUDIT.md, ASR_V2_COMPLETION_MATRIX.md, ASR_V2_PLAYGROUND_COMPARISON.md, ASR_V2_RUNTIME_VALIDATION.md.
+
 ## P0+P1 remediation DONE (b491de3) — approved post-audit
 GPU admission fail-closed + diar/LID/translation/roles gated; dedicated-ollama code guard; wrong-script validator; configurable ASR attempt budget; sustained-evidence language decision; graceful diarization/LID failure (no invented roles); V1-compatible roles contract (+ rich `speaker_roles`); denoise flag fixed; shared Malayalam-safe benchmark metrics + provenance + clean/flagged cohorts; mocked end-to-end tests (14 cases). 5 unit/integration suites green. V1 untouched; V2 dormant. P2 (ingest SSRF/timeout, overlap talk-stats, lock file, pinned diar revision, shadow integration, rollback drill) remain rollout blockers. NEXT = nighttime GPU smoke (2-3 calls) → approval gate → Experiment B. Also pending: playground-vs-V2 controlled comparison (A-E) to confirm V2 doesn't degrade the known-good Indic-Core playground output.
 
