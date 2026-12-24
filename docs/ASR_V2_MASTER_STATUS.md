@@ -68,6 +68,21 @@ ASR V2 is **code-complete and CPU-test-green**, but it is **not runtime-validate
 | Maintenance pause (durable, race-free) | CODE + **REAL-PG + SANDBOX-APP VERIFIED** | `db.py`/`jobs.py`/`admin_api.py`; Agent B 2026-12-24: 11-scenario pass **+ admin endpoints (200/401) + app&Postgres restart durability** |
 | 47 CPU tests | PASS (Mac, 2026-12-24) | `.venv` pytest: `47 passed` |
 
+## Durable ingestion — review round 3: 4 reproduced defects + persistent retry (2026-12-24, 319b47d/c72c84e)
+Fixed all four defects the remote agent reproduced on d255d52, each with a regression test:
+**(1)** requeue-failed left jobs unclaimable → `requeue_failed` is now ingest-aware (durable→done,
+re-acquirable→queued, legacy→plain); **(2)** truncated download accepted → Content-Length validated,
+short body = incomplete_read; **(3)** mid-stream reset/EOF not retried → now caught as transient,
+partial temp removed, never appended; **(4)** temporary DNS failure → now `dns_failure` (transient),
+SSRF stays permanent. Added **persistent long-horizon retry** (§2): short in-claim burst + DB
+reschedule (`next_attempt_at`, capped jittered backoff) across the URL TTL, restart-surviving, no
+thread held; terminal only past the acquisition deadline. Added **automatic retention** (§3, opt-in,
+advisory-lock single-owner) and **capacity-based defaults** (§4: 50 MiB/download, 50 GB budget, 50 GiB
+reserve, 80/90% levels). **§5 async-exposure evaluated** (`ASR_INGESTION_CAPACITY.md`): at measured
+traffic the accept→durable window is minutes vs a 6 h TTL → no-loss met without an API-contract change;
+irreducible residuals surface as visible errors. Tests: recording_store 20 offline + real-HTTP;
+real-PG scenarios now 19. 48/48 CPU tests pass.
+
 ## Durable ingestion — review-remediation round 2 (2026-12-24, commits c25fd8f/ef65b26/6462288)
 Addressed the implementation-review items: **§6 SSRF** now pins the connection to a validated public
 IP (closes TOCTOU/DNS-rebinding), ignores env proxies, blocks the metadata endpoint + IPv6 ULA,

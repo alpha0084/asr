@@ -34,8 +34,8 @@ Classification: **P0** blocks safe testing / risks data loss · **P1** blocks ac
 | P2-4 | Production monitoring/watchdog metrics (before/during/after) | B | PARTIAL (watchdog for smoke) | Prove zero prod impact during maintenance. | with smoke |
 | P2-5 | Shadow integration (if required) | A+B | NOT_STARTED | Optional de-risking; decide after A–E. | 1 session if chosen |
 | P2-6 | Maintenance mode shipped to shared stack (requires a V1 deploy — pause code is in shared `db.py`/`jobs.py`, not V2-dormant) | A+B | NOT_STARTED | Pause can't be used in prod until the shared stack carries it. | deploy window |
-| P2-7 | Scheduled long-horizon re-drive of transient-exhausted acquisitions (persisted next-retry ts, spread across the 6 h TTL) | A | NOT_STARTED | Current: bounded burst within one claim + restart re-claim. Enhancement reduces loss on sustained provider flakiness. | 0.5 session |
-| P2-8 | Auto-schedule the retention reaper (daily timer) once capacity numbers are in | A | NOT_STARTED (manual endpoint exists) | Hands-off retention. | small |
+| P2-7 | Scheduled long-horizon re-drive of transient-exhausted acquisitions (persisted next-retry ts, spread across the 6 h TTL) | A | **DONE** (commit 319b47d) — next_attempt_at reschedule, restart-surviving | — | — |
+| P2-8 | Auto-schedule the retention reaper (daily timer) | A | **DONE** (commit c72c84e) — opt-in, advisory-lock single-owner | — | — |
 
 **Durable-ingestion review items — status after commits c25fd8f/ef65b26/6462288:** §1 async flow + failure webhooks DONE; §2 dedicated pool + expiry-priority DONE; §3 storage admission DONE (reaper-swept partials); §4 retention reaper + dry-run DONE; §5 fsync/atomic-publish + exists-guard DONE; §6 pinned-IP/anti-rebind/anti-proxy/metadata/IPv6/wall-timeout DONE; §7 retry across restarts DONE (scheduled re-drive = P2-7); §8 durable volume CONFIRMED. Real-PG scenarios 12–17 + real-HTTP = **PENDING box**.
 
