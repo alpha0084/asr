@@ -236,7 +236,38 @@ def main(tmp):
     r = rs.acquire(GOOD, tmp, "job23", opener=_malformed, sleep=NOSLEEP, rng=RNG)
     check((not r.ok) and r.reason == "malformed_response" and r.transient, f"23 malformed: {r.as_dict()}")
 
-    print("recording_store unit tests OK — 24 checks")
+    # 24 (P1 defect 5): storage accounting — budget enforced via live reservations + added bytes,
+    # not a stale cache. per_download 1 MB, budget 10 MB.
+    _saved = (config.INGEST_MAX_BYTES, config.INGEST_MAX_STORAGE_BYTES,
+              config.INGEST_MIN_FREE_DISK_BYTES, config.RECORDING_STORE_DIR)
+    config.INGEST_MAX_BYTES = 1 * 1024 * 1024
+    config.INGEST_MAX_STORAGE_BYTES = 10 * 1024 * 1024
+    config.INGEST_MIN_FREE_DISK_BYTES = 1024          # tiny so only the budget gates
+    config.RECORDING_STORE_DIR = rs.Path(tmp)
+    rs._store_cache["bytes"] = None                   # force a fresh walk
+    with rs._acct_lock:
+        rs._reserved = 0
+        rs._added_since_walk = 0
+    try:
+        check(rs.storage_status(count_store_bytes=True)["admit"] is True, "24 empty admits")
+        for _ in range(10):                           # 10 in-flight × 1 MB == budget → next denied
+            rs.reserve_download()
+        s = rs.storage_status(count_store_bytes=True)
+        check(s["admit"] is False and "budget" in s["reason"], f"24 concurrent reservations gate: {s}")
+        for _ in range(10):
+            rs.release_download(nbytes=1024 * 1024, ok=True)   # they all landed
+        s = rs.storage_status(count_store_bytes=True)
+        check(s["admit"] is False and s["store_bytes"] >= 10 * 1024 * 1024,
+              f"24 landed bytes counted immediately (no stale under-count): {s}")
+    finally:
+        (config.INGEST_MAX_BYTES, config.INGEST_MAX_STORAGE_BYTES,
+         config.INGEST_MIN_FREE_DISK_BYTES, config.RECORDING_STORE_DIR) = _saved
+        with rs._acct_lock:
+            rs._reserved = 0
+            rs._added_since_walk = 0
+        rs._store_cache["bytes"] = None
+
+    print("recording_store unit tests OK — 25 checks")
 
 
 def test_recording_store(tmp_path):
@@ -266,15 +297,38 @@ def _real_http_test(tmp):
     port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
+
+    class Stall(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            import time as _t
+            _t.sleep(10)                 # never respond within the deadline
+        def log_message(self, *a):
+            pass
+
+    stall = http.server.HTTPServer(("127.0.0.1", 0), Stall)
+    sport = stall.server_address[1]
+    threading.Thread(target=stall.serve_forever, daemon=True).start()
     try:
         import hashlib
+        import time as _t
         r = rs.acquire(f"http://127.0.0.1:{port}/rec.mp3", tmp, "realjob", sleep=NOSLEEP, rng=RNG)
         check(r.ok and r.nbytes == len(payload), f"real-http ok: {r.as_dict()}")
         check(r.sha256 == hashlib.sha256(payload).hexdigest(), "real-http checksum matches")
         check(Path(r.path).read_bytes() == payload, "real-http file bytes match")
-        print("recording_store REAL-HTTP test OK")
+        # DEADLINE (box defect 1): a silent/stalling server must be cut at the hard deadline, not hang.
+        _saved_dl = config.INGEST_ATTEMPT_DEADLINE_S
+        config.INGEST_ATTEMPT_DEADLINE_S = 1.0
+        t0 = _t.monotonic()
+        r = rs.acquire(f"http://127.0.0.1:{sport}/rec.mp3", tmp, "stalljob",
+                       max_retries=0, sleep=NOSLEEP, rng=RNG)
+        elapsed = _t.monotonic() - t0
+        config.INGEST_ATTEMPT_DEADLINE_S = _saved_dl
+        check((not r.ok) and r.transient and elapsed < 5,
+              f"real-http deadline enforced ({elapsed:.1f}s, {r.reason}): {r.as_dict()}")
+        print("recording_store REAL-HTTP test OK (incl hard deadline)")
     finally:
         srv.shutdown()
+        stall.shutdown()
         config.INGEST_ALLOW_PRIVATE_HOSTS = False
 
 

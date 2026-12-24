@@ -488,6 +488,32 @@ def clear_local_path(tid: str):
                     (_now(), tid))
 
 
+def reap_claim(tid: str, cutoff_iso: str) -> bool:
+    """ATOMICALLY re-validate eligibility AND clear local_path in one statement, closing the
+    select-then-delete race: if the job became active/retryable AFTER candidate selection (status no
+    longer terminal, a stage re-queued, updated_at bumped, mid-acquisition) the WHERE won't match and
+    we DON'T clear it → the caller must NOT unlink the file. Returns True iff it was cleared here."""
+    with _conn() as c, c.cursor() as cur:
+        cur.execute("""
+            UPDATE recordings SET local_path=NULL, updated_at=%s
+            WHERE id=%s AND local_path IS NOT NULL AND updated_at < %s::timestamptz
+              AND status IN ('done','error')
+              AND COALESCE(summary_status,'')  NOT IN ('queued','running')
+              AND COALESCE(analytics_status,'') NOT IN ('queued','running')
+              AND COALESCE(ingest_status,'')    NOT IN ('queued','running')
+            RETURNING id
+        """, (_now(), tid, cutoff_iso))
+        return cur.fetchone() is not None
+
+
+def running_ingest_ids() -> set:
+    """Job ids currently acquiring (ingest_status='running') — their '.part' temps are ACTIVE and
+    must never be swept regardless of age."""
+    with _conn() as c, c.cursor() as cur:
+        cur.execute("SELECT id FROM recordings WHERE ingest_status='running'")
+        return {r[0] for r in cur.fetchall()}
+
+
 _REAP_LOCK_KEY = 982451653      # arbitrary constant for pg_advisory_lock (single-owner reaper)
 
 

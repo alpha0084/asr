@@ -184,6 +184,10 @@ INGEST_MAX_BYTES = int(os.getenv("INGEST_MAX_BYTES", str(50 * 1024 * 1024)))    
 INGEST_CONNECT_TIMEOUT = float(os.getenv("INGEST_CONNECT_TIMEOUT", "10"))       # seconds
 INGEST_READ_TIMEOUT = float(os.getenv("INGEST_READ_TIMEOUT", "60"))             # per-socket-op
 INGEST_WALL_TIMEOUT = float(os.getenv("INGEST_WALL_TIMEOUT", "600"))            # whole-download cap (anti-slow-loris)
+# HARD end-to-end per-attempt deadline enforced by a watchdog that CLOSES the socket (so a blocked
+# connect / header-read / body-read actually unblocks and fails transient) — not just a between-reads
+# time check. Covers connection + headers + body. The box sets this low (e.g. 3s) for testing.
+INGEST_ATTEMPT_DEADLINE_S = float(os.getenv("INGEST_ATTEMPT_DEADLINE_S", "120"))
 INGEST_MAX_REDIRECTS = int(os.getenv("INGEST_MAX_REDIRECTS", "3"))
 # Dedicated acquisition threads, separate from the transcription pool so ingestion is never
 # starved by long/queued transcriptions. Only spawned when V2_DURABLE_INGEST is on.

@@ -83,16 +83,41 @@ def _dir_bytes(root: Path) -> int:
     return total
 
 
+import threading as _threading
+
 _store_cache = {"at": -1e9, "bytes": None}
+_acct_lock = _threading.Lock()
+_reserved = 0            # in-flight downloads, each reserves one worst-case per_download
+_added_since_walk = 0    # ACTUAL bytes landed since the last store walk (fixes stale under-counting)
+
+
+def reserve_download():
+    """Call before starting a download so concurrent admissions account for it immediately."""
+    global _reserved
+    with _acct_lock:
+        _reserved += 1
+
+
+def release_download(nbytes: int = 0, ok: bool = False):
+    """Call when a download finishes; on success its bytes count against the budget at once (no
+    waiting for the next cache walk — this is what prevented the budget overrun under load)."""
+    global _reserved, _added_since_walk
+    with _acct_lock:
+        _reserved = max(0, _reserved - 1)
+        if ok and nbytes:
+            _added_since_walk += nbytes
 
 
 def _store_bytes_cached(root: Path) -> int:
-    """Store-size walk, cached for INGEST_STORE_WALK_CACHE_S so the per-claim admission check stays
-    cheap under load (the free-disk statvfs is already cheap; the recursive walk is not)."""
+    """Store-size walk, cached for INGEST_STORE_WALK_CACHE_S so the per-claim check stays cheap. The
+    walk counts everything on disk, so reset the added-since-walk delta when it refreshes."""
+    global _added_since_walk
     now = time.monotonic()
     if _store_cache["bytes"] is None or now - _store_cache["at"] > config.INGEST_STORE_WALK_CACHE_S:
         _store_cache["bytes"] = _dir_bytes(root)
         _store_cache["at"] = now
+        with _acct_lock:
+            _added_since_walk = 0
     return _store_cache["bytes"]
 
 
@@ -108,19 +133,22 @@ def storage_status(root=None, *, count_store_bytes: bool = False) -> dict:
     reserve = config.INGEST_MIN_FREE_DISK_BYTES
     per_download = config.INGEST_MAX_BYTES
     cap = config.INGEST_MAX_STORAGE_BYTES
-    # Reserve for ALL concurrent ingestion workers, not one: N workers can pass this check at the same
-    # instant and each start a download, so admit only if there's worst-case room for all of them.
-    concurrent_reserve = max(1, config.INGEST_WORKERS) * per_download
+    with _acct_lock:
+        reserved_n = _reserved
+        added = _added_since_walk
+    # account for in-flight reservations + THIS prospective download (worst-case per_download each)
+    inflight_reserve = (reserved_n + 1) * per_download
     admit, reason = True, ""
-    if du.free - concurrent_reserve < reserve:
-        admit, reason = False, f"free {du.free} - {concurrent_reserve} (workers×max) < reserve {reserve}"
+    if du.free - inflight_reserve < reserve:
+        admit, reason = False, f"free {du.free} - {inflight_reserve} (in-flight+1) < reserve {reserve}"
     store_bytes = None
     used_pct = None
     if count_store_bytes and cap > 0:
-        store_bytes = _store_bytes_cached(root)
+        # current usage = last walk + actual bytes landed since (no stale under-count)
+        store_bytes = _store_bytes_cached(root) + added
         used_pct = round(store_bytes / cap * 100, 1)
-        if store_bytes + concurrent_reserve > cap:
-            admit, reason = False, f"store {store_bytes} + {concurrent_reserve} (workers×max) > budget {cap}"
+        if store_bytes + inflight_reserve > cap:
+            admit, reason = False, f"store {store_bytes} + {inflight_reserve} (in-flight+1) > budget {cap}"
     level = "ok"
     if used_pct is not None:
         if used_pct >= config.INGEST_STORAGE_CRIT_PCT:
@@ -169,34 +197,47 @@ def reap(*, dry_run: bool = True, retention_days: int | None = None, now=None) -
 
 
 def _reap_body(db, root, cutoff, grace_cutoff, dry_run, stats):
-    # (a) retention: terminal + aged-out recordings
+    # (a) retention: terminal + aged-out recordings. Deletion is ATOMICALLY re-validated (reap_claim)
+    # so a job that becomes active/retryable AFTER candidate selection is never deleted out from under.
     for row in db.ingest_reap_candidates(cutoff):
         p = row.get("local_path")
         try:
             size = Path(p).stat().st_size if p and Path(p).exists() else 0
         except OSError:
             size = 0
+        if dry_run:
+            stats["retained_deleted"] += 1
+            stats["retained_bytes"] += size
+            if len(stats["examples"]) < 10:
+                stats["examples"].append({"id": row["id"], "path": p, "bytes": size})
+            continue
+        # atomic: only unlink if the row is STILL eligible at delete time (re-checked in SQL)
+        if not db.reap_claim(row["id"], cutoff):
+            stats["skipped_reactivated"] = stats.get("skipped_reactivated", 0) + 1
+            continue
         stats["retained_deleted"] += 1
         stats["retained_bytes"] += size
-        if len(stats["examples"]) < 10:
-            stats["examples"].append({"id": row["id"], "path": p, "bytes": size})
-        if not dry_run:
-            try:
-                if p and Path(p).exists():
-                    Path(p).unlink()
-                db.clear_local_path(row["id"])
-            except OSError:
-                stats["errors"] += 1
+        try:
+            if p and Path(p).exists():
+                Path(p).unlink()
+        except OSError:
+            stats["errors"] += 1
 
-    # (b)/(c) disk sweep: orphan files (no DB row references them) + stale partials — but NEVER a
-    # file younger than the grace window (protects in-flight '.part' + just-published audio whose
-    # local_path DB write is still in flight). known_local_paths() fetched fresh here.
+    # (b)/(c) disk sweep: orphan files (no DB row references them) + stale partials — NEVER a file
+    # younger than the grace window, and NEVER a '.part' owned by a currently-RUNNING acquisition
+    # (active temp, protected regardless of age). known_local_paths()/running fetched fresh here.
     if root.exists():
         live = db.known_local_paths()
+        running = db.running_ingest_ids()
         for f in root.rglob("*"):
             try:
                 if not f.is_file():
                     continue
+                if f.name.endswith(".part"):
+                    owner = f.name.split(".")[1] if f.name.count(".") >= 2 else None
+                    if owner in running:               # active download — protect regardless of age
+                        stats["skipped_active_part"] = stats.get("skipped_active_part", 0) + 1
+                        continue
                 try:
                     if f.stat().st_mtime > grace_cutoff:   # too young to safely delete
                         stats["skipped_young"] += 1
@@ -325,9 +366,36 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
+class _DeadlineResponse:
+    """Wraps an http.client response + its connection + a watchdog timer. The timer closes the socket
+    at the HARD deadline, so a blocked getresponse()/read() raises instead of hanging forever. Delegates
+    .status/.getheader/.read; close() cancels the timer and shuts the connection."""
+    def __init__(self, resp, conn, timer):
+        self._resp, self._conn, self._timer = resp, conn, timer
+        self.status = getattr(resp, "status", 200)
+
+    def getheader(self, name, default=None):
+        return self._resp.getheader(name, default)
+
+    def read(self, n=-1):
+        return self._resp.read(n)
+
+    def close(self):
+        try:
+            self._timer.cancel()
+        except Exception:
+            pass
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+
+
 def _pinned_opener(url: str, timeout: float):
-    """Open `url` with NO auto-redirect and NO proxy, pinned to a validated public IP.
-    Returns an http.client.HTTPResponse (.status, .getheader, .read). Raises SSRFError / OSError."""
+    """Open `url` with NO auto-redirect and NO proxy, pinned to a validated public IP, under a HARD
+    end-to-end deadline (a watchdog closes the socket at INGEST_ATTEMPT_DEADLINE_S). Returns a
+    _DeadlineResponse. Raises SSRFError / DNSError / OSError / http.client.HTTPException."""
+    import threading
     p = urlparse(url)
     host, scheme = p.hostname, p.scheme
     port = p.port or (443 if scheme == "https" else 80)
@@ -335,13 +403,37 @@ def _pinned_opener(url: str, timeout: float):
     path = p.path or "/"
     if p.query:
         path += "?" + p.query
+    deadline = config.INGEST_ATTEMPT_DEADLINE_S
+    # connect/op socket timeout is the min of the read timeout and the hard deadline
+    sock_timeout = min(timeout, deadline) if deadline else timeout
     if scheme == "https":
-        conn = _PinnedHTTPSConnection(host, ip, port=port, timeout=timeout,
+        conn = _PinnedHTTPSConnection(host, ip, port=port, timeout=sock_timeout,
                                       context=ssl.create_default_context())
     else:
-        conn = _PinnedHTTPConnection(host, ip, port=port, timeout=timeout)
-    conn.request("GET", path, headers={"User-Agent": "asr-ingest/1.0", "Host": host})
-    return conn.getresponse()
+        conn = _PinnedHTTPConnection(host, ip, port=port, timeout=sock_timeout)
+    # Arm the watchdog BEFORE request/getresponse so hung headers are cut too; it stays armed through
+    # the body read and is cancelled by _DeadlineResponse.close() when the caller is done.
+    timer = threading.Timer(deadline, conn.close) if deadline else None
+    if timer:
+        timer.daemon = True
+        timer.start()
+    try:
+        conn.request("GET", path, headers={"User-Agent": "asr-ingest/1.0", "Host": host})
+        resp = conn.getresponse()
+    except Exception:
+        if timer:
+            timer.cancel()
+        conn.close()
+        raise
+    return _DeadlineResponse(resp, conn, timer) if timer else resp
+
+
+def _safe_close(resp):
+    try:
+        if resp is not None and hasattr(resp, "close"):
+            resp.close()
+    except Exception:
+        pass
 
 
 def _classify_http(code: int) -> tuple[str, bool]:
@@ -389,12 +481,14 @@ def _attempt_once(url, dest_dir, job_id, opener) -> AcquireResult:
         status = int(getattr(resp, "status", 200) or 200)
         if status in _REDIRECT_CODES:
             loc = resp.getheader("Location") if hasattr(resp, "getheader") else None
+            _safe_close(resp)                             # cancel the watchdog before the next hop
             if not loc:
                 return AcquireResult(False, reason="redirect_rejected",
                                      detail="3xx without Location", transient=False)
             current = urljoin(current, loc)
             continue
         if status >= 400:
+            _safe_close(resp)
             reason, transient = _classify_http(status)
             return AcquireResult(False, reason=reason, detail=f"HTTP {status}", transient=transient)
 
@@ -409,7 +503,11 @@ def _attempt_once(url, dest_dir, job_id, opener) -> AcquireResult:
                 expected = None
 
         # 2xx → stream to a NEW temp file (never appended) under the byte cap + wall timeout.
-        Path(dest_dir).mkdir(parents=True, exist_ok=True)
+        try:                                              # folder creation can fail transiently (defect 4)
+            Path(dest_dir).mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            _safe_close(resp)
+            return AcquireResult(False, reason="fs_error", detail=f"mkdir: {e}", transient=True)
         tmp = Path(dest_dir) / f".{job_id}.{uuid.uuid4().hex}.part"
         sha = hashlib.sha256()
         total = 0
@@ -463,7 +561,10 @@ def _attempt_once(url, dest_dir, job_id, opener) -> AcquireResult:
                                      detail=f"got {total} of {expected} bytes", transient=True)
             name = Path(unquote(urlparse(url).path)).name or "recording"
             final = Path(dest_dir) / f"{job_id}_{name}"
-            os.replace(tmp, final)                        # atomic publish
+            try:
+                os.replace(tmp, final)                    # atomic publish
+            except OSError as e:                          # rename/permission failure → retryable (defect 4)
+                return AcquireResult(False, reason="fs_error", detail=f"rename: {e}", transient=True)
             tmp = None
             try:                                          # fsync the directory entry too
                 dfd = os.open(str(dest_dir), os.O_RDONLY)
@@ -475,6 +576,7 @@ def _attempt_once(url, dest_dir, job_id, opener) -> AcquireResult:
                 pass                                      # best-effort (not all FS/platforms)
             return AcquireResult(True, path=final, sha256=sha.hexdigest(), nbytes=total)
         finally:
+            _safe_close(resp)                             # cancel the watchdog + close the socket
             if tmp is not None and Path(tmp).exists():
                 Path(tmp).unlink(missing_ok=True)
     return AcquireResult(False, reason="too_many_redirects",

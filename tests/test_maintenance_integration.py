@@ -359,7 +359,36 @@ def main():
             _rs.config.RECORDING_STORE_DIR = _saved_root
             __import__("shutil").rmtree(tmpd, ignore_errors=True)
 
-        print("maintenance integration tests OK — 23 scenarios "
+        # --- 24 (P0-3 race): reap_claim revalidates atomically — a row reactivated after candidate
+        # selection is NOT deleted (grace alone can't catch this).
+        import tempfile as _tf2
+        from backend.pipeline import recording_store as _rs2
+        _cleanup()
+        tmpd2 = _tf2.mkdtemp(prefix="mtest_reapclaim_")
+        aged = _PREFIX + uuid.uuid4().hex[:10]
+        fp = os.path.join(tmpd2, f"{aged}_r.wav")
+        with open(fp, "wb") as fh:
+            fh.write(b"q" * 10)
+        db.enqueue_recording(aged, "r", "https://p.invalid/r", {})
+        db.set_recording(aged, status="done", local_path=fp)
+        with db._conn() as c, c.cursor() as cur:   # make it look aged-out
+            cur.execute("UPDATE recordings SET updated_at='2000-01-01' WHERE id=%s", (aged,))
+        cutoff = "2001-01-01T00:00:00+00:00"
+        # simulate reactivation AFTER candidate selection: a retranscribe flips it back to active
+        db.reset_for_retranscribe(aged)
+        claimed = db.reap_claim(aged, cutoff)      # must refuse — row no longer terminal/aged
+        assert claimed is False and os.path.exists(fp), "24 reactivated row NOT reaped (atomic revalidate)"
+        __import__("shutil").rmtree(tmpd2, ignore_errors=True)
+
+        # --- 25 (P0-3): an active '.part' (owner currently ingest_status='running') is protected
+        _cleanup()
+        act = _PREFIX + uuid.uuid4().hex[:10]
+        db.enqueue_recording(act, "r", "https://p.invalid/r", {}, ingest_status="queued")
+        db.set_recording(act, ingest_status="running")
+        running = db.running_ingest_ids()
+        assert act in running, f"25 running id reported: {running}"
+
+        print("maintenance integration tests OK — 25 scenarios "
               f"(FIFO order {order == [a, b, cjob]}, concurrency {len(jobs)} jobs no-loss/no-dup, "
               "durable-ingest claim/gate/requeue/resume)")
     finally:

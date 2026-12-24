@@ -551,6 +551,8 @@ def _run_ingest(claim):
 
     _set_live(jid, stage="Acquiring", detail=None)
     db.set_recording(jid, stage="Acquiring")
+    recording_store.reserve_download()       # count this in-flight download against the budget now
+    res = None
     try:
         res = recording_store.acquire(src, dest, jid, remaining_ttl_s=remaining,
                                       max_retries=config.INGEST_INCLAIM_RETRIES,
@@ -560,11 +562,13 @@ def _run_ingest(claim):
                              ingest_error=f"acquire_crash:{type(e).__name__}",
                              ingest_failure_category="permanent",
                              status="error", error=f"ingest: {type(e).__name__}: {e}")
+        recording_store.release_download(ok=False)
         webhooks.emit(get_job(jid), "error")
         _clear_live(jid)
         return
     total = attempts0 + res.attempts
     if res.ok:
+        recording_store.release_download(nbytes=res.nbytes, ok=True)   # bytes count now, not next walk
         db.set_ingest_result(jid, ingest_status="done", local_path=str(res.path),
                              audio_sha256=res.sha256, audio_bytes=res.nbytes,
                              ingest_attempts=total)
@@ -573,6 +577,7 @@ def _run_ingest(claim):
         _clear_live(jid)
         return
 
+    recording_store.release_download(ok=False)
     past_deadline = datetime.now(timezone.utc) >= deadline
     if res.transient and not past_deadline:
         # RESCHEDULE for a later claim — no thread held asleep; schedule persists across restarts.
