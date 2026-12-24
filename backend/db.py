@@ -473,8 +473,9 @@ def maintenance_status() -> dict:
         round((datetime.now(timezone.utc) - oldest).total_seconds(), 1) if oldest else None)
     row["oldest_queued_at"] = oldest.isoformat() if oldest else None
     row["paused"] = bool(m.get("paused", False))
-    row["paused_by"] = m.get("by")
-    row["paused_at"] = m.get("at")
+    # who/when of the LAST pause-flag change (pause OR resume) — not necessarily a pause
+    row["changed_by"] = m.get("by")
+    row["changed_at"] = m.get("at")
     # drained = paused AND nothing still running (safe to release GPU / start isolated V2)
     row["drained"] = bool(row["paused"] and (row.get("running") or 0) == 0)
     return row

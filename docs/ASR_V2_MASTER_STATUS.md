@@ -34,7 +34,8 @@ ASR V2 is **code-complete and CPU-test-green**, but it is **not runtime-validate
 **Direct contact:** Agent A **cannot** call Agent B directly. Status below is from Agent B's in-session reports; a fresh self-contained status-request prompt is in `ASR_V2_AGENT_COORDINATION.md` §"Agent B status request".
 
 **Last confirmed (this session):**
-- Ran the maintenance integration test twice on a throwaway Postgres 18 container: **both exit 0**, "maintenance integration tests OK". Containers removed, no rows left, V1 healthy, nothing deployed.
+- **Maintenance pause fully validated on `e63201a`** (2026-12-24): 11-scenario integration test exit 0; admin endpoints 200 with token / 401 without, pause→resume round-trip; **app + Postgres restart** with paused+3 queued jobs surviving and recovered on resume. Isolated sandbox (no GPU/internet/prod settings), removed after; V1 healthy.
+- Status snapshot 06:48 UTC: V2 idle; idle-gate `gate.sh` PID 403992 **sleeping** until 18:00 UTC (gives up 02:00 UTC); sandbox clean @ `e63201a`; V2 image still built from `c2cda15` (rebuilds from `4bec7dd` tonight); no V2 containers running; RTX 5090 1% util, 14.8 GB free, V1 Qwen 7B loaded. V1 up 25.5 h, 0 restarts, 599 jobs/last-hour 0 failures, tunnel clean.
 - Produced the recording-URL facts: links are **signed, ~6 h TTL** (359–375 min across 51,805 jobs/14 days), **no re-sign credential on the box**, probable stable object path `<tenant>/<date>/<uuid>.mp3` (unconfirmed reissue), origin retention **unknown** (404s ambiguous).
 - Idle-gate shell running for the **18:00 UTC** smoke window (expected behaviour: sleeps, no output until the window opens; check-only, will not auto-run Experiment B).
 
@@ -64,7 +65,7 @@ ASR V2 is **code-complete and CPU-test-green**, but it is **not runtime-validate
 | Benchmark normalization + provenance | CODE | `benchmarks/metrics.py`, `asr_bench.py`, `pipeline_bench.py` |
 | Gemini removal from V2 | VERIFIED | grep: no gemini/genai refs in `engines/`+`runner_v2` |
 | Production isolation (V2 pipeline dormant) | VERIFIED | `git diff origin/development..origin/feat/asr-v2`: V1 hot files `server.py`/`public.py`/`runner.py`/`pipeline/jobs.py` identical |
-| Maintenance pause (durable, race-free) | CODE + **REAL-PG VERIFIED** | `db.py`/`jobs.py`/`admin_api.py`; Agent B 11-scenario pass |
+| Maintenance pause (durable, race-free) | CODE + **REAL-PG + SANDBOX-APP VERIFIED** | `db.py`/`jobs.py`/`admin_api.py`; Agent B 2026-12-24: 11-scenario pass **+ admin endpoints (200/401) + app&Postgres restart durability** |
 | 47 CPU tests | PASS (Mac, 2026-12-24) | `.venv` pytest: `47 passed` |
 
 ## Work in progress (actually executing)

@@ -40,11 +40,15 @@ Columns: Code / Unit / Mock-integ / Real-model / E2E / Accuracy-bench / Prod-rea
 | Autoscaler pause behaviour | IMPLEMENTED | `jobs.py _autoscaler_loop` demand=0 when paused |
 | Graceful in-flight draining | IMPLEMENTED (reflected) | running-untouched scenario; `drained` flag |
 | Queue persistence | IMPLEMENTED + real-PG tested | durable-while-paused scenario; Postgres `queued` |
+| Admin endpoints (HTTP, auth) | IMPLEMENTED + sandbox-verified | Agent B 2026-12-24: GET/PUT 200 w/ token, **401 without**; pause/resume round-trip |
+| Restart durability (app + Postgres) | IMPLEMENTED + sandbox-verified | Agent B: paused+3 queued survived app **and** Postgres restart; workers recovered all 3 on resume |
 | Webhook continuity | IMPLEMENTED (design intact) | durable `webhook_events`; not re-tested this round |
 | GPU model unloading | NOT_IMPLEMENTED (manual) | rollback plan step 3 is manual (stop ollama-v2) |
 | Maintenance observability / backlog monitor | IMPLEMENTED | `maintenance_status()` counts + oldest-queued age + drained |
 | Maintenance exit | IMPLEMENTED + tested | resume-FIFO scenario |
 | V1 recovery | IMPLEMENTED (requeue) | `requeue_running` + restart-recovery scenario |
+| Status field naming | FIXED 2026-12-24 | `paused_at`/`paused_by` → `changed_at`/`changed_by` (truthful after a resume) |
+| Admin session survives restart | KNOWN LIMIT (ops) | Agent B: admin must re-login after an app restart to resume — operational, not a data risk |
 | **Shipped to shared prod stack** | **NOT_READY** | pause code lives in shared `db.py`/`jobs.py`; needs a V1 deploy to activate (not V2-dormant) |
 
 ## §7 Durable recording ingestion status
@@ -76,8 +80,8 @@ Columns: Code / Unit / Mock-integ / Real-model / E2E / Accuracy-bench / Prod-rea
 | Graceful worker draining | ✅ real-PG | running-untouched + drained |
 | Resume + FIFO backlog | ✅ real-PG | resume scenario |
 | Restart recovery (requeue) | ✅ real-PG | requeue scenario |
-| Admin endpoints (HTTP) | ❌ | needs running app — manual curl on box |
-| Full app + Postgres process restart | ❌ | needs sandbox app — manual on box |
+| Admin endpoints (HTTP) + auth | ✅ sandbox | Agent B 2026-12-24: 200 w/ token, 401 without |
+| Full app + Postgres process restart | ✅ sandbox | Agent B 2026-12-24: paused+3 queued survived, recovered on resume |
 | Recording ingestion during maintenance | ❌ | Strategy A not built |
 | Expired-URL recovery | ❌ | Strategy A not built |
 | Interrupted download | ❌ | Strategy A not built |
