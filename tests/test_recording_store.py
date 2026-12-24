@@ -217,7 +217,26 @@ def main(tmp):
     check((not r.ok) and r.reason == "dns_failure" and r.transient
           and r.attempts == config.INGEST_MAX_RETRIES + 1, f"19 dns-transient: {r.as_dict()}")
 
-    print("recording_store unit tests OK — 20 checks")
+    import http.client as _hc
+    # 20 (P1): CGNAT 100.64.0.0/10 rejected as non-public
+    r = rs.acquire("http://100.64.0.1/rec.mp3", tmp, "job20", opener=_ok_opener(), sleep=NOSLEEP, rng=RNG)
+    check((not r.ok) and r.reason == "ssrf_rejected", f"20 cgnat: {r.as_dict()}")
+
+    # 21 (P1): HTTP 408 is transient → retried then succeeds
+    r = rs.acquire(GOOD, tmp, "job21", opener=_flaky_opener(2, 408), sleep=NOSLEEP, rng=RNG)
+    check(r.ok and r.attempts == 3, f"21 http408 retry: {r.as_dict()}")
+
+    # 22 (P1): HTTP 500 is transient (exhausts → transient flag set)
+    r = rs.acquire(GOOD, tmp, "job22", opener=_http_error_opener(500), sleep=NOSLEEP, rng=RNG)
+    check((not r.ok) and r.reason == "http_500" and r.transient, f"22 http500: {r.as_dict()}")
+
+    # 23 (P1): malformed response (BadStatusLine) is transient, not a crash
+    def _malformed(u, t):
+        raise _hc.BadStatusLine("garbage")
+    r = rs.acquire(GOOD, tmp, "job23", opener=_malformed, sleep=NOSLEEP, rng=RNG)
+    check((not r.ok) and r.reason == "malformed_response" and r.transient, f"23 malformed: {r.as_dict()}")
+
+    print("recording_store unit tests OK — 24 checks")
 
 
 def test_recording_store(tmp_path):

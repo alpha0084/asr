@@ -306,7 +306,7 @@ def claim_ingest() -> dict | None:
                         ORDER BY url_expires_at ASC NULLS LAST, next_attempt_at ASC NULLS FIRST, created_at
                         FOR UPDATE SKIP LOCKED LIMIT 1)
             RETURNING id, source, url_expires_at, acquire_deadline, tenant, ingest_attempts, request_params
-        """, (_now(),))
+        """, (_now(), _now()))        # two placeholders: last_attempt_at + updated_at
         return cur.fetchone()
 
 
@@ -376,6 +376,16 @@ def lifecycle_counts() -> dict:
     return counts
 
 
+def count_stranded_acquisitions(stuck_seconds: float = 900) -> int:
+    """Acquisitions stuck in 'running' with a stale last_attempt_at (worker died mid-download before a
+    restart could requeue them). Surfaced by monitoring so they aren't silently invisible — they are
+    NOT transcription-ready and must not be counted as such."""
+    with _conn() as c, c.cursor() as cur:
+        cur.execute("SELECT count(*) FROM recordings WHERE ingest_status='running' "
+                    "AND last_attempt_at < now() - make_interval(secs => %s)", (float(stuck_seconds),))
+        return int(cur.fetchone()[0])
+
+
 def durably_stored_sample(limit: int = 200) -> list:
     """A bounded sample of (id, local_path) for durably-stored rows — to spot-check missing files."""
     with _conn() as c, c.cursor(row_factory=dict_row) as cur:
@@ -442,6 +452,33 @@ def ingest_reap_candidates(cutoff_iso: str, limit: int = 1000) -> list:
             LIMIT %s
         """, (cutoff_iso, int(limit)))
         return cur.fetchall()
+
+
+def reset_for_retranscribe(tid: str) -> bool:
+    """Ingest-aware reset for a single-job retranscribe (fixes the stranded-acquisition defect):
+    route the row back to the lifecycle stage it can actually be claimed from — durable audio →
+    transcribe ('done'); no audio but a source → re-acquire ('queued', fresh deadline); legacy → lazy.
+    Returns False if the job doesn't exist / has no source (preserves the old bool contract)."""
+    with _conn() as c, c.cursor() as cur:
+        cur.execute("""
+            UPDATE recordings SET
+              status='queued', stage=NULL, error=NULL, result_json=NULL,
+              summary_status=NULL, analytics_status=NULL,
+              ingest_status = CASE
+                  WHEN ingest_status IS NULL     THEN NULL
+                  WHEN local_path IS NOT NULL    THEN 'done'
+                  ELSE 'queued' END,
+              ingest_error = CASE
+                  WHEN ingest_status IS NULL OR local_path IS NOT NULL THEN ingest_error ELSE NULL END,
+              acquire_deadline = CASE
+                  WHEN ingest_status IS NULL OR local_path IS NOT NULL THEN acquire_deadline
+                  ELSE url_expires_at END,
+              next_attempt_at = NULL,
+              updated_at = %s
+            WHERE id=%s AND source IS NOT NULL
+            RETURNING id
+        """, (_now(), tid))
+        return cur.fetchone() is not None
 
 
 def clear_local_path(tid: str):
@@ -531,6 +568,11 @@ def requeue_failed() -> int:
               ingest_error = CASE
                   WHEN ingest_status IS NULL OR local_path IS NOT NULL THEN ingest_error
                   ELSE NULL END,
+              -- re-acquire case: refresh the deadline to the URL expiry (NULL for no-expiry URLs →
+              -- _run_ingest falls back to a fresh bounded default, so a manual retry isn't DOA)
+              acquire_deadline = CASE
+                  WHEN ingest_status IS NULL OR local_path IS NOT NULL THEN acquire_deadline
+                  ELSE url_expires_at END,
               next_attempt_at = NULL,
               updated_at = %s
             WHERE status='error'

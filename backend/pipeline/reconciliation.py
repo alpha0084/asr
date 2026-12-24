@@ -25,6 +25,10 @@ def monitor() -> dict:
     # bounded missing-file spot-check: a durably_stored row whose file vanished is a durability hole
     sample = db.durably_stored_sample(limit=200)
     missing = [r["id"] for r in sample if r.get("local_path") and not os.path.exists(r["local_path"])]
+    try:
+        stranded = db.count_stranded_acquisitions()
+    except Exception:
+        stranded = None
 
     return {
         "lifecycle": lc,                         # exactly-one-bucket counts; sum == _total
@@ -35,6 +39,7 @@ def monitor() -> dict:
         "oldest_unacquired_age_s": lc.get("oldest_unacquired_age_s"),
         "soonest_awaiting_expiry_in_s": lc.get("soonest_awaiting_expiry_in_s"),
         "unrecoverable_source": lc.get("unrecoverable_source", 0),
+        "stranded_acquisition": stranded,        # stuck 'running' — NOT transcription-ready
         "transcription_backlog": (lc.get("transcription_queued", 0)
                                   + lc.get("transcription_running", 0)),
         "missing_files_in_sample": len(missing),

@@ -186,11 +186,10 @@ def queue_status() -> dict:
 
 
 def retranscribe(jid: str) -> bool:
-    job = db.load_one(jid)
-    if not job or not job.get("source"):
+    # Ingest-aware reset so a job without durable audio returns to the ACQUISITION lifecycle rather
+    # than stranding unclaimable in the transcription queue. Same bool contract as before.
+    if not db.reset_for_retranscribe(jid):
         return False
-    db.set_recording(jid, status="queued", stage=None, error=None, result=None,
-                     summary_status=None, analytics_status=None)
     start()
     _wake.set()
     return True
@@ -491,24 +490,21 @@ def _reap_loop():
     lock, so multiple app instances don't race. Observable: last stats persisted to settings; errors
     logged. The candidate query + exists-guard keep it safe against live claims/retries."""
     while not _ingest_stop.wait(timeout=config.INGEST_REAP_INTERVAL_S):   # wait first; don't reap on boot
-        conn = None
         try:
-            conn = db.acquire_reap_lock()
-            if conn is None:
-                continue                                 # another instance owns this cycle
+            # reap() itself takes the advisory lock (single-owner across instances AND vs a manual
+            # reap); it returns {"skipped": ...} if another cleanup already holds it.
             stats = recording_store.reap(dry_run=False)
             db.set_setting("ingest_reap_last", {**stats, "at": _now()})
-            if stats.get("errors"):
+            if stats.get("skipped"):
+                log.info("reap skipped: %s", stats["skipped"])
+            elif stats.get("errors"):
                 log.warning("reap completed WITH ERRORS: %s", stats)
             else:
-                log.info("reap: retained=%d orphans=%d partials=%d",
+                log.info("reap: retained=%d orphans=%d partials=%d skipped_young=%d",
                          stats.get("retained_deleted", 0), stats.get("orphans_deleted", 0),
-                         stats.get("partials_deleted", 0))
+                         stats.get("partials_deleted", 0), stats.get("skipped_young", 0))
         except Exception as e:
             log.warning("reap loop error: %s", e)
-        finally:
-            if conn is not None:
-                conn.close()                             # release the advisory lock
 
 
 def _process_one() -> bool:

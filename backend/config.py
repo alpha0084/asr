@@ -212,5 +212,9 @@ INGEST_RETENTION_DAYS = int(os.getenv("INGEST_RETENTION_DAYS", "14"))
 # owner (Postgres advisory lock) runs reap() every INGEST_REAP_INTERVAL_S; last stats are persisted.
 INGEST_REAP_ENABLED = os.getenv("INGEST_REAP_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
 INGEST_REAP_INTERVAL_S = float(os.getenv("INGEST_REAP_INTERVAL_S", "86400"))    # daily
+# Disk-sweep grace: NEVER delete an orphan/partial file younger than this — protects in-flight '.part'
+# downloads and just-published audio whose DB local_path write is still in flight (fixes the race that
+# lost files under concurrency). Must exceed a worst-case download + DB-commit latency.
+INGEST_REAP_GRACE_S = float(os.getenv("INGEST_REAP_GRACE_S", "3600"))
 # Allow acquisition from private/loopback hosts — ONLY for isolated tests. NEVER set in prod.
 INGEST_ALLOW_PRIVATE_HOSTS = os.getenv("INGEST_ALLOW_PRIVATE_HOSTS", "false").strip().lower() in {"1", "true", "yes", "on"}

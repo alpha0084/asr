@@ -315,7 +315,51 @@ def main():
         missing = db.find_unaccepted_sources(["https://p.invalid/x", "https://never.seen/z"])
         assert missing == ["https://never.seen/z"], f"21 missing intake detected: {missing}"
 
-        print("maintenance integration tests OK — 21 scenarios "
+        # --- 22 (P0-3): retranscribe routes by recoverability — never strands in the transcribe queue
+        _cleanup()
+        db.set_transcription_paused(False)
+        # errored, NO durable audio → retranscribe must send it back to ACQUISITION, not transcribe
+        rt_a = _PREFIX + uuid.uuid4().hex[:10]
+        db.enqueue_recording(rt_a, "r", "https://p.invalid/a", {}, ingest_status="error")
+        db.set_recording(rt_a, status="error")
+        assert db.reset_for_retranscribe(rt_a) is True
+        assert db.claim_transcribe() is None, "22 no-audio retranscribe must NOT be transcribe-claimable"
+        gi = db.claim_ingest()
+        assert gi and gi["id"] == rt_a, f"22 no-audio retranscribe → acquisition queue: {gi}"
+        # errored, WITH durable audio → retranscribe goes straight to transcription
+        rt_b = _PREFIX + uuid.uuid4().hex[:10]
+        db.enqueue_recording(rt_b, "r", "https://p.invalid/b", {}, ingest_status="error")
+        db.set_recording(rt_b, status="error", local_path="/tmp/b.wav")
+        db.reset_for_retranscribe(rt_b)
+        gt = db.claim_transcribe()
+        assert gt and gt["id"] == rt_b and gt["local_path"] == "/tmp/b.wav", f"22 audio retranscribe: {gt}"
+
+        # --- 23 (P0-2): reap grace window protects young orphans/partials; deletes only aged ones
+        import tempfile as _tf
+        import time as _time
+        from backend.pipeline import recording_store as _rs
+        tmpd = _tf.mkdtemp(prefix="mtest_reapgrace_")
+        _saved_root = _rs.config.RECORDING_STORE_DIR
+        _rs.config.RECORDING_STORE_DIR = _rs.Path(tmpd)
+        try:
+            young = os.path.join(tmpd, "young_orphan.wav")
+            part = os.path.join(tmpd, ".x.part")
+            oldf = os.path.join(tmpd, "old_orphan.wav")
+            for fp in (young, part, oldf):
+                with open(fp, "wb") as fh:
+                    fh.write(b"z" * 10)
+            old_t = _time.time() - (_rs.config.INGEST_REAP_GRACE_S + 3600)
+            os.utime(oldf, (old_t, old_t))
+            st = _rs.reap(dry_run=False, retention_days=1)
+            assert os.path.exists(young), f"23 young orphan protected by grace: {st}"
+            assert os.path.exists(part), f"23 young .part protected by grace: {st}"
+            assert not os.path.exists(oldf), f"23 aged orphan reaped: {st}"
+            assert st.get("skipped_young", 0) >= 2, f"23 grace skip counted: {st}"
+        finally:
+            _rs.config.RECORDING_STORE_DIR = _saved_root
+            __import__("shutil").rmtree(tmpd, ignore_errors=True)
+
+        print("maintenance integration tests OK — 23 scenarios "
               f"(FIFO order {order == [a, b, cjob]}, concurrency {len(jobs)} jobs no-loss/no-dup, "
               "durable-ingest claim/gate/requeue/resume)")
     finally:

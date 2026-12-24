@@ -38,7 +38,7 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 from .. import config
 
-TRANSIENT_HTTP = {429, 502, 503, 504}
+TRANSIENT_HTTP = {408, 425, 429, 500, 502, 503, 504}   # incl. request-timeout(408) + server-error(500)
 _REDIRECT_CODES = {301, 302, 303, 307, 308}
 
 
@@ -108,16 +108,19 @@ def storage_status(root=None, *, count_store_bytes: bool = False) -> dict:
     reserve = config.INGEST_MIN_FREE_DISK_BYTES
     per_download = config.INGEST_MAX_BYTES
     cap = config.INGEST_MAX_STORAGE_BYTES
+    # Reserve for ALL concurrent ingestion workers, not one: N workers can pass this check at the same
+    # instant and each start a download, so admit only if there's worst-case room for all of them.
+    concurrent_reserve = max(1, config.INGEST_WORKERS) * per_download
     admit, reason = True, ""
-    if du.free - per_download < reserve:                  # room for one worst-case download + floor
-        admit, reason = False, f"free {du.free} - {per_download} < reserve {reserve}"
+    if du.free - concurrent_reserve < reserve:
+        admit, reason = False, f"free {du.free} - {concurrent_reserve} (workers×max) < reserve {reserve}"
     store_bytes = None
     used_pct = None
     if count_store_bytes and cap > 0:
         store_bytes = _store_bytes_cached(root)
         used_pct = round(store_bytes / cap * 100, 1)
-        if store_bytes + per_download > cap:
-            admit, reason = False, f"store {store_bytes} + {per_download} > budget {cap}"
+        if store_bytes + concurrent_reserve > cap:
+            admit, reason = False, f"store {store_bytes} + {concurrent_reserve} (workers×max) > budget {cap}"
     level = "ok"
     if used_pct is not None:
         if used_pct >= config.INGEST_STORAGE_CRIT_PCT:
@@ -135,8 +138,13 @@ def reap(*, dry_run: bool = True, retention_days: int | None = None, now=None) -
     """Delete audio no longer needed: (a) terminal recordings older than retention (via the DB
     safety-boundary query — never a pending/running/recoverable job), (b) ORPHAN files on disk with
     no matching DB row, (c) stale partial '.part' downloads. dry_run=True reports what WOULD go
-    without touching anything. Returns observable stats. Coordinates with workers via the candidate
-    query + the transcribe-time exists-guard (a reaped file simply falls back to the source URL)."""
+    without touching anything. Returns observable stats.
+
+    Concurrency-safe (fixes the stress-test data loss): reap holds the Postgres advisory lock for its
+    whole run, so manual and automatic cleanup are mutually exclusive and single-owner; and the disk
+    sweep NEVER touches a file younger than INGEST_REAP_GRACE_S, protecting in-flight '.part' downloads
+    and just-published audio whose DB local_path write is still in flight. Active jobs are additionally
+    excluded by the candidate query, and the transcribe exists-guard tolerates a reaped file."""
     from .. import db
     days = config.INGEST_RETENTION_DAYS if retention_days is None else retention_days
     now = now or datetime.now(timezone.utc)
@@ -144,8 +152,23 @@ def reap(*, dry_run: bool = True, retention_days: int | None = None, now=None) -
     root = Path(config.RECORDING_STORE_DIR)
     stats = {"dry_run": dry_run, "retention_days": days, "cutoff": cutoff,
              "retained_deleted": 0, "retained_bytes": 0, "orphans_deleted": 0,
-             "orphans_bytes": 0, "partials_deleted": 0, "errors": 0, "examples": []}
+             "orphans_bytes": 0, "partials_deleted": 0, "skipped_young": 0, "errors": 0,
+             "examples": []}
 
+    # single-owner: hold the advisory lock for the whole run (manual AND automatic go through here)
+    lock_conn = None if dry_run else db.acquire_reap_lock()
+    if not dry_run and lock_conn is None:
+        return {**stats, "skipped": "another cleanup already holds the reap lock"}
+    grace_cutoff = time.time() - config.INGEST_REAP_GRACE_S
+    try:
+        _reap_body(db, root, cutoff, grace_cutoff, dry_run, stats)
+    finally:
+        if lock_conn is not None:
+            lock_conn.close()                      # release the advisory lock
+    return stats
+
+
+def _reap_body(db, root, cutoff, grace_cutoff, dry_run, stats):
     # (a) retention: terminal + aged-out recordings
     for row in db.ingest_reap_candidates(cutoff):
         p = row.get("local_path")
@@ -165,12 +188,20 @@ def reap(*, dry_run: bool = True, retention_days: int | None = None, now=None) -
             except OSError:
                 stats["errors"] += 1
 
-    # (b)/(c) disk sweep: orphan files (no DB row references them) + stale partials
+    # (b)/(c) disk sweep: orphan files (no DB row references them) + stale partials — but NEVER a
+    # file younger than the grace window (protects in-flight '.part' + just-published audio whose
+    # local_path DB write is still in flight). known_local_paths() fetched fresh here.
     if root.exists():
         live = db.known_local_paths()
         for f in root.rglob("*"):
             try:
                 if not f.is_file():
+                    continue
+                try:
+                    if f.stat().st_mtime > grace_cutoff:   # too young to safely delete
+                        stats["skipped_young"] += 1
+                        continue
+                except OSError:
                     continue
                 if f.name.endswith(".part"):
                     stats["partials_deleted"] += 1
@@ -188,7 +219,6 @@ def reap(*, dry_run: bool = True, retention_days: int | None = None, now=None) -
                         f.unlink(missing_ok=True)
             except OSError:
                 stats["errors"] += 1
-    return stats
 
 
 def _timedelta_days(days):
@@ -227,13 +257,22 @@ def parse_url_expiry(url: str) -> datetime | None:
 
 
 # ---------------------------------------------------------------- SSRF guard
+_EXTRA_BLOCKED = [
+    ipaddress.ip_network("100.64.0.0/10"),    # CGNAT / shared address space (RFC6598) — not always is_private
+    ipaddress.ip_network("192.0.0.0/24"),     # IETF protocol assignments
+    ipaddress.ip_network("::ffff:0:0/96"),    # IPv4-mapped IPv6 (avoid bypass via mapping)
+]
+
+
 def _ip_is_public(ip_str: str) -> bool:
     try:
         ip = ipaddress.ip_address(ip_str.split("%")[0])   # strip scope id
     except ValueError:
         return False
-    return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
-                or ip.is_multicast or ip.is_unspecified)
+    if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+            or ip.is_multicast or ip.is_unspecified):
+        return False
+    return not any(ip in net for net in _EXTRA_BLOCKED)
 
 
 def _resolve_and_validate(host: str, port: int) -> str:
@@ -320,7 +359,11 @@ def _classify_http(code: int) -> tuple[str, bool]:
 def _attempt_once(url, dest_dir, job_id, opener) -> AcquireResult:
     """One acquisition attempt through up to INGEST_MAX_REDIRECTS manual, re-validated hops."""
     current = url
+    attempt_started = time.monotonic()                    # wall budget spans connect AND read
     for _hop in range(config.INGEST_MAX_REDIRECTS + 1):
+        if time.monotonic() - attempt_started > config.INGEST_WALL_TIMEOUT:
+            return AcquireResult(False, reason="read_timeout",
+                                 detail="wall timeout before response", transient=True)
         try:                                              # SSRF = permanent, DNS = transient (defect 4)
             _preflight(current)
         except SSRFError as e:
@@ -337,6 +380,9 @@ def _attempt_once(url, dest_dir, job_id, opener) -> AcquireResult:
             return AcquireResult(False, reason="connect_timeout", detail="socket timeout", transient=True)
         except (ConnectionResetError, ConnectionError) as e:
             return AcquireResult(False, reason="connection_reset", detail=str(e), transient=True)
+        except http.client.HTTPException as e:            # BadStatusLine / malformed response
+            return AcquireResult(False, reason="malformed_response",
+                                 detail=f"{type(e).__name__}: {e}", transient=True)
         except OSError as e:
             return AcquireResult(False, reason="network_error", detail=str(e), transient=True)
 
@@ -367,11 +413,10 @@ def _attempt_once(url, dest_dir, job_id, opener) -> AcquireResult:
         tmp = Path(dest_dir) / f".{job_id}.{uuid.uuid4().hex}.part"
         sha = hashlib.sha256()
         total = 0
-        started = time.monotonic()
         try:
             with open(tmp, "wb") as f:
                 while True:
-                    if time.monotonic() - started > config.INGEST_WALL_TIMEOUT:
+                    if time.monotonic() - attempt_started > config.INGEST_WALL_TIMEOUT:
                         return AcquireResult(False, reason="read_timeout",
                                              detail="whole-download wall timeout", transient=True)
                     try:
@@ -386,9 +431,12 @@ def _attempt_once(url, dest_dir, job_id, opener) -> AcquireResult:
                     except (ConnectionResetError, ConnectionError) as e:
                         return AcquireResult(False, reason="connection_reset",
                                              detail=f"mid-stream: {e}", transient=True)
+                    except http.client.HTTPException as e:
+                        return AcquireResult(False, reason="malformed_response",
+                                             detail=f"mid-stream {type(e).__name__}: {e}", transient=True)
                     except OSError as e:
                         return AcquireResult(False, reason="network_error",
-                                             detail=f"mid-stream: {e}", transient=True)
+                                             detail=f"mid-stream read: {e}", transient=True)
                     if not chunk:
                         break
                     total += len(chunk)
@@ -396,9 +444,17 @@ def _attempt_once(url, dest_dir, job_id, opener) -> AcquireResult:
                         return AcquireResult(False, reason="oversize",
                                              detail=f">{config.INGEST_MAX_BYTES} bytes", transient=False)
                     sha.update(chunk)
-                    f.write(chunk)
-                f.flush()
-                os.fsync(f.fileno())                      # bytes durable before we publish
+                    try:
+                        f.write(chunk)
+                    except OSError as e:                  # disk full / FS failure mid-write → retryable
+                        return AcquireResult(False, reason="disk_error",
+                                             detail=f"write: {e}", transient=True)
+                try:
+                    f.flush()
+                    os.fsync(f.fileno())                  # bytes durable before we publish
+                except OSError as e:
+                    return AcquireResult(False, reason="disk_error",
+                                         detail=f"fsync: {e}", transient=True)
             if total == 0:
                 return AcquireResult(False, reason="empty_file", detail="0 bytes", transient=False)
             # completeness: a short body vs advertised Content-Length is a truncated download (defect 2)
