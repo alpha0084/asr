@@ -56,6 +56,17 @@ _DDL = [
     "CREATE INDEX IF NOT EXISTS idx_rec_status ON recordings(status, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_rec_sumq ON recordings(summary_status)",
     "CREATE INDEX IF NOT EXISTS idx_rec_anaq ON recordings(analytics_status)",
+    # Durable recording ingestion (Strategy A) — all additive & nullable. When ingest_status is
+    # NULL the row is a legacy/lazy job (download at process time, pre-Strategy-A behavior).
+    "ALTER TABLE recordings ADD COLUMN IF NOT EXISTS local_path TEXT",
+    "ALTER TABLE recordings ADD COLUMN IF NOT EXISTS audio_sha256 TEXT",
+    "ALTER TABLE recordings ADD COLUMN IF NOT EXISTS audio_bytes BIGINT",
+    "ALTER TABLE recordings ADD COLUMN IF NOT EXISTS ingest_status TEXT",
+    "ALTER TABLE recordings ADD COLUMN IF NOT EXISTS ingest_attempts INT DEFAULT 0",
+    "ALTER TABLE recordings ADD COLUMN IF NOT EXISTS ingest_error TEXT",
+    "ALTER TABLE recordings ADD COLUMN IF NOT EXISTS url_expires_at TIMESTAMPTZ",
+    "ALTER TABLE recordings ADD COLUMN IF NOT EXISTS tenant TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_rec_ingestq ON recordings(ingest_status, created_at)",
     """CREATE TABLE IF NOT EXISTS runs (
         run_id UUID PRIMARY KEY,
         recording_id TEXT REFERENCES recordings(id) ON DELETE CASCADE,
@@ -167,12 +178,18 @@ def delete_task(tid: str):
 
 
 # ---------------------------------------------------------------- durable queue
-def enqueue_recording(jid: str, filename: str, source: str, request_params: dict):
+def enqueue_recording(jid: str, filename: str, source: str, request_params: dict,
+                      ingest_status: str | None = None, url_expires_at=None,
+                      tenant: str | None = None):
+    """Enqueue a recording. `ingest_status` is NULL for legacy/lazy jobs (download at process
+    time); set to 'queued' to route it through durable acquisition first (Strategy A)."""
     with _conn() as c, c.cursor() as cur:
         cur.execute(
             "INSERT INTO recordings (id, filename, source, status, request_params, "
-            "created_at, updated_at) VALUES (%s,%s,%s,'queued',%s,%s,%s)",
-            (jid, filename, source, Json(request_params or {}), _now(), _now()))
+            "created_at, updated_at, ingest_status, url_expires_at, tenant) "
+            "VALUES (%s,%s,%s,'queued',%s,%s,%s,%s,%s,%s)",
+            (jid, filename, source, Json(request_params or {}), _now(), _now(),
+             ingest_status, url_expires_at, tenant))
 
 
 def load_one(tid: str) -> dict | None:
@@ -244,17 +261,64 @@ _NOT_PAUSED = ("COALESCE((SELECT (value->>'paused')::boolean FROM settings "
                "WHERE key='maintenance'), false) = false")
 
 
+# A recording is transcribable once its audio is durably present (ingest_status='done') OR it is
+# a legacy/lazy row that never used durable ingestion (ingest_status IS NULL → download at process
+# time, pre-Strategy-A behavior). A row still awaiting/retrying acquisition is NOT yet claimable.
+_AUDIO_READY = "(ingest_status IS NULL OR ingest_status='done')"
+
+
 def claim_transcribe() -> dict | None:
-    """Atomically claim the next queued recording for a worker (concurrency-safe). Claims
-    nothing while transcription is paused (maintenance mode) — no new-claim race."""
+    """Atomically claim the next transcribable recording (concurrency-safe). Claims nothing while
+    transcription is paused (maintenance), nor a row whose audio isn't acquired yet — no race."""
     with _conn() as c, c.cursor(row_factory=dict_row) as cur:
         cur.execute(f"""
             UPDATE recordings SET status='running', stage='Ingesting', updated_at=%s
             WHERE id = (SELECT id FROM recordings WHERE status='queued' AND {_NOT_PAUSED}
+                        AND {_AUDIO_READY}
                         ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
-            RETURNING id, source, request_params
+            RETURNING id, source, local_path, request_params
         """, (_now(),))
         return cur.fetchone()
+
+
+def claim_ingest() -> dict | None:
+    """Atomically claim the next recording awaiting durable acquisition. Deliberately NOT gated by
+    the maintenance pause: ingestion keeps capturing accepted audio while transcription is paused,
+    which is the whole point of Strategy A (preserve the recording before its URL expires)."""
+    with _conn() as c, c.cursor(row_factory=dict_row) as cur:
+        cur.execute("""
+            UPDATE recordings SET ingest_status='running', updated_at=%s
+            WHERE id = (SELECT id FROM recordings WHERE ingest_status='queued'
+                        ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
+            RETURNING id, source, url_expires_at, tenant, ingest_attempts, request_params
+        """, (_now(),))
+        return cur.fetchone()
+
+
+def set_ingest_result(tid: str, *, ingest_status: str, local_path: str | None = None,
+                      audio_sha256: str | None = None, audio_bytes: int | None = None,
+                      ingest_error: str | None = None, ingest_attempts: int | None = None,
+                      status: str | None = None, error: str | None = None):
+    """Persist the outcome of an acquisition. On hard failure the caller also sets status/error so
+    the job is a durable, visible failure (never silently discarded)."""
+    fields = {"ingest_status": ingest_status, "updated_at": _now()}
+    if local_path is not None:
+        fields["local_path"] = local_path
+    if audio_sha256 is not None:
+        fields["audio_sha256"] = audio_sha256
+    if audio_bytes is not None:
+        fields["audio_bytes"] = audio_bytes
+    if ingest_error is not None:
+        fields["ingest_error"] = ingest_error
+    if ingest_attempts is not None:
+        fields["ingest_attempts"] = ingest_attempts
+    if status is not None:
+        fields["status"] = status
+    if error is not None:
+        fields["error"] = error
+    cols = ", ".join(f"{k}=%s" for k in fields)
+    with _conn() as c, c.cursor() as cur:
+        cur.execute(f"UPDATE recordings SET {cols} WHERE id=%s", (*fields.values(), tid))
 
 
 def claim_stage(stage: str) -> dict | None:
@@ -289,7 +353,12 @@ def queue_counts() -> dict:
         cur.execute("SELECT count(*) FROM recordings WHERE summary_status IN ('queued','running') "
                     "OR analytics_status IN ('queued','running')")
         stages = cur.fetchone()[0]
-    return {"queued": by.get("queued", 0), "running": by.get("running", 0),
+        cur.execute("SELECT ingest_status, count(*) FROM recordings "
+                    "WHERE ingest_status IN ('queued','running') GROUP BY ingest_status")
+        ing = {row[0]: row[1] for row in cur.fetchall()}
+    _ingest_queued, _ingest_running = ing.get("queued", 0), ing.get("running", 0)
+    return {"ingest_queued": _ingest_queued, "ingest_running": _ingest_running,
+            "queued": by.get("queued", 0), "running": by.get("running", 0),
             "done": by.get("done", 0), "error": by.get("error", 0), "active_stages": stages}
 
 
@@ -299,6 +368,8 @@ def requeue_running():
         cur.execute("UPDATE recordings SET status='queued', stage=NULL WHERE status='running'")
         cur.execute("UPDATE recordings SET summary_status='queued' WHERE summary_status='running'")
         cur.execute("UPDATE recordings SET analytics_status='queued' WHERE analytics_status='running'")
+        # an in-flight acquisition that didn't finish returns to the ingest queue too
+        cur.execute("UPDATE recordings SET ingest_status='queued' WHERE ingest_status='running'")
 
 
 def requeue_failed() -> int:
@@ -463,6 +534,9 @@ def maintenance_status() -> dict:
               count(*) FILTER (WHERE status='error')   AS error,
               count(*) FILTER (WHERE summary_status='queued')   AS summary_queued,
               count(*) FILTER (WHERE analytics_status='queued') AS analytics_queued,
+              count(*) FILTER (WHERE ingest_status='queued')    AS ingest_queued,
+              count(*) FILTER (WHERE ingest_status='running')   AS ingest_running,
+              count(*) FILTER (WHERE ingest_status='error')     AS ingest_error,
               min(created_at) FILTER (WHERE status='queued')    AS oldest_queued_at
             FROM recordings
         """)
@@ -473,11 +547,18 @@ def maintenance_status() -> dict:
         round((datetime.now(timezone.utc) - oldest).total_seconds(), 1) if oldest else None)
     row["oldest_queued_at"] = oldest.isoformat() if oldest else None
     row["paused"] = bool(m.get("paused", False))
-    # who/when of the LAST pause-flag change (pause OR resume) — not necessarily a pause
+    # changed_* = who/when of the LAST flag change (pause OR resume). paused_* kept additively for
+    # back-compat but made truthful: populated only while currently paused (= when THIS pause began),
+    # null otherwise — so "paused_at" never lies about a resume.
     row["changed_by"] = m.get("by")
     row["changed_at"] = m.get("at")
-    # drained = paused AND nothing still running (safe to release GPU / start isolated V2)
+    row["paused_by"] = m.get("by") if row["paused"] else None
+    row["paused_at"] = m.get("at") if row["paused"] else None
+    # drained = paused AND nothing still transcribing/acquiring (safe to release GPU / start V2).
+    # Note: ingestion is intentionally NOT paused, so a true quiescent drain also wants ingest idle.
     row["drained"] = bool(row["paused"] and (row.get("running") or 0) == 0)
+    row["fully_quiescent"] = bool(
+        row["drained"] and (row.get("ingest_running") or 0) == 0)
     return row
 
 

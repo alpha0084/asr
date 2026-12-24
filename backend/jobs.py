@@ -18,9 +18,9 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import db, gemini_quota, public, webhooks
+from . import config, db, gemini_quota, public, webhooks
 from .config import DATA_DIR, GEMINI_LIVE_ROUTING_ENABLED, WORKER_CONCURRENCY
-from .pipeline import runner
+from .pipeline import recording_store, runner
 
 log = logging.getLogger(__name__)
 
@@ -85,10 +85,29 @@ def create_job(src, filename, model=None, language=None, speakers=None, target_l
         "include_summary": include_summary, "include_analytics": include_analytics,
         "final_stage": final_stage,
     }
-    db.enqueue_recording(jid, filename, src, params)
+    # Strategy A: when durable ingestion is enabled, capture the audio BEFORE its signed URL can
+    # expire. We route the row through acquisition first (ingest_status='queued'); a transcribe
+    # worker only claims it once the audio is durably stored. Off by default → legacy lazy path.
+    ingest_status = url_expires_at = tenant = None
+    if config.V2_DURABLE_INGEST and _is_url(src):
+        ingest_status = "queued"
+        url_expires_at = recording_store.parse_url_expiry(src)
+        tenant = _safe_tenant(api_key_id)
+    db.enqueue_recording(jid, filename, src, params, ingest_status=ingest_status,
+                         url_expires_at=url_expires_at, tenant=tenant)
     start()
     _wake.set()
     return jid
+
+
+def _is_url(src: str) -> bool:
+    return isinstance(src, str) and src.split("://", 1)[0].lower() in ("http", "https")
+
+
+def _safe_tenant(raw) -> str:
+    """A filesystem-safe tenant subdir for per-tenant storage isolation."""
+    s = "".join(ch for ch in str(raw or "default") if ch.isalnum() or ch in ("-", "_"))
+    return s[:64] or "default"
 
 
 def trigger_stage(jid, name, overrides=None) -> bool:
@@ -312,12 +331,15 @@ def _autoscaler_loop():
                 continue
             # Maintenance mode: claims are blocked at the DB, so don't burst the pool toward a
             # growing (unclaimable) backlog — treat demand as 0 so workers settle to baseline.
+            counts = db.queue_counts()
+            ingest_demand = counts.get("ingest_queued", 0) + counts.get("ingest_running", 0)
             if db.transcription_paused():
-                demand = 0
-                counts = {}
+                # Transcription claims are blocked, so don't burst toward the (unclaimable)
+                # transcribe backlog — but durable ingestion is NOT paused, so scale to the
+                # acquisition backlog to keep capturing audio before URLs expire.
+                demand = ingest_demand
             else:
-                counts = db.queue_counts()
-                demand = counts.get("queued", 0) + counts.get("running", 0)
+                demand = counts.get("queued", 0) + counts.get("running", 0) + ingest_demand
             cur = current_concurrency()
             if demand > cur:
                 # scale UP toward the backlog, capped by the live headroom ceiling — drain fast
@@ -393,6 +415,12 @@ def _worker_loop():
 
 
 def _process_one() -> bool:
+    # Acquire first (TTL-sensitive, and NOT blocked by maintenance) so accepted audio is captured
+    # before its signed URL can expire; then transcribe/stages.
+    claim = db.claim_ingest()
+    if claim:
+        _run_ingest(claim)
+        return True
     claim = db.claim_transcribe()
     if claim:
         _run_transcribe(claim)
@@ -408,9 +436,50 @@ def _process_one() -> bool:
     return False
 
 
-def _run_transcribe(claim):
+def _run_ingest(claim):
+    """Durably acquire a recording before its signed URL expires (Strategy A). Never discards the
+    job: success → ingest_status='done' (now transcribable); failure → a visible 'error' with the
+    reason preserved. Transient failures are already bounded-retried inside recording_store.acquire."""
     jid = claim["id"]
     src = claim["source"]
+    attempts0 = claim.get("ingest_attempts") or 0
+    tenant = _safe_tenant(claim.get("tenant"))
+    dest = config.RECORDING_STORE_DIR / tenant
+    exp = claim.get("url_expires_at")        # tz-aware datetime | None
+    remaining = (exp - datetime.now(timezone.utc)).total_seconds() if exp else None
+
+    _set_live(jid, stage="Acquiring", detail=None)
+    db.set_recording(jid, stage="Acquiring")
+    try:
+        res = recording_store.acquire(src, dest, jid, remaining_ttl_s=remaining)
+    except Exception as e:
+        db.set_ingest_result(jid, ingest_status="error", ingest_attempts=attempts0 + 1,
+                             ingest_error=f"acquire_crash:{type(e).__name__}",
+                             status="error", error=f"ingest: {type(e).__name__}: {e}")
+        _clear_live(jid)
+        return
+    total = attempts0 + res.attempts
+    if res.ok:
+        db.set_ingest_result(jid, ingest_status="done", local_path=str(res.path),
+                             audio_sha256=res.sha256, audio_bytes=res.nbytes,
+                             ingest_attempts=total)
+        log.info("ingest ok %s (%d bytes, %d attempts)", jid, res.nbytes, total)
+        _wake.set()                          # a transcribe worker can claim it now
+    else:
+        # Hard failure or exhausted transient within the TTL window: durable, visible, not discarded.
+        reason = f"transient:{res.reason}" if res.transient else res.reason
+        db.set_ingest_result(jid, ingest_status="error", ingest_attempts=total,
+                             ingest_error=reason, status="error",
+                             error=f"download_failed:{res.reason}")
+        log.warning("ingest FAILED %s reason=%s attempts=%d detail=%s",
+                    jid, reason, total, res.detail)
+    _clear_live(jid)
+
+
+def _run_transcribe(claim):
+    jid = claim["id"]
+    # Prefer the durably-acquired local file (Strategy A); fall back to the URL for legacy/lazy rows.
+    src = claim.get("local_path") or claim["source"]
     p = claim.get("request_params") or {}
 
     def on_stage(name):
