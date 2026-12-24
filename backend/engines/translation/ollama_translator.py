@@ -54,10 +54,10 @@ class OllamaTranslator(BaseTranslator):
 
     def load(self) -> None:
         import ollama
-        # explicit host so V2 reaches its OWN dedicated ollama (OLLAMA_HOST=ollama-v2),
-        # never production's — a shared instance caused a model-reload stall. timeout
+        # require_v2_ollama() FAILS CLOSED if the host is missing or a known production
+        # endpoint — V2 can never reach prod Ollama (the ~60s reload-stall incident). timeout
         # bounds a hung request.
-        self._client = ollama.Client(host=f"http://{_env.ollama_host()}", timeout=REQUEST_TIMEOUT)
+        self._client = ollama.Client(host=f"http://{_env.require_v2_ollama()}", timeout=REQUEST_TIMEOUT)
 
     def _chat_json(self, prompt: str) -> dict:
         resp = self._client.chat(

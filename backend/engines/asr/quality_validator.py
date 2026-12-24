@@ -35,6 +35,16 @@ _LANG_SCRIPTS = {
 }
 MAX_CPS = 35.0      # chars/sec above this is implausible (timing collapse / loop)
 MIN_SPEECH_FOR_EMPTY = 1.5
+# For an Indic language, Latin is allowed (code-mixed English, names, numbers) — but if the
+# output is OVERWHELMINGLY Latin with almost no native script, the ASR likely romanized/
+# mis-recognized the whole utterance (the Whisper-emits-Latin-for-Malayalam failure). These
+# thresholds separate legitimate code-mix from a romanized-whole-transcript. UNCALIBRATED —
+# configurable; tune against the benchmark.
+LATIN_DOMINANT_SHARE = 0.60   # Latin must dominate this much to be suspect
+MIN_NATIVE_SHARE = 0.15       # ...AND native script nearly absent
+# Indic codes whose native script we expect to see at least a little of.
+_INDIC_NATIVE = {"ml": "malayalam", "hi": "devanagari", "ta": "tamil", "te": "telugu",
+                 "kn": "kannada", "bn": "bengali", "mr": "devanagari"}
 
 
 @dataclass
@@ -87,6 +97,17 @@ def validate(native_text: str, *, expected_lang: str | None, detected_lang: str 
             v.status = "retry_recommended"
             v.retry_reason = "unexpected_script"
             v.warnings.append(f"unexpected_script:{v.dominant_script}_for_{expected_lang}")
+
+    # LATIN-DOMINANT for an Indic language: Latin is "allowed" (code-mix) but a near-total
+    # Latin transcript with almost no native script is a romanized/mis-recognized whole
+    # utterance -> suspect, route to the Indic-capable fallback. Preserves original text +
+    # all model_attempts (handled by the caller); only flags + recommends retry.
+    native = _INDIC_NATIVE.get(expected_lang)
+    if native and mix.get("latin", 0) >= LATIN_DOMINANT_SHARE and mix.get(native, 0) < MIN_NATIVE_SHARE:
+        v.warnings.append(f"latin_dominant_for_{expected_lang}")
+        if v.status == "ok":
+            v.status = "retry_recommended"
+            v.retry_reason = "script_mismatch"
 
     if _repetitive(text):
         v.warnings.append("repetitive_output")

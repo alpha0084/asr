@@ -42,7 +42,8 @@ OUT.mkdir(parents=True, exist_ok=True)
 
 DECODING = {"beam_size": 5, "word_timestamps": True, "vad_filter": True,
             "denoise": False, "task": "transcribe"}
-import unicodedata
+# single shared Malayalam-safe scoring (same impl as pipeline_bench — no divergence)
+from .metrics import norm as _norm, strip_zw as _strip_zw, wer_cer as _wer_cer  # noqa: E402,F401
 
 
 def _to_wav_array(src):
@@ -50,22 +51,6 @@ def _to_wav_array(src):
     raw = subprocess.run(["ffmpeg", "-nostdin", "-i", str(src), "-f", "f32le",
                           "-ac", "1", "-ar", "16000", "-"], capture_output=True).stdout
     return np.frombuffer(raw, dtype=np.float32)
-
-
-_ZW = {"‌", "‍"}   # ZWNJ / ZWJ — invisible joiners; present in refs, not real word diffs
-
-
-def _strip_zw(s):
-    return "".join(ch for ch in (s or "") if ch not in _ZW)
-
-
-def _norm(s):
-    # Strip punctuation + zero-width joiners + collapse whitespace, but PRESERVE Malayalam
-    # letters AND combining vowel signs (category Mn) — a \w+ tokenizer drops the vowel
-    # signs and corrupts Indic words, inflating WER.
-    s = _strip_zw((s or "").lower())
-    kept = "".join(" " if unicodedata.category(ch).startswith("P") else ch for ch in s)
-    return " ".join(kept.split())
 
 
 def _repetitive(text):
@@ -88,14 +73,6 @@ def _nvsmi_used_mb():
         return int(out[0]) if out else None
     except Exception:
         return None
-
-
-def _wer_cer(ref, hyp):
-    from jiwer import cer, process_words
-    ref, hyp = _strip_zw(ref), _strip_zw(hyp)   # drop invisible joiners from BOTH sides (neutral)
-    pw = process_words(ref, hyp)
-    return {"wer": round(pw.wer * 100, 2), "sub": pw.substitutions, "del": pw.deletions,
-            "ins": pw.insertions, "cer": round(cer(ref, hyp) * 100, 2)}
 
 
 def _latency_stats(lat):

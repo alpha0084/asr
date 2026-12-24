@@ -155,6 +155,10 @@ ASR_SHADOW_MODE = os.getenv("ASR_SHADOW_MODE", "false").strip().lower() in {"1",
 # V2 denoising defaults OFF (spec §8: telephony denoise can remove speech info; prove it
 # helps before enabling). V1's AUDIO_CLEANUP above is unchanged. Benchmark raw vs denoised.
 ASR_V2_AUDIO_CLEANUP = os.getenv("ASR_V2_AUDIO_CLEANUP", "false").strip().lower() in {"1", "true", "yes", "on"}
+# The ffmpeg filter chain V2 applies WHEN ASR_V2_AUDIO_CLEANUP is on (mirrors V1's default
+# chain). Kept separate from V1's AUDIO_CLEANUP_FILTERS so V2 can tune independently.
+ASR_V2_AUDIO_CLEANUP_FILTERS = os.getenv(
+    "ASR_V2_AUDIO_CLEANUP_FILTERS", "highpass=f=100,afftdn=nf=-25,dynaudnorm=f=200:g=15").strip()
 
 # NOTE: V2 is fully self-hosted — it has NO Gemini/cloud path. The V1 Gemini settings above
 # (GEMINI_API_KEY / GEMINI_LIVE_ROUTING_ENABLED / GEMINI_DAILY_BUDGET) belong to the live V1

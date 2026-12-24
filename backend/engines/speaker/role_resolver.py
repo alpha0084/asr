@@ -50,7 +50,7 @@ def resolve_roles(turns, speakers=None) -> dict:
 
     try:
         import ollama
-        client = ollama.Client(host=f"http://{_env.ollama_host()}",
+        client = ollama.Client(host=f"http://{_env.require_v2_ollama()}",
                                timeout=float(os.getenv("OLLAMA_TIMEOUT", "120")))
         payload = [{"speaker": s, "text": samples[s]} for s in spk]
         prompt = (f"Speakers and their utterances:\n{payload}\n\n"

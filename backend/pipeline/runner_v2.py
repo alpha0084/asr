@@ -14,9 +14,11 @@ imported lazily so importing this module never requires GPU libraries.
 from __future__ import annotations
 
 import logging
+import os
 import time
 
-from ..config import ASR_V2_AUDIO_CLEANUP, DATA_DIR, MIN_SPEECH_SECONDS, VAD_GATE_ENABLED
+from ..config import (ASR_V2_AUDIO_CLEANUP, ASR_V2_AUDIO_CLEANUP_FILTERS, DATA_DIR,
+                      MIN_SPEECH_SECONDS, VAD_GATE_ENABLED)
 from . import assemble, ingest, preprocess, vad
 from .speaker_chunker import chunk_speakers
 
@@ -26,9 +28,44 @@ STAGES = ["Ingesting", "Preprocessing", "Checking speech", "Diarizing",
           "Profiling language", "Chunking", "Transcribing", "Translating", "Assembling"]
 
 _lid = None   # SpeechBrain detector cached across calls
-# Rough per-engine load VRAM estimates (MB) for the gpu_slot free-VRAM gate; conservative.
+# Rough VRAM estimates (MB) for the gpu_slot free-VRAM gate; conservative. ASR values are
+# load footprints (used when an engine isn't resident); stage values cover diar/LID/ollama.
 _VRAM_EST = {"indic_core": 4000, "indic_flex": 4000,
-             "whisper_large_v3": 4000, "whisper_turbo": 2500}
+             "whisper_large_v3": 4000, "whisper_turbo": 2500,
+             "diarization": 1500, "lid": 600, "ollama": 5600}
+
+
+def _effective_filters() -> str:
+    """The ffmpeg filter chain V2 actually applies. Empty unless ASR_V2_AUDIO_CLEANUP is on
+    (default off) — fixes the inert-flag bug where filters were never passed to to_wav."""
+    return ASR_V2_AUDIO_CLEANUP_FILTERS if ASR_V2_AUDIO_CLEANUP else ""
+
+
+def _fallback_diar(duration):
+    """Single-speaker fallback when diarization is unavailable (P1-6): one UNKNOWN speaker
+    spanning the call, so the chunker still produces <=25s chunks and a native transcript is
+    still generated. Speaker attribution is explicitly unavailable — no invented speakers."""
+    from ..engines.speaker.diarization import DiarResult
+    return DiarResult(speakers=["SPEAKER_00"],
+                      segments=[{"speaker": "SPEAKER_00", "start": 0.0, "end": round(duration, 3)}],
+                      overlapping_speech=[])
+
+
+def _v1_roles(speaker_roles: dict, turns: list) -> dict:
+    """Produce the V1-compatible roles map {"agent": <speaker_id>, "customer": <speaker_id>}
+    that public._role_of expects (keys are the turn speaker ids). Picks the AGENT/CUSTOMER
+    speaker with the most talk time when several share a role; omits a role nobody holds.
+    The full, richer V2 map (incl. IVR/OTHER/UNKNOWN and every speaker) stays in the additive
+    `speaker_roles` field — no role is fabricated here."""
+    talk: dict[str, float] = {}
+    for t in turns:
+        talk[t["speaker"]] = talk.get(t["speaker"], 0.0) + max(0.0, t["end"] - t["start"])
+    out = {}
+    for role_key, role_val in (("agent", "AGENT"), ("customer", "CUSTOMER")):
+        holders = [s for s, r in speaker_roles.items() if r == role_val]
+        if holders:
+            out[role_key] = max(holders, key=lambda s: talk.get(s, 0.0))
+    return out
 
 
 def _get_lid():
@@ -45,34 +82,51 @@ def _slice(waveform, start_s, end_s):
     return waveform[int(start_s * _SR):int(end_s * _SR)]
 
 
+MAX_ASR_ATTEMPTS = int(os.getenv("V2_MAX_ASR_ATTEMPTS", "2"))
+
+
 def _transcribe_chunk(chunk_audio, seg_lang, duration_s):
-    """Walk the router's candidates: transcribe, validate, accept on ok/last, else retry the
-    next engine (one real retry). Returns (ASRResult-or-None, chosen_engine, attempts).
-    Engines are acquired via the model manager (bounded residency) and run under the GPU
-    slot (serialized, VRAM-gated so production isn't starved)."""
+    """Walk the router's candidates in policy order, trying each ELIGIBLE engine until the
+    quality validator accepts a result or the attempt budget (V2_MAX_ASR_ATTEMPTS, default 2)
+    is spent. Returns (ASRResult-or-None, chosen_engine, attempts).
+
+    Distinguishes load-failure from inference-failure: an UNAVAILABLE engine (load failed /
+    unregistered) or an admission rejection is recorded but does NOT consume the attempt
+    budget (so a dead engine can't starve the real retries). Engines run via the model
+    manager (bounded residency) under the GPU slot (serialized, VRAM-gated); admission is
+    fail-closed per gpu_scheduler. No paid/cloud fallback exists."""
     from ..engines.asr.base import TranscribeOptions
     from ..engines.asr.quality_validator import validate
+    from ..engines.asr.registry import is_available
     from ..engines.asr.router import route
     from ..infrastructure import model_manager
-    from ..infrastructure.gpu_scheduler import gpu_slot
+    from ..infrastructure.gpu_scheduler import GpuAdmissionError, gpu_slot
 
     candidates = route(seg_lang)
     attempts = []
     best = None
-    for name in candidates[:2]:                 # primary + one fallback (bounded retry)
-        # Gate full model VRAM only when it isn't already resident; an already-loaded engine
-        # just needs a small inference working set. Load + inference both happen under the
-        # slot so they're serialized and the free-VRAM wait actually runs (protects prod).
+    used = 0                                     # real inference attempts (bounded)
+    for name in candidates:
+        if used >= MAX_ASR_ATTEMPTS:
+            break
+        if not is_available(name):               # known-unavailable: skip, don't spend budget
+            attempts.append({"engine": name, "status": "unavailable"})
+            continue
         newly = name not in model_manager.resident()
         est = (_VRAM_EST.get(name, 4000) if newly else 400)
         try:
             with gpu_slot(est_vram_mb=est, label=f"asr:{name}"):
                 eng = model_manager.get_asr(name)
-                if eng is None:
+                if eng is None:                  # load failed now: unavailable, no budget spent
                     attempts.append({"engine": name, "status": "unavailable"})
                     continue
+                used += 1                         # a real inference attempt
                 res = eng.transcribe(chunk_audio, TranscribeOptions(language=seg_lang, task="transcribe"))
+        except GpuAdmissionError as e:
+            attempts.append({"engine": name, "status": "gpu_admission_rejected", "detail": str(e)[:120]})
+            continue                              # admission rejection doesn't count as an attempt
         except Exception as e:
+            used += 1
             attempts.append({"engine": name, "status": f"error:{type(e).__name__}"})
             continue
         v = validate(res.native_text, expected_lang=seg_lang, detected_lang=res.language,
@@ -82,15 +136,13 @@ def _transcribe_chunk(chunk_audio, seg_lang, duration_s):
             best = (res, name, v)
         if v.status == "ok":
             return res, name, attempts
-    if best is not None:                        # nothing passed clean -> keep the first result
+    if best is not None:                         # nothing passed clean -> keep the first result
         return best[0], best[1], attempts
     return None, None, attempts
 
 
 def transcribe_only_v2(src, language=None, speakers=None, target_language="English",
                        on_stage=None, on_progress=None, work_id=None) -> dict:
-    import numpy as np  # noqa: F401  (ensures numpy present; preprocess returns ndarray)
-
     from ..infrastructure.perf import Perf
     perf = Perf()
     _prev = {"name": None}
@@ -111,7 +163,8 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     stage("Preprocessing")
     meta = preprocess.probe(audio_path)
     work_dir = DATA_DIR / (work_id or audio_path.stem)
-    wav = preprocess.to_wav(audio_path, work_dir / "audio16k.wav", clean=ASR_V2_AUDIO_CLEANUP)
+    wav = preprocess.to_wav(audio_path, work_dir / "audio16k.wav",
+                            clean=ASR_V2_AUDIO_CLEANUP, filters=_effective_filters())
     waveform, sr = preprocess.load_waveform(wav)
     duration = meta.get("duration", len(waveform) / _SR) or (len(waveform) / _SR)
 
@@ -121,18 +174,49 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         if speech_sec < MIN_SPEECH_SECONDS:
             return _no_speech_result(audio_path, duration, speech_sec, t0)
 
+    from ..infrastructure.gpu_scheduler import GpuAdmissionError, gpu_slot
+    warnings_v2: list[str] = []
+
+    # --- Diarizing (admission-gated; recoverable failure -> single-speaker fallback) ---
     stage("Diarizing")
     _t = time.time()
     from ..engines.speaker.diarization import diarize as v2_diarize
-    diar = v2_diarize(waveform, sr, num_speakers=speakers)
+    diar = None
+    attribution_available = True
+    try:
+        with gpu_slot(est_vram_mb=_VRAM_EST["diarization"], label="diarize"):
+            diar = v2_diarize(waveform, sr, num_speakers=speakers)
+    except GpuAdmissionError:
+        raise                          # resource admission is FATAL — never bypass it (P1-6)
+    except Exception as e:
+        warnings_v2.append(f"diarization_failed:{type(e).__name__}")
+        log.warning("V2 diarization failed (%s: %s) — single-speaker fallback, attribution "
+                    "unavailable", type(e).__name__, e)
+    if diar is None:
+        diar = _fallback_diar(duration)
+        attribution_available = False
     timings["diarize"] = round(time.time() - _t, 1)
 
+    # --- Language profiling (admission-gated; recoverable failure -> explicit/unknown) ---
     stage("Profiling language")
     _t = time.time()
-    detector = _get_lid()
+    from ..engines.language.base import UNKNOWN, LanguageProfile
     from ..engines.language.language_profile import build_recording_profile, segment_language
-    speech_intervals = [(s["start"], s["end"]) for s in diar.segments]
-    profile = build_recording_profile(detector, waveform, speech_intervals, diar.segments)
+    detector = None
+    profile = None
+    try:
+        detector = _get_lid()
+        speech_intervals = [(s["start"], s["end"]) for s in diar.segments]
+        with gpu_slot(est_vram_mb=_VRAM_EST["lid"], label="lid_profile"):
+            profile = build_recording_profile(detector, waveform, speech_intervals, diar.segments)
+    except GpuAdmissionError:
+        raise
+    except Exception as e:
+        warnings_v2.append(f"lid_failed:{type(e).__name__}")
+        log.warning("V2 LID profiling failed (%s: %s) — explicit/unknown language", type(e).__name__, e)
+        detector = None
+        profile = LanguageProfile(primary=(language or UNKNOWN),
+                                  detected=[language] if language else [], is_multilingual=False)
     timings["language_profile"] = round(time.time() - _t, 1)
 
     stage("Chunking")
@@ -144,8 +228,16 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     model_attempts = []
     for ch in chunks:
         audio = _slice(waveform, ch.start, ch.end)
-        seg_lang = (language or segment_language(detector, audio, profile=profile,
-                                                 speaker=ch.speaker).code)
+        # routing language: explicit override > per-chunk LID (if available) > call primary
+        if language:
+            seg_lang = language
+        elif detector is not None:
+            try:
+                seg_lang = segment_language(detector, audio, profile=profile, speaker=ch.speaker).code
+            except Exception:
+                seg_lang = (profile.primary if profile else UNKNOWN)
+        else:
+            seg_lang = (profile.primary if (profile and profile.primary != UNKNOWN) else UNKNOWN)
         res, engine, attempts = _transcribe_chunk(audio, seg_lang, ch.end - ch.start)
         model_attempts.append({"chunk": ch.chunk_id, "attempts": attempts})
         text = res.native_text if res else ""
@@ -159,12 +251,29 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
 
     stage("Translating")
     _t = time.time()
-    _translate_turns(turns)
+    try:
+        with gpu_slot(est_vram_mb=_VRAM_EST["ollama"], label="translate"):
+            _translate_turns(turns)
+    except GpuAdmissionError:
+        warnings_v2.append("translation_skipped:gpu_admission")
+        for tn in turns:
+            tn["quality_warnings"].append("translation_skipped:gpu_admission")
     timings["translate"] = round(time.time() - _t, 1)
 
     stage("Assembling")
     from ..engines.speaker.role_resolver import resolve_roles
-    role_info = resolve_roles(turns, speakers=diar.speakers)
+    if attribution_available:
+        try:
+            with gpu_slot(est_vram_mb=_VRAM_EST["ollama"], label="roles"):
+                role_info = resolve_roles(turns, speakers=diar.speakers)
+        except GpuAdmissionError:
+            role_info = {"speakerRoles": {}, "assignmentSource": "gpu_admission_skipped", "confidence": None}
+        except Exception as e:   # role resolution is non-critical -> never fail the job over it
+            warnings_v2.append(f"role_resolution_failed:{type(e).__name__}")
+            role_info = {"speakerRoles": {}, "assignmentSource": "unavailable", "confidence": None}
+    else:
+        # diarization unavailable -> do NOT invent speakers/roles
+        role_info = {"speakerRoles": {}, "assignmentSource": "diarization_unavailable", "confidence": None}
     roles_map = role_info["speakerRoles"]
     for t in turns:
         t["role"] = roles_map.get(t["speaker"], "UNKNOWN")
@@ -185,21 +294,27 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         "language": profile.primary, "language_probability": None,
         "target_language": target_language,
         "duration_seconds": round(duration, 1),
-        "stats": stats, "roles": roles_map, "turns": turns,
+        # roles is the V1-COMPATIBLE shape {"agent":<speaker_id>,"customer":<speaker_id>} so
+        # public._role_of resolves correctly; the full V2 map is in `speaker_roles` (additive).
+        "stats": stats, "roles": _v1_roles(roles_map, turns), "turns": turns,
         "full_text": full_text, "full_text_translated": full_text_tr,
         "summary": {}, "analytics": {},
         "elapsed_seconds": round(time.time() - t0, 1),
         # --- additive V2 fields (ignored by V1 consumers) ---
         "pipeline_version": "v2",
+        "speaker_roles": roles_map,          # rich {speaker_id: AGENT/CUSTOMER/IVR/OTHER/UNKNOWN}
+        "speaker_attribution_available": attribution_available,
         "language_profile": {"primary": profile.primary, "detected": profile.detected,
                              "is_multilingual": profile.is_multilingual,
                              "speaker_languages": profile.speaker_languages},
         "speakers": diar.speakers, "overlapping_speech": diar.overlapping_speech,
         "role_assignment_source": role_info["assignmentSource"],
         "model_attempts": model_attempts,
+        "warnings": warnings_v2,
         "performance": performance,
         "params": {"pipeline": "v2", "audio_cleanup": ASR_V2_AUDIO_CLEANUP,
-                   "stage_timings": timings, "target_language": target_language},
+                   "audio_cleanup_filters": _effective_filters(), "stage_timings": timings,
+                   "target_language": target_language},
     }
 
     # V2 is fully self-hosted: NO cloud/Gemini escalation path exists. Local failures are
