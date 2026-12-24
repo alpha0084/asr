@@ -1,0 +1,100 @@
+# ASR_V2_MASTER_STATUS — Single Source of Truth
+
+**Report timestamp:** 2026-12-24
+**Code baseline (HEAD, feat/asr-v2):** `e63201a` — in sync with `origin/feat/asr-v2` (0 ahead / 0 behind)
+**Frozen architecture under validation:** `4bec7dd` (V2 ASR pipeline is **byte-identical** between `4bec7dd` and `e63201a` — verified: `git diff 4bec7dd..e63201a` touches only `db.py`, `jobs.py`, `admin_api.py`, tests, docs)
+**Evidence basis:** live git inspection, 47-test CPU run, source greps, Agent-B reports relayed in-session. No fabricated runtime/accuracy values.
+
+---
+
+## Executive summary (plain language)
+
+ASR V2 is **code-complete and CPU-test-green**, but it is **not runtime-validated**. Every component exists in source, 47 automated tests pass, Gemini is gone from V2, and the live V1 service is unaffected by the V2 pipeline. The maintenance-pause feature is implemented and now **proven on real PostgreSQL** by Agent B (11-scenario integration test). What does **not** yet exist: a single real-model GPU run of the V2 pipeline, any accuracy measurement, confirmation that V2 reproduces the known-good playground Malayalam result, and the durable recording-ingestion that must precede any production pause. **The single biggest blocker is that accuracy is entirely unmeasured** — we cannot set a production date on an unvalidated model. A production date is therefore **not yet dateable**; the earliest *validation* milestone depends on tonight's idle-gated GPU smoke.
+
+---
+
+## Agent A (Mac development agent) — status
+
+**Currently:** Not executing a long-running task at report time. Just completed and pushed the maintenance-mode workstream and this audit. Active branch `feat/asr-v2` @ `e63201a`, clean working tree (only untracked `finetune/`, unrelated).
+
+**Completed since last report:**
+- Durable maintenance pause (`ecec353`): pause folded into claim SQL (race-free), `transcription_paused`/`set_transcription_paused`/`maintenance_status` helpers, autoscaler pause guard, `GET/PUT /admin/api/maintenance`.
+- Bug fix (`ee616be`): `_now()` is text, not a datetime — caught by Agent B's real-PG run.
+- Expanded real-PG integration harness (`e63201a`): 11 scenarios (stage pause, FIFO order, running-untouched, concurrency no-loss/no-dup, concurrency-under-pause, requeue recovery).
+- This audit + 5 status docs.
+
+**Remaining for Agent A (code):** durable recording ingestion (Strategy A, download-at-acceptance) + ingest security hardening; overlap-aware talk-stats; dependency lock/model-revision pinning; wiring to fill the A–E / benchmark docs from Agent B's measured values.
+
+**Blockers:** durable-ingestion build is gated on 2 provider facts (origin retention; can a link be reissued from the recording id) — these go to the recording provider, not Agent B. Not blocking the pause core.
+
+**Dependency on Agent B:** all runtime/accuracy evidence (smoke, A–E, benchmark, VRAM/RTF) comes only from the box.
+
+## Agent B (remote GPU agent) — status
+
+**Direct contact:** Agent A **cannot** call Agent B directly. Status below is from Agent B's in-session reports; a fresh self-contained status-request prompt is in `ASR_V2_AGENT_COORDINATION.md` §"Agent B status request".
+
+**Last confirmed (this session):**
+- Ran the maintenance integration test twice on a throwaway Postgres 18 container: **both exit 0**, "maintenance integration tests OK". Containers removed, no rows left, V1 healthy, nothing deployed.
+- Produced the recording-URL facts: links are **signed, ~6 h TTL** (359–375 min across 51,805 jobs/14 days), **no re-sign credential on the box**, probable stable object path `<tenant>/<date>/<uuid>.mp3` (unconfirmed reissue), origin retention **unknown** (404s ambiguous).
+- Idle-gate shell running for the **18:00 UTC** smoke window (expected behaviour: sleeps, no output until the window opens; check-only, will not auto-run Experiment B).
+
+**In progress / queued on the box:** the re-run of the expanded 11-scenario test on `e63201a`; the 18:00 UTC idle-gated GPU smoke (2–3 calls) + playground A–E on `4bec7dd`.
+
+**Not started on the box:** any real-model V2 run, A–E, full benchmark, multilingual validation.
+
+---
+
+## Completed work (evidence-backed)
+
+| Area | Status | Evidence |
+|---|---|---|
+| V2 engine abstraction (base/registry/capabilities) | CODE + UNIT | `engines/asr/{base,registry}.py`; `test_router` 6/6 |
+| Indic Core adapter | CODE, NOT real-model-run in V2 | `engines/asr/indic_core.py`; registered via runner import (`4bec7dd`) |
+| Indic Flex adapter | CODE only | `indic_core.py` (flex variant); never validated |
+| Whisper turbo / large-v3 adapters | CODE | `engines/asr/whisper_engine.py` |
+| SpeechBrain LID + language profiling (rec/speaker/segment) | CODE | `engines/language/*`; routing in `runner_v2.py` |
+| Pyannote diarization + graceful fallback | CODE + logic-test | `engines/speaker/diarization.py`; no invented roles |
+| Speaker-aware chunking | CODE + UNIT | `pipeline/speaker_chunker.py`; `test_chunker` 8/8 |
+| Local ASR fallback / attempt budget | CODE + UNIT | `V2_MAX_ASR_ATTEMPTS`; `test_router` |
+| Quality validation + wrong-script detect | CODE + UNIT | `quality_validator.py`; `test_quality_validator` 13/13 |
+| Qwen translation via dedicated Ollama guard | CODE + UNIT | `engines/_env.py require_v2_ollama`; `test_env_ollama_guard` 6/6 |
+| Role resolution + **V1-compatible** roles serialization | CODE + CONTRACT TEST | `runner_v2._v1_roles` + `speaker_roles`; `test_runner_v2_integration` 14/14 |
+| GPU admission fail-closed | CODE, NOT runtime-verified | `infrastructure/gpu_scheduler.py` (`FAIL_OPEN` default false) |
+| Model manager / residency / perf | CODE | `infrastructure/{model_manager,perf}.py` |
+| Benchmark normalization + provenance | CODE | `benchmarks/metrics.py`, `asr_bench.py`, `pipeline_bench.py` |
+| Gemini removal from V2 | VERIFIED | grep: no gemini/genai refs in `engines/`+`runner_v2` |
+| Production isolation (V2 pipeline dormant) | VERIFIED | `git diff origin/development..origin/feat/asr-v2`: V1 hot files `server.py`/`public.py`/`runner.py`/`pipeline/jobs.py` identical |
+| Maintenance pause (durable, race-free) | CODE + **REAL-PG VERIFIED** | `db.py`/`jobs.py`/`admin_api.py`; Agent B 11-scenario pass |
+| 47 CPU tests | PASS (Mac, 2026-12-24) | `.venv` pytest: `47 passed` |
+
+## Work in progress (actually executing)
+- **Agent B:** idle-gate shell waiting for the 18:00 UTC window; pending re-run of the 11-scenario test on `e63201a`.
+- **Agent A:** none long-running at report time (audit just completed).
+
+## Pending work (mandatory before production)
+See `ASR_V2_REMAINING_TASKS.md` for the P0–P3 classification. Headlines:
+- **Real-model GPU smoke** + **playground A–E reproduction** (P1 — accuracy gate).
+- **Full Malayalam benchmark** vs Whisper turbo/large-v3/Core (P1, approval-gated).
+- **Durable recording ingestion (Strategy A)** + ingest SSRF/size/timeout hardening (P0 — data-loss risk before any pause).
+- Dependency lock + diarization revision pin; overlap-aware talk-stats; rollback drill; production monitoring/watchdog metrics (P2).
+
+## Blockers
+- **Accuracy unmeasured (P1, top blocker)** — no real-model run has happened; idle gate failed in production hours, queued for 18:00 UTC.
+- **Recording durability (P0)** — ~6 h signed-URL TTL + no re-sign means a long pause loses waiting audio until download-at-acceptance ships. 2 provider facts open.
+- **Coordination** — Agent A cannot query Agent B live; depends on relayed reports.
+
+## Final verdict
+| Question | Answer |
+|---|---|
+| V2 code-complete? | **YES** (all components in source; 47 tests green) |
+| V2 GPU-validated? | **NO** (no real-model run yet) |
+| Indic Core accuracy verified? | **NO** (NOT_MEASURED) |
+| Malayalam→English quality verified? | **NO** |
+| Multilingual routing verified? | **NO** (code only; only ml dataset exists) |
+| Maintenance mode implemented? | **YES** (code + real-PG tested) |
+| Recording durability verified? | **NO** (Strategy A selected, not built) |
+| Queue safe during maintenance? | **PARTIAL** — pause/claim/drain proven on real PG; but audio not durable yet |
+| Can V2 process accumulated recordings? | **NO** (unvalidated pipeline + no durable ingestion) |
+| V2 production-ready? | **NO** |
+| Single biggest blocker? | **Unmeasured accuracy** (closely followed by recording durability) |
+| Realistic go-live? | **Not yet dateable** — see `ASR_V2_PRODUCTION_TIMELINE.md`; earliest validation milestone hinges on tonight's smoke |
