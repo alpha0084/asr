@@ -350,20 +350,24 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
     def __init__(self, host, ip, **kw):
         super().__init__(host, **kw)
         self._ip = ip
+        self._retained_sock = None       # survives http.client clearing self.sock (Connection: close)
 
     def connect(self):
         self.sock = socket.create_connection((self._ip, self.port), self.timeout)
+        self._retained_sock = self.sock
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     def __init__(self, host, ip, **kw):
         super().__init__(host, **kw)
         self._ip = ip
+        self._retained_sock = None
 
     def connect(self):
         sock = socket.create_connection((self._ip, self.port), self.timeout)
         # validate the cert against the real hostname (SNI), but stay connected to the pinned IP
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        self._retained_sock = self.sock  # the wrapped TLS socket; shutdown works on it too
 
 
 class _DeadlineResponse:
@@ -430,10 +434,12 @@ def _pinned_opener(url: str, timeout: float):
 
 def _force_shutdown(conn):
     """Interrupt a BLOCKED socket read at the deadline. conn.close() alone does NOT unblock a thread
-    stuck in recv() — socket.shutdown(SHUT_RDWR) does (Box-verified). Retain the socket ref; guard
-    AttributeError (sock may be None pre-connect) and OSError (already closed/not connected)."""
+    stuck in recv() — socket.shutdown(SHUT_RDWR) does (Box-verified). Use the RETAINED socket captured
+    at connect, because http.client sets conn.sock=None after reading Connection:close / HTTP/1.0
+    headers (then a trickling body would hang undetectably). Works for the wrapped TLS socket too.
+    Guard AttributeError (never connected) and OSError (already closed/not connected)."""
     try:
-        sock = getattr(conn, "sock", None)
+        sock = getattr(conn, "_retained_sock", None) or getattr(conn, "sock", None)
         if sock is not None:
             sock.shutdown(socket.SHUT_RDWR)
     except (OSError, AttributeError):

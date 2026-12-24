@@ -270,6 +270,74 @@ def main(tmp):
     print("recording_store unit tests OK — 25 checks")
 
 
+def _https_deadline_case(tmp):
+    """HTTPS Connection:close trickle cut at the deadline, with certificate validation KEPT ON
+    (client trusts only the generated test cert; hostname verified). Skipped if openssl is absent."""
+    import http.server
+    import shutil
+    import ssl
+    import subprocess
+    import threading
+    import time as _t3
+
+    if not shutil.which("openssl"):
+        print("  (https deadline case skipped — openssl not available)")
+        return
+    certdir = os.path.join(tmp, "tls")
+    os.makedirs(certdir, exist_ok=True)
+    cert = os.path.join(certdir, "cert.pem")
+    key = os.path.join(certdir, "key.pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", key, "-out", cert,
+                    "-days", "1", "-nodes", "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=DNS:localhost"],
+                   check=True, capture_output=True)
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "1000000")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                self.wfile.write(b"x" * 16); self.wfile.flush()
+            except OSError:
+                return
+            _t3.sleep(30)
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    sctx.load_cert_chain(cert, key)
+    srv.socket = sctx.wrap_socket(srv.socket, server_side=True)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    # client context trusts ONLY our test cert, hostname check stays ON (proves validation intact)
+    trust = ssl.create_default_context(cafile=cert)
+    _orig = rs.ssl.create_default_context
+    rs.ssl.create_default_context = lambda *a, **k: trust
+    _saved_dl = config.INGEST_ATTEMPT_DEADLINE_S
+    config.INGEST_ATTEMPT_DEADLINE_S = 1.0
+    try:
+        t0 = _t3.monotonic()
+        r = rs.acquire(f"https://localhost:{port}/rec.mp3", tmp, "https-trickle",
+                       max_retries=0, sleep=lambda s: None, rng=random.Random(1))
+        el = _t3.monotonic() - t0
+        check((not r.ok) and r.transient and el < 5,
+              f"https conn-close trickle cut at deadline ({el:.1f}s): {r.as_dict()}")
+        # cert validation still enforced: a context that does NOT trust the cert must fail (not hang)
+        rs.ssl.create_default_context = _orig
+        r2 = rs.acquire(f"https://localhost:{port}/rec.mp3", tmp, "https-badcert",
+                        max_retries=0, sleep=lambda s: None, rng=random.Random(1))
+        check((not r2.ok), f"https cert validation enforced (untrusted cert rejected): {r2.as_dict()}")
+    finally:
+        rs.ssl.create_default_context = _orig
+        config.INGEST_ATTEMPT_DEADLINE_S = _saved_dl
+        srv.shutdown()
+
+
 def test_recording_store(tmp_path):
     main(str(tmp_path))
 
@@ -325,7 +393,45 @@ def _real_http_test(tmp):
         config.INGEST_ATTEMPT_DEADLINE_S = _saved_dl
         check((not r.ok) and r.transient and elapsed < 5,
               f"real-http deadline enforced ({elapsed:.1f}s, {r.reason}): {r.as_dict()}")
-        print("recording_store REAL-HTTP test OK (incl hard deadline)")
+
+        # Connection:close / HTTP/1.0 trickle — http.client nulls conn.sock after these headers, so
+        # the watchdog must shut down the RETAINED socket. Both must be cut at the deadline.
+        import time as _t2
+
+        def _trickle_handler(proto, close_hdr):
+            class H2(http.server.BaseHTTPRequestHandler):
+                protocol_version = proto
+                def do_GET(self):
+                    self.send_response(200)
+                    self.send_header("Content-Length", "1000000")
+                    if close_hdr:
+                        self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(b"x" * 16); self.wfile.flush()
+                    except OSError:
+                        return
+                    _t2.sleep(30)                 # trickle: never send the rest
+                def log_message(self, *a):
+                    pass
+            return H2
+
+        for label, proto, close_hdr in [("http1.0-trickle", "HTTP/1.0", False),
+                                        ("conn-close-trickle", "HTTP/1.1", True)]:
+            sv = http.server.HTTPServer(("127.0.0.1", 0), _trickle_handler(proto, close_hdr))
+            p = sv.server_address[1]
+            threading.Thread(target=sv.serve_forever, daemon=True).start()
+            config.INGEST_ATTEMPT_DEADLINE_S = 1.0
+            t0 = _t2.monotonic()
+            r = rs.acquire(f"http://127.0.0.1:{p}/rec.mp3", tmp, f"job-{label}",
+                           max_retries=0, sleep=NOSLEEP, rng=RNG)
+            el = _t2.monotonic() - t0
+            config.INGEST_ATTEMPT_DEADLINE_S = _saved_dl
+            sv.shutdown()
+            check((not r.ok) and r.transient and el < 5, f"{label} cut at deadline ({el:.1f}s): {r.as_dict()}")
+
+        _https_deadline_case(tmp)                  # HTTPS trickle + cert-validation (openssl-guarded)
+        print("recording_store REAL-HTTP test OK (deadline: silent/http1.0/conn-close/https)")
     finally:
         srv.shutdown()
         stall.shutdown()
