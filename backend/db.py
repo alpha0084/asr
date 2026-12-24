@@ -66,7 +66,12 @@ _DDL = [
     "ALTER TABLE recordings ADD COLUMN IF NOT EXISTS ingest_error TEXT",
     "ALTER TABLE recordings ADD COLUMN IF NOT EXISTS url_expires_at TIMESTAMPTZ",
     "ALTER TABLE recordings ADD COLUMN IF NOT EXISTS tenant TEXT",
-    "CREATE INDEX IF NOT EXISTS idx_rec_ingestq ON recordings(ingest_status, created_at)",
+    # persistent long-horizon retry scheduling
+    "ALTER TABLE recordings ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ",
+    "ALTER TABLE recordings ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ",
+    "ALTER TABLE recordings ADD COLUMN IF NOT EXISTS acquire_deadline TIMESTAMPTZ",
+    "ALTER TABLE recordings ADD COLUMN IF NOT EXISTS ingest_failure_category TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_rec_ingestq ON recordings(ingest_status, next_attempt_at)",
     """CREATE TABLE IF NOT EXISTS runs (
         run_id UUID PRIMARY KEY,
         recording_id TEXT REFERENCES recordings(id) ON DELETE CASCADE,
@@ -180,16 +185,17 @@ def delete_task(tid: str):
 # ---------------------------------------------------------------- durable queue
 def enqueue_recording(jid: str, filename: str, source: str, request_params: dict,
                       ingest_status: str | None = None, url_expires_at=None,
-                      tenant: str | None = None):
+                      tenant: str | None = None, acquire_deadline=None):
     """Enqueue a recording. `ingest_status` is NULL for legacy/lazy jobs (download at process
-    time); set to 'queued' to route it through durable acquisition first (Strategy A)."""
+    time); set to 'queued' to route it through durable acquisition first (Strategy A).
+    `acquire_deadline` is the hard stop for acquisition retries (URL expiry, or a bounded default)."""
     with _conn() as c, c.cursor() as cur:
         cur.execute(
             "INSERT INTO recordings (id, filename, source, status, request_params, "
-            "created_at, updated_at, ingest_status, url_expires_at, tenant) "
-            "VALUES (%s,%s,%s,'queued',%s,%s,%s,%s,%s,%s)",
+            "created_at, updated_at, ingest_status, url_expires_at, tenant, acquire_deadline) "
+            "VALUES (%s,%s,%s,'queued',%s,%s,%s,%s,%s,%s,%s)",
             (jid, filename, source, Json(request_params or {}), _now(), _now(),
-             ingest_status, url_expires_at, tenant))
+             ingest_status, url_expires_at, tenant, acquire_deadline))
 
 
 def load_one(tid: str) -> dict | None:
@@ -287,12 +293,14 @@ def claim_ingest() -> dict | None:
     which is the whole point of Strategy A (preserve the recording before its URL expires)."""
     with _conn() as c, c.cursor(row_factory=dict_row) as cur:
         cur.execute("""
-            UPDATE recordings SET ingest_status='running', updated_at=%s
+            UPDATE recordings SET ingest_status='running', last_attempt_at=%s, updated_at=%s
             WHERE id = (SELECT id FROM recordings WHERE ingest_status='queued'
-                        -- soonest-expiring URL first (NULLS LAST), then FIFO: beat expiry
-                        ORDER BY url_expires_at ASC NULLS LAST, created_at
+                        -- only rows whose scheduled retry time (if any) is due
+                        AND (next_attempt_at IS NULL OR next_attempt_at <= now())
+                        -- soonest-expiring URL first (NULLS LAST), then due-order, then FIFO
+                        ORDER BY url_expires_at ASC NULLS LAST, next_attempt_at ASC NULLS FIRST, created_at
                         FOR UPDATE SKIP LOCKED LIMIT 1)
-            RETURNING id, source, url_expires_at, tenant, ingest_attempts, request_params
+            RETURNING id, source, url_expires_at, acquire_deadline, tenant, ingest_attempts, request_params
         """, (_now(),))
         return cur.fetchone()
 
@@ -300,6 +308,7 @@ def claim_ingest() -> dict | None:
 def set_ingest_result(tid: str, *, ingest_status: str, local_path: str | None = None,
                       audio_sha256: str | None = None, audio_bytes: int | None = None,
                       ingest_error: str | None = None, ingest_attempts: int | None = None,
+                      ingest_failure_category: str | None = None,
                       status: str | None = None, error: str | None = None):
     """Persist the outcome of an acquisition. On hard failure the caller also sets status/error so
     the job is a durable, visible failure (never silently discarded)."""
@@ -314,6 +323,8 @@ def set_ingest_result(tid: str, *, ingest_status: str, local_path: str | None = 
         fields["ingest_error"] = ingest_error
     if ingest_attempts is not None:
         fields["ingest_attempts"] = ingest_attempts
+    if ingest_failure_category is not None:
+        fields["ingest_failure_category"] = ingest_failure_category
     if status is not None:
         fields["status"] = status
     if error is not None:
@@ -321,6 +332,19 @@ def set_ingest_result(tid: str, *, ingest_status: str, local_path: str | None = 
     cols = ", ".join(f"{k}=%s" for k in fields)
     with _conn() as c, c.cursor() as cur:
         cur.execute(f"UPDATE recordings SET {cols} WHERE id=%s", (*fields.values(), tid))
+
+
+def reschedule_ingest(tid: str, *, next_attempt_at, ingest_attempts: int,
+                      category: str, ingest_error: str):
+    """Put a transiently-failed acquisition back on the ingest queue with a future next_attempt_at,
+    persisting the attempt count + failure category. The job stays 'queued' (claimable when due) —
+    no worker thread is held; the schedule survives restarts. Used only while the acquisition
+    deadline hasn't passed; a terminal failure uses set_ingest_result(status='error')."""
+    with _conn() as c, c.cursor() as cur:
+        cur.execute("UPDATE recordings SET ingest_status='queued', next_attempt_at=%s, "
+                    "ingest_attempts=%s, ingest_failure_category=%s, ingest_error=%s, updated_at=%s "
+                    "WHERE id=%s",
+                    (next_attempt_at, int(ingest_attempts), category, ingest_error, _now(), tid))
 
 
 def claim_stage(stage: str) -> dict | None:
@@ -409,9 +433,31 @@ def requeue_running():
 
 
 def requeue_failed() -> int:
-    """Admin action: put every errored recording back on the queue (clears the error). Returns count."""
+    """Admin action: put every errored recording back on the queue. Returns count.
+
+    Ingest-aware (fixes the unclaimable-retry defect): a retried job MUST land in a state some worker
+    can claim. We reset the ingest lifecycle by what's recoverable:
+      - legacy/lazy row (ingest_status IS NULL)  → stays NULL  → transcribe worker downloads lazily.
+      - durable audio present (local_path set)    → ingest_status='done' → transcribe worker claims it.
+      - audio gone but a source URL remains        → ingest_status='queued' (clear error/schedule)
+                                                      → ingestion worker re-acquires (expired URL then
+                                                        surfaces as a visible url_expired error).
+    Never leaves a job that neither pool can claim."""
     with _conn() as c, c.cursor() as cur:
-        cur.execute("UPDATE recordings SET status='queued', stage=NULL, error=NULL WHERE status='error'")
+        cur.execute("""
+            UPDATE recordings SET
+              status='queued', stage=NULL, error=NULL,
+              ingest_status = CASE
+                  WHEN ingest_status IS NULL     THEN NULL
+                  WHEN local_path IS NOT NULL    THEN 'done'
+                  ELSE 'queued' END,
+              ingest_error = CASE
+                  WHEN ingest_status IS NULL OR local_path IS NOT NULL THEN ingest_error
+                  ELSE NULL END,
+              next_attempt_at = NULL,
+              updated_at = %s
+            WHERE status='error'
+        """, (_now(),))
         return cur.rowcount
 
 

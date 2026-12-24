@@ -57,6 +57,30 @@ def _redirect_opener(target, payload=b"REDIRECTED"):
     return opener
 
 
+class _RaiseOnReadResp:
+    """A 2xx response whose body read raises mid-stream (connection reset / incomplete)."""
+    def __init__(self, exc, status=200, headers=None):
+        self.status = status
+        self.headers = headers or {}
+        self._exc = exc
+
+    def getheader(self, name, default=None):
+        return self.headers.get(name, default)
+
+    def read(self, n=-1):
+        raise self._exc
+
+
+def _midstream_fail_opener(exc, fail_times, payload=b"GOODAUDIO"):
+    state = {"n": 0}
+    def opener(url, timeout):
+        if state["n"] < fail_times:
+            state["n"] += 1
+            return _RaiseOnReadResp(exc)
+        return _FakeResp(payload)
+    return opener
+
+
 NOSLEEP = lambda s: None
 RNG = random.Random(42)
 GOOD = "https://provider.example.com/path/rec.mp3?exp=9999999999&sig=abc"
@@ -162,7 +186,38 @@ def main(tmp):
     r = rs.acquire("http://[fd00::1]/rec.mp3", tmp, "job16", opener=_ok_opener(), sleep=NOSLEEP, rng=RNG)
     check((not r.ok) and r.reason == "ssrf_rejected", f"16 ipv6-ula: {r.as_dict()}")
 
-    print("recording_store unit tests OK — 16 checks")
+    # 17 (defect 2): Content-Length 10 but 4 bytes delivered → incomplete_read, NEVER published
+    r = rs.acquire(GOOD, tmp, "job17",
+                   opener=lambda u, t: _FakeResp(b"ABCD", 200, {"Content-Length": "10"}),
+                   sleep=NOSLEEP, rng=RNG)
+    check((not r.ok) and r.reason == "incomplete_read" and r.transient, f"17 short-CL: {r.as_dict()}")
+
+    # 18 (defect 3): mid-stream connection reset is retried, then succeeds
+    r = rs.acquire(GOOD, tmp, "job18",
+                   opener=_midstream_fail_opener(ConnectionResetError("reset"), 2),
+                   sleep=NOSLEEP, rng=RNG)
+    check(r.ok and r.attempts == 3, f"18 midstream-reset-retry: {r.as_dict()}")
+
+    # 18b (defect 2/3): premature EOF (IncompleteRead) classified transient
+    import http.client
+    r = rs.acquire(GOOD, tmp, "job18b",
+                   opener=lambda u, t: _RaiseOnReadResp(http.client.IncompleteRead(b"partial")),
+                   sleep=NOSLEEP, rng=RNG)
+    check((not r.ok) and r.reason == "incomplete_read" and r.transient, f"18b incomplete: {r.as_dict()}")
+
+    # 19 (defect 4): a TEMPORARY DNS failure is transient (dns_failure), NOT permanent ssrf_rejected
+    saved = rs.socket.getaddrinfo
+    rs.socket.getaddrinfo = lambda *a, **k: (_ for _ in ()).throw(rs.socket.gaierror(-3, "Temporary failure"))
+    try:
+        r = rs.acquire("https://provider.example.com/r.mp3", tmp, "job19",
+                       opener=_ok_opener(), sleep=NOSLEEP, rng=RNG)
+    finally:
+        rs.socket.getaddrinfo = saved
+        _install_fake_dns()
+    check((not r.ok) and r.reason == "dns_failure" and r.transient
+          and r.attempts == config.INGEST_MAX_RETRIES + 1, f"19 dns-transient: {r.as_dict()}")
+
+    print("recording_store unit tests OK — 20 checks")
 
 
 def test_recording_store(tmp_path):

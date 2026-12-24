@@ -43,7 +43,11 @@ _REDIRECT_CODES = {301, 302, 303, 307, 308}
 
 
 class SSRFError(Exception):
-    """A URL/host failed the SSRF policy (scheme, resolution, or address class)."""
+    """A URL/host is PERMANENTLY prohibited (bad scheme, or resolves to a non-public address)."""
+
+
+class DNSError(Exception):
+    """DNS resolution failed TEMPORARILY (e.g. EAI_AGAIN) — retryable, NOT a security rejection."""
 
 
 class AcquireResult:
@@ -212,35 +216,32 @@ def _ip_is_public(ip_str: str) -> bool:
 
 
 def _resolve_and_validate(host: str, port: int) -> str:
-    """Resolve `host` and return a single address to connect to. Raises SSRFError unless every
-    resolved address is public (or INGEST_ALLOW_PRIVATE_HOSTS). Prefers IPv4 for a stable pin."""
+    """Resolve `host` and return a single address to connect to. Raises SSRFError (PERMANENT) for a
+    non-public address, DNSError (TRANSIENT) if resolution itself fails. Prefers IPv4 for a stable pin."""
     if not host:
         raise SSRFError("empty host")
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as e:
-        raise SSRFError(f"dns resolution failed: {e}")
+        raise DNSError(f"dns resolution failed: {e}")   # temporary → retryable, NOT ssrf
     addrs = [info[4][0] for info in infos]
     if not addrs:
-        raise SSRFError("no addresses resolved")
+        raise DNSError("no addresses resolved")
     if not config.INGEST_ALLOW_PRIVATE_HOSTS:
         for a in addrs:
             if not _ip_is_public(a):
-                raise SSRFError(f"host resolves to non-public address {a}")
+                raise SSRFError(f"host resolves to non-public address {a}")   # permanent
     # pin one address; prefer IPv4 for connection stability
     v4 = [a for a in addrs if ":" not in a]
     return (v4 or addrs)[0]
 
 
-def _validate_url(url: str) -> tuple[bool, str]:
+def _preflight(url: str):
+    """Validate scheme + resolve/validate host. Raises SSRFError (permanent) or DNSError (transient)."""
     p = urlparse(url)
     if p.scheme not in ("http", "https"):
-        return False, f"scheme not allowed: {p.scheme or '(none)'}"
-    try:
-        _resolve_and_validate(p.hostname or "", p.port or (443 if p.scheme == "https" else 80))
-    except SSRFError as e:
-        return False, str(e)
-    return True, ""
+        raise SSRFError(f"scheme not allowed: {p.scheme or '(none)'}")
+    _resolve_and_validate(p.hostname or "", p.port or (443 if p.scheme == "https" else 80))
 
 
 # ---------------------------------------------------------------- pinned-IP opener (no proxies)
@@ -299,13 +300,18 @@ def _attempt_once(url, dest_dir, job_id, opener) -> AcquireResult:
     """One acquisition attempt through up to INGEST_MAX_REDIRECTS manual, re-validated hops."""
     current = url
     for _hop in range(config.INGEST_MAX_REDIRECTS + 1):
-        ok, why = _validate_url(current)
-        if not ok:
-            return AcquireResult(False, reason="ssrf_rejected", detail=why, transient=False)
+        try:                                              # SSRF = permanent, DNS = transient (defect 4)
+            _preflight(current)
+        except SSRFError as e:
+            return AcquireResult(False, reason="ssrf_rejected", detail=str(e), transient=False)
+        except DNSError as e:
+            return AcquireResult(False, reason="dns_failure", detail=str(e), transient=True)
         try:
             resp = opener(current, config.INGEST_READ_TIMEOUT)
         except SSRFError as e:
             return AcquireResult(False, reason="ssrf_rejected", detail=str(e), transient=False)
+        except DNSError as e:
+            return AcquireResult(False, reason="dns_failure", detail=str(e), transient=True)
         except socket.timeout:
             return AcquireResult(False, reason="connect_timeout", detail="socket timeout", transient=True)
         except (ConnectionResetError, ConnectionError) as e:
@@ -325,7 +331,17 @@ def _attempt_once(url, dest_dir, job_id, opener) -> AcquireResult:
             reason, transient = _classify_http(status)
             return AcquireResult(False, reason=reason, detail=f"HTTP {status}", transient=transient)
 
-        # 2xx → stream to a temp file under the byte cap + wall-clock timeout, checksumming.
+        # expected size from Content-Length (when present + not chunked) — for completeness checks.
+        expected = None
+        cl = resp.getheader("Content-Length") if hasattr(resp, "getheader") else None
+        enc = (resp.getheader("Transfer-Encoding") if hasattr(resp, "getheader") else None) or ""
+        if cl is not None and "chunked" not in enc.lower():
+            try:
+                expected = int(cl)
+            except (TypeError, ValueError):
+                expected = None
+
+        # 2xx → stream to a NEW temp file (never appended) under the byte cap + wall timeout.
         Path(dest_dir).mkdir(parents=True, exist_ok=True)
         tmp = Path(dest_dir) / f".{job_id}.{uuid.uuid4().hex}.part"
         sha = hashlib.sha256()
@@ -342,6 +358,16 @@ def _attempt_once(url, dest_dir, job_id, opener) -> AcquireResult:
                     except socket.timeout:
                         return AcquireResult(False, reason="read_timeout",
                                              detail="timeout mid-stream", transient=True)
+                    except http.client.IncompleteRead as e:
+                        # premature EOF on a chunked / CL response (defects 2+3)
+                        return AcquireResult(False, reason="incomplete_read",
+                                             detail=f"IncompleteRead: {e}", transient=True)
+                    except (ConnectionResetError, ConnectionError) as e:
+                        return AcquireResult(False, reason="connection_reset",
+                                             detail=f"mid-stream: {e}", transient=True)
+                    except OSError as e:
+                        return AcquireResult(False, reason="network_error",
+                                             detail=f"mid-stream: {e}", transient=True)
                     if not chunk:
                         break
                     total += len(chunk)
@@ -354,6 +380,10 @@ def _attempt_once(url, dest_dir, job_id, opener) -> AcquireResult:
                 os.fsync(f.fileno())                      # bytes durable before we publish
             if total == 0:
                 return AcquireResult(False, reason="empty_file", detail="0 bytes", transient=False)
+            # completeness: a short body vs advertised Content-Length is a truncated download (defect 2)
+            if expected is not None and total != expected:
+                return AcquireResult(False, reason="incomplete_read",
+                                     detail=f"got {total} of {expected} bytes", transient=True)
             name = Path(unquote(urlparse(url).path)).name or "recording"
             final = Path(dest_dir) / f"{job_id}_{name}"
             os.replace(tmp, final)                        # atomic publish
@@ -374,14 +404,24 @@ def _attempt_once(url, dest_dir, job_id, opener) -> AcquireResult:
                          detail=f">{config.INGEST_MAX_REDIRECTS}", transient=False)
 
 
-def _backoff_seconds(attempt: int, rng) -> float:
+def _backoff_seconds(attempt: int, rng, cap: float | None = None) -> float:
     """Exponential backoff with full jitter, capped. `attempt` is 1-based."""
-    raw = min(config.INGEST_BACKOFF_CAP, config.INGEST_BACKOFF_BASE ** attempt)
+    cap = config.INGEST_BACKOFF_CAP if cap is None else cap
+    raw = min(cap, config.INGEST_BACKOFF_BASE ** attempt)
     return rng.uniform(0, raw)
 
 
+def next_retry_interval(cumulative_attempts: int, rng) -> float:
+    """DB-reschedule interval for persistent long-horizon retry: exponential in the cumulative
+    attempt count, full-jitter, capped at INGEST_RETRY_MAX_INTERVAL. Used across the URL TTL window
+    without holding a worker thread."""
+    raw = min(config.INGEST_RETRY_MAX_INTERVAL, config.INGEST_BACKOFF_BASE ** cumulative_attempts)
+    return rng.uniform(raw / 2, raw)      # jittered, but never trivially small
+
+
 def acquire(url: str, dest_dir, job_id: str, *, remaining_ttl_s: float | None = None,
-            opener=_pinned_opener, sleep=time.sleep, rng=None) -> AcquireResult:
+            opener=_pinned_opener, sleep=time.sleep, rng=None,
+            max_retries: int | None = None, backoff_cap: float | None = None) -> AcquireResult:
     """Acquire `url` into `dest_dir` as `<job_id>_<name>`, with bounded retry on transient failures.
 
     - Permanent failures (401/403/404/oversize/ssrf/expired/redirect) fail fast — no retry.
@@ -397,18 +437,19 @@ def acquire(url: str, dest_dir, job_id: str, *, remaining_ttl_s: float | None = 
         return AcquireResult(False, reason="url_expired", detail="URL already expired",
                              transient=False, attempts=0)
 
+    max_retries = config.INGEST_MAX_RETRIES if max_retries is None else max_retries
     attempts = 0
     deadline = (time.monotonic() + remaining_ttl_s) if remaining_ttl_s is not None else None
     last = AcquireResult(False, reason="not_attempted")
-    while attempts <= config.INGEST_MAX_RETRIES:
+    while attempts <= max_retries:
         attempts += 1
         last = _attempt_once(url, dest_dir, job_id, opener)
         last.attempts = attempts
         if last.ok or not last.transient:
             return last
-        if attempts > config.INGEST_MAX_RETRIES:
+        if attempts > max_retries:
             break
-        wait = _backoff_seconds(attempts, rng)
+        wait = _backoff_seconds(attempts, rng, backoff_cap)
         if deadline is not None and (time.monotonic() + wait) >= deadline:
             last.detail = f"{last.detail}; stopped: backoff would pass URL expiry"
             break

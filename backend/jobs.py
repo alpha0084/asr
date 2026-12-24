@@ -15,7 +15,7 @@ import threading
 import urllib.error
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import config, db, gemini_quota, public, webhooks
@@ -90,13 +90,18 @@ def create_job(src, filename, model=None, language=None, speakers=None, target_l
     # Strategy A: when durable ingestion is enabled, capture the audio BEFORE its signed URL can
     # expire. We route the row through acquisition first (ingest_status='queued'); a transcribe
     # worker only claims it once the audio is durably stored. Off by default → legacy lazy path.
-    ingest_status = url_expires_at = tenant = None
+    ingest_status = url_expires_at = tenant = acquire_deadline = None
     if config.V2_DURABLE_INGEST and _is_url(src):
         ingest_status = "queued"
         url_expires_at = recording_store.parse_url_expiry(src)
         tenant = _safe_tenant(api_key_id)
+        # retries run until the URL expires; if the URL carries no expiry, a bounded default (we
+        # don't assume the full ~6 h is available on an unknown URL).
+        acquire_deadline = url_expires_at or (
+            datetime.now(timezone.utc) + timedelta(seconds=config.INGEST_UNKNOWN_DEADLINE_S))
     db.enqueue_recording(jid, filename, src, params, ingest_status=ingest_status,
-                         url_expires_at=url_expires_at, tenant=tenant)
+                         url_expires_at=url_expires_at, tenant=tenant,
+                         acquire_deadline=acquire_deadline)
     start()
     _wake.set()
     return jid
@@ -480,27 +485,42 @@ def _process_one() -> bool:
     return False
 
 
+def _acquire_deadline(claim):
+    """Hard stop for acquisition retries: the URL's expiry when known, else a bounded default.
+    We do NOT assume every URL has the full ~6 h — we use the parsed value or a conservative default."""
+    dl = claim.get("acquire_deadline") or claim.get("url_expires_at")
+    if dl is not None:
+        return dl
+    return datetime.now(timezone.utc) + timedelta(seconds=config.INGEST_UNKNOWN_DEADLINE_S)
+
+
 def _run_ingest(claim):
-    """Durably acquire a recording before its signed URL expires (Strategy A). Never discards the
-    job: success → ingest_status='done' (now transcribable); failure → a visible 'error' with the
-    reason preserved. Transient failures are already bounded-retried inside recording_store.acquire."""
+    """Durably acquire a recording before its signed URL expires (Strategy A). Never discards the job.
+    Does a SHORT in-claim burst (threads aren't held); anything still transient and inside the
+    acquisition deadline is RESCHEDULED in the DB (next_attempt_at) for a later claim — persistent,
+    restart-surviving, long-horizon retry. Terminal only on a permanent failure or past the deadline."""
+    import random
     jid = claim["id"]
     src = claim["source"]
     attempts0 = claim.get("ingest_attempts") or 0
     tenant = _safe_tenant(claim.get("tenant"))
     dest = config.RECORDING_STORE_DIR / tenant
-    exp = claim.get("url_expires_at")        # tz-aware datetime | None
-    remaining = (exp - datetime.now(timezone.utc)).total_seconds() if exp else None
+    deadline = _acquire_deadline(claim)
+    now = datetime.now(timezone.utc)
+    remaining = (deadline - now).total_seconds()
 
     _set_live(jid, stage="Acquiring", detail=None)
     db.set_recording(jid, stage="Acquiring")
     try:
-        res = recording_store.acquire(src, dest, jid, remaining_ttl_s=remaining)
+        res = recording_store.acquire(src, dest, jid, remaining_ttl_s=remaining,
+                                      max_retries=config.INGEST_INCLAIM_RETRIES,
+                                      backoff_cap=config.INGEST_INCLAIM_BACKOFF_CAP)
     except Exception as e:
         db.set_ingest_result(jid, ingest_status="error", ingest_attempts=attempts0 + 1,
                              ingest_error=f"acquire_crash:{type(e).__name__}",
+                             ingest_failure_category="permanent",
                              status="error", error=f"ingest: {type(e).__name__}: {e}")
-        webhooks.emit(get_job(jid), "error")      # communicate via the existing contract
+        webhooks.emit(get_job(jid), "error")
         _clear_live(jid)
         return
     total = attempts0 + res.attempts
@@ -509,16 +529,31 @@ def _run_ingest(claim):
                              audio_sha256=res.sha256, audio_bytes=res.nbytes,
                              ingest_attempts=total)
         log.info("ingest ok %s (%d bytes, %d attempts)", jid, res.nbytes, total)
-        _wake.set()                          # a transcribe worker can claim it now
-    else:
-        # Hard failure or exhausted transient within the TTL window: durable, visible, not discarded.
-        reason = f"transient:{res.reason}" if res.transient else res.reason
-        db.set_ingest_result(jid, ingest_status="error", ingest_attempts=total,
-                             ingest_error=reason, status="error",
-                             error=f"download_failed:{res.reason}")
-        log.warning("ingest FAILED %s reason=%s attempts=%d detail=%s",
-                    jid, reason, total, res.detail)
-        webhooks.emit(get_job(jid), "error")      # permanent ingest failure is a visible error
+        _wake.set()
+        _clear_live(jid)
+        return
+
+    past_deadline = datetime.now(timezone.utc) >= deadline
+    if res.transient and not past_deadline:
+        # RESCHEDULE for a later claim — no thread held asleep; schedule persists across restarts.
+        wait = recording_store.next_retry_interval(total, random.Random(f"{jid}:{total}"))
+        nxt = datetime.now(timezone.utc) + timedelta(seconds=wait)
+        nxt = min(nxt, deadline)                 # never schedule past the deadline
+        db.reschedule_ingest(jid, next_attempt_at=nxt, ingest_attempts=total,
+                             category="transient", ingest_error=res.reason)
+        log.info("ingest retry scheduled %s reason=%s attempts=%d next=%s",
+                 jid, res.reason, total, nxt.isoformat())
+        _clear_live(jid)
+        return
+
+    # Terminal: a permanent failure, or transient but the acquisition deadline has passed → visible.
+    category = "expired" if (past_deadline or res.reason == "url_expired") else "permanent"
+    db.set_ingest_result(jid, ingest_status="error", ingest_attempts=total,
+                         ingest_error=res.reason, ingest_failure_category=category,
+                         status="error", error=f"download_failed:{res.reason}")
+    log.warning("ingest FAILED(terminal) %s reason=%s category=%s attempts=%d detail=%s",
+                jid, res.reason, category, total, res.detail)
+    webhooks.emit(get_job(jid), "error")
     _clear_live(jid)
 
 

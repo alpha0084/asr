@@ -31,6 +31,7 @@ import os
 import sys
 import threading
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 TEST_DB = os.getenv("TEST_DATABASE_URL", "").strip()
@@ -255,7 +256,48 @@ def main():
         import shutil as _sh
         _sh.rmtree(tmpd, ignore_errors=True)
 
-        print("maintenance integration tests OK — 17 scenarios "
+        # --- 18 (defect 1): requeue_failed leaves NO unclaimable job, by recoverability
+        _cleanup()
+        db.set_transcription_paused(False)
+        # (a) errored WITH durable audio → should become transcribable (ingest_status->done)
+        ea = _PREFIX + uuid.uuid4().hex[:10]
+        db.enqueue_recording(ea, "r.wav", "https://p.invalid/a.wav", {}, ingest_status="error")
+        db.set_recording(ea, status="error", local_path="/tmp/a.wav")
+        # (b) errored, NO audio, URL remains → should re-acquire (ingest_status->queued)
+        eb = _PREFIX + uuid.uuid4().hex[:10]
+        db.enqueue_recording(eb, "r.wav", "https://p.invalid/b.wav", {}, ingest_status="error")
+        db.set_recording(eb, status="error")
+        # (c) legacy errored (never used durable ingest) → plain requeue
+        ec = _PREFIX + uuid.uuid4().hex[:10]
+        db.enqueue_recording(ec, "r.wav", "https://p.invalid/c.wav", {})
+        db.set_recording(ec, status="error")
+        db.requeue_failed()
+        # (a) and (c) are transcribable; (b) is on the ingest queue — NONE stuck
+        tclaimed = set()
+        while (g := db.claim_transcribe()):
+            tclaimed.add(g["id"])
+        assert ea in tclaimed and ec in tclaimed, f"18 a/c transcribable after requeue: {tclaimed}"
+        gi = db.claim_ingest()
+        assert gi and gi["id"] == eb, f"18 b re-queued for acquisition: {gi}"
+        with db._conn() as c, c.cursor() as cur:   # no job left unclaimable in error
+            cur.execute("SELECT count(*) FROM recordings WHERE id LIKE %s AND status='error'", (_PREFIX + "%",))
+            assert cur.fetchone()[0] == 0, "18 nothing left stuck in error"
+
+        # --- 19 (persistent retry): a future next_attempt_at is NOT claimed; a due one IS
+        _cleanup()
+        rr = _PREFIX + uuid.uuid4().hex[:10]
+        db.enqueue_recording(rr, "r.wav", "https://p.invalid/r.wav", {}, ingest_status="queued")
+        future = datetime.fromisoformat("2999-01-01T00:00:00+00:00")
+        db.reschedule_ingest(rr, next_attempt_at=future, ingest_attempts=2,
+                             category="transient", ingest_error="http_502")
+        assert db.claim_ingest() is None, "19 not-yet-due retry must not be claimed"
+        past = datetime.fromisoformat("2000-01-01T00:00:00+00:00")
+        db.reschedule_ingest(rr, next_attempt_at=past, ingest_attempts=2,
+                             category="transient", ingest_error="http_502")
+        g = db.claim_ingest()
+        assert g and g["id"] == rr and (g.get("ingest_attempts") or 0) == 2, f"19 due retry claimed: {g}"
+
+        print("maintenance integration tests OK — 19 scenarios "
               f"(FIFO order {order == [a, b, cjob]}, concurrency {len(jobs)} jobs no-loss/no-dup, "
               "durable-ingest claim/gate/requeue/resume)")
     finally:

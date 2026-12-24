@@ -188,6 +188,13 @@ INGEST_MIN_FREE_DISK_BYTES = int(os.getenv("INGEST_MIN_FREE_DISK_BYTES", str(5 *
 INGEST_MAX_RETRIES = int(os.getenv("INGEST_MAX_RETRIES", "5"))                  # transient only
 INGEST_BACKOFF_BASE = float(os.getenv("INGEST_BACKOFF_BASE", "2"))              # seconds, exponential
 INGEST_BACKOFF_CAP = float(os.getenv("INGEST_BACKOFF_CAP", "120"))             # per-attempt ceiling
+# Persistent long-horizon retry: the in-CLAIM burst is kept short (threads aren't held asleep);
+# anything still transient is RESCHEDULED in the DB (next_attempt_at) and re-claimed when due, up to
+# the acquisition deadline (URL expiry, or INGEST_UNKNOWN_DEADLINE_S when the URL carries no expiry).
+INGEST_INCLAIM_RETRIES = int(os.getenv("INGEST_INCLAIM_RETRIES", "1"))          # fast retries per claim
+INGEST_INCLAIM_BACKOFF_CAP = float(os.getenv("INGEST_INCLAIM_BACKOFF_CAP", "3"))  # keep the thread brief
+INGEST_RETRY_MAX_INTERVAL = float(os.getenv("INGEST_RETRY_MAX_INTERVAL", "600"))  # DB reschedule cap (s)
+INGEST_UNKNOWN_DEADLINE_S = float(os.getenv("INGEST_UNKNOWN_DEADLINE_S", "3600"))  # when URL TTL unknown
 # Keep acquired audio this long after a job finishes; a reaper (future) enforces it.
 INGEST_RETENTION_DAYS = int(os.getenv("INGEST_RETENTION_DAYS", "14"))
 # Allow acquisition from private/loopback hosts — ONLY for isolated tests. NEVER set in prod.
