@@ -413,7 +413,7 @@ def _pinned_opener(url: str, timeout: float):
         conn = _PinnedHTTPConnection(host, ip, port=port, timeout=sock_timeout)
     # Arm the watchdog BEFORE request/getresponse so hung headers are cut too; it stays armed through
     # the body read and is cancelled by _DeadlineResponse.close() when the caller is done.
-    timer = threading.Timer(deadline, conn.close) if deadline else None
+    timer = threading.Timer(deadline, _force_shutdown, args=(conn,)) if deadline else None
     if timer:
         timer.daemon = True
         timer.start()
@@ -426,6 +426,18 @@ def _pinned_opener(url: str, timeout: float):
         conn.close()
         raise
     return _DeadlineResponse(resp, conn, timer) if timer else resp
+
+
+def _force_shutdown(conn):
+    """Interrupt a BLOCKED socket read at the deadline. conn.close() alone does NOT unblock a thread
+    stuck in recv() — socket.shutdown(SHUT_RDWR) does (Box-verified). Retain the socket ref; guard
+    AttributeError (sock may be None pre-connect) and OSError (already closed/not connected)."""
+    try:
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            sock.shutdown(socket.SHUT_RDWR)
+    except (OSError, AttributeError):
+        pass
 
 
 def _safe_close(resp):

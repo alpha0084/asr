@@ -21,6 +21,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Json
 
+from . import config
 from .config import DATABASE_URL
 
 _lock = threading.Lock()
@@ -302,11 +303,17 @@ def claim_ingest() -> dict | None:
             WHERE id = (SELECT id FROM recordings WHERE ingest_status='queued'
                         -- only rows whose scheduled retry time (if any) is due
                         AND (next_attempt_at IS NULL OR next_attempt_at <= now())
-                        -- soonest-expiring URL first (NULLS LAST), then due-order, then FIFO
-                        ORDER BY url_expires_at ASC NULLS LAST, next_attempt_at ASC NULLS FIRST, created_at
+                        ORDER BY
+                          -- 1) URGENT: a URL about to expire can't wait → first (prevents retry starvation)
+                          (url_expires_at IS NOT NULL AND url_expires_at < now() + make_interval(secs => %s)) DESC,
+                          -- 2) fresh FIRST-ATTEMPTS before retries (a failing URL is backoff-scheduled, so
+                          --    it can't monopolize workers; fresh work drains ahead of it)
+                          (next_attempt_at IS NOT NULL) ASC,
+                          -- 3) then by expiry, then FIFO
+                          url_expires_at ASC NULLS LAST, created_at
                         FOR UPDATE SKIP LOCKED LIMIT 1)
             RETURNING id, source, url_expires_at, acquire_deadline, tenant, ingest_attempts, request_params
-        """, (_now(), _now()))        # two placeholders: last_attempt_at + updated_at
+        """, (_now(), _now(), config.INGEST_URGENT_EXPIRY_S))
         return cur.fetchone()
 
 

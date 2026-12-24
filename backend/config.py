@@ -210,6 +210,9 @@ INGEST_INCLAIM_RETRIES = int(os.getenv("INGEST_INCLAIM_RETRIES", "1"))          
 INGEST_INCLAIM_BACKOFF_CAP = float(os.getenv("INGEST_INCLAIM_BACKOFF_CAP", "3"))  # keep the thread brief
 INGEST_RETRY_MAX_INTERVAL = float(os.getenv("INGEST_RETRY_MAX_INTERVAL", "600"))  # DB reschedule cap (s)
 INGEST_UNKNOWN_DEADLINE_S = float(os.getenv("INGEST_UNKNOWN_DEADLINE_S", "3600"))  # when URL TTL unknown
+# A URL expiring within this window is URGENT — claimed ahead of everything (can't wait), so a
+# near-expiry retry is never starved by a stream of fresh first-attempts.
+INGEST_URGENT_EXPIRY_S = float(os.getenv("INGEST_URGENT_EXPIRY_S", "600"))
 # Keep acquired audio this long after a job finishes; the reaper enforces it.
 INGEST_RETENTION_DAYS = int(os.getenv("INGEST_RETENTION_DAYS", "14"))
 # Automatic retention sweep: OFF by default (manual endpoint always available). When on, a single

@@ -35,10 +35,16 @@ def _run_one(item):
     t0 = time.monotonic()
     res = runner_v2.transcribe_only_v2(item["path"], language=item.get("language"))
     wall = time.monotonic() - t0
+    # Consume the ACTUAL V2 `performance` shape (backend/infrastructure/perf.py): per-stage keys end
+    # with "Ms", plus totalProcessingMs / peakGpuMemoryMb / realTimeFactor. The Box's live throughput
+    # script is authoritative; this mirrors the same fields, not a parallel metric set.
     perf = (res or {}).get("performance", {}) or {}
-    return {"wall": wall, "perf": perf, "audio_s": perf.get("audio_s"),
-            "proc_s": perf.get("total_s", wall), "peak_vram_mb": perf.get("peak_vram_mb"),
-            "stages": perf.get("stages", {})}
+    stages = {k[:-2]: v for k, v in perf.items()
+              if k.endswith("Ms") and k != "totalProcessingMs"}
+    return {"wall": wall, "stages": stages,
+            "total_ms": perf.get("totalProcessingMs"),
+            "rtf": perf.get("realTimeFactor"),
+            "peak_vram_mb": perf.get("peakGpuMemoryMb")}
 
 
 def _level(items, concurrency):
@@ -50,15 +56,15 @@ def _level(items, concurrency):
     wall = time.monotonic() - t0
     stage_names = sorted({s for r in out for s in (r["stages"] or {})})
     stage_p95 = {s: _pct([r["stages"].get(s) for r in out], 95) for s in stage_names}
-    rtf = [r["proc_s"] / r["audio_s"] for r in out if r.get("audio_s")]
+    rtf = [r["rtf"] for r in out if r.get("rtf")]
     bottleneck = max(stage_p95.items(), key=lambda kv: (kv[1] or 0), default=(None, None))
     return {
         "concurrency": concurrency, "jobs": len(out), "wall_s": round(wall, 1),
         "jobs_per_min": round(len(out) / wall * 60, 1) if wall else None,
-        "end2end_p50": _pct([r["wall"] for r in out], 50),
-        "end2end_p95": _pct([r["wall"] for r in out], 95),
-        "stage_p95": stage_p95, "bottleneck_stage": bottleneck[0],
-        "rtf_mean": round(statistics.mean(rtf), 2) if rtf else None,
+        "end2end_p50_s": _pct([r["wall"] for r in out], 50),
+        "end2end_p95_s": _pct([r["wall"] for r in out], 95),
+        "stage_p95_ms": stage_p95, "bottleneck_stage": bottleneck[0],
+        "rtf_mean": round(statistics.mean(rtf), 3) if rtf else None,
         "peak_vram_mb": max((r["peak_vram_mb"] or 0) for r in out) if out else None,
     }
 
