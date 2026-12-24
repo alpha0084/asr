@@ -297,7 +297,25 @@ def main():
         g = db.claim_ingest()
         assert g and g["id"] == rr and (g.get("ingest_attempts") or 0) == 2, f"19 due retry claimed: {g}"
 
-        print("maintenance integration tests OK — 19 scenarios "
+        # --- 20 (reconciliation §5): every accepted row lands in exactly ONE lifecycle bucket
+        _cleanup()
+        done_j, = _mk(1); db.set_recording(done_j, status="done")
+        await_j = _PREFIX + uuid.uuid4().hex[:10]
+        db.enqueue_recording(await_j, "r", "https://p.invalid/x", {}, ingest_status="queued")
+        run_j = _PREFIX + uuid.uuid4().hex[:10]
+        db.enqueue_recording(run_j, "r", "https://p.invalid/y", {}, ingest_status="queued")
+        db.set_recording(run_j, ingest_status="running")
+        lc = db.lifecycle_counts()
+        assert lc["completed"] == 1 and lc["awaiting_acquisition"] == 1 and lc["acquisition_running"] == 1, lc
+        bucket_sum = sum(v for k, v in lc.items() if not k.startswith("_") and k in (
+            "completed", "awaiting_acquisition", "acquisition_running", "transcription_queued"))
+        assert bucket_sum == lc["_total"], f"20 buckets sum to total (no double-count): {lc}"
+
+        # --- 21 (reconciliation §5): find_unaccepted_sources flags intake we never received
+        missing = db.find_unaccepted_sources(["https://p.invalid/x", "https://never.seen/z"])
+        assert missing == ["https://never.seen/z"], f"21 missing intake detected: {missing}"
+
+        print("maintenance integration tests OK — 21 scenarios "
               f"(FIFO order {order == [a, b, cjob]}, concurrency {len(jobs)} jobs no-loss/no-dup, "
               "durable-ingest claim/gate/requeue/resume)")
     finally:

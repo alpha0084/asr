@@ -170,6 +170,12 @@ ASR_V2_AUDIO_CLEANUP_FILTERS = os.getenv(
 # link and lose accepted audio. OFF by default: when off, acceptance behaves exactly as today
 # (download lazily at process time). V1 behavior is unchanged unless this is explicitly enabled.
 V2_DURABLE_INGEST = os.getenv("V2_DURABLE_INGEST", "false").strip().lower() in {"1", "true", "yes", "on"}
+# Best-effort SYNCHRONOUS acquisition at acceptance: shrink the accept→durable window to ~0 for the
+# common case by trying one fast download BEFORE returning 202. The HTTP response/shape is unchanged
+# (contract preserved) — only latency differs. On failure it falls back to the async ingest queue, so
+# acceptance never blocks on a slow/unavailable provider. OFF by default.
+V2_SYNC_ACQUIRE_AT_ACCEPT = os.getenv("V2_SYNC_ACQUIRE_AT_ACCEPT", "false").strip().lower() in {"1", "true", "yes", "on"}
+V2_SYNC_ACQUIRE_TIMEOUT_S = float(os.getenv("V2_SYNC_ACQUIRE_TIMEOUT_S", "8"))   # tight cap for the inline attempt
 # Durable store for acquired audio (separate from the lazy _downloads cache). Tenant-subdir'd.
 RECORDING_STORE_DIR = DATA_DIR / "recordings"
 # Acquisition limits (SSRF/DoS hardening). Measured prod: max recording 8.0 MB, p95 0.67 MB —

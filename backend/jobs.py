@@ -91,6 +91,7 @@ def create_job(src, filename, model=None, language=None, speakers=None, target_l
     # expire. We route the row through acquisition first (ingest_status='queued'); a transcribe
     # worker only claims it once the audio is durably stored. Off by default → legacy lazy path.
     ingest_status = url_expires_at = tenant = acquire_deadline = None
+    local_path = audio_sha256 = audio_bytes = None
     if config.V2_DURABLE_INGEST and _is_url(src):
         ingest_status = "queued"
         url_expires_at = recording_store.parse_url_expiry(src)
@@ -99,9 +100,24 @@ def create_job(src, filename, model=None, language=None, speakers=None, target_l
         # don't assume the full ~6 h is available on an unknown URL).
         acquire_deadline = url_expires_at or (
             datetime.now(timezone.utc) + timedelta(seconds=config.INGEST_UNKNOWN_DEADLINE_S))
+        # Best-effort SYNC acquire BEFORE 202 (opt-in): shrinks the accept→durable window to ~0 for
+        # the common case. One fast attempt; on any failure, fall back to the async queue (never
+        # block acceptance on a slow/unavailable provider). Response contract is unchanged.
+        if config.V2_SYNC_ACQUIRE_AT_ACCEPT:
+            try:
+                dest = config.RECORDING_STORE_DIR / _safe_tenant(api_key_id)
+                res = recording_store.acquire(
+                    src, dest, jid, remaining_ttl_s=config.V2_SYNC_ACQUIRE_TIMEOUT_S,
+                    max_retries=0)
+                if res.ok:
+                    ingest_status, local_path = "done", str(res.path)
+                    audio_sha256, audio_bytes = res.sha256, res.nbytes
+            except Exception as e:
+                log.warning("sync-acquire at accept failed for %s (%s) — async fallback", jid, e)
     db.enqueue_recording(jid, filename, src, params, ingest_status=ingest_status,
                          url_expires_at=url_expires_at, tenant=tenant,
-                         acquire_deadline=acquire_deadline)
+                         acquire_deadline=acquire_deadline, local_path=local_path,
+                         audio_sha256=audio_sha256, audio_bytes=audio_bytes)
     start()
     _wake.set()
     return jid

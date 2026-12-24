@@ -474,6 +474,20 @@ def ingest_reap_last():
     return db.get_setting("ingest_reap_last") or {"status": "no automatic reap has run"}
 
 
+@router.get("/ingest/monitor", dependencies=_ADMIN,
+            summary="Recording lifecycle + ingestion/maintenance monitor")
+def ingest_monitor():
+    from .pipeline import reconciliation
+    return reconciliation.monitor()
+
+
+@router.post("/ingest/reconcile", dependencies=_ADMIN,
+             summary="Reconcile a provider source list against accepted jobs (finds missing intake)")
+def ingest_reconcile(sources: list[str] = Body(..., embed=True)):
+    from .pipeline import reconciliation
+    return reconciliation.reconcile_against_upstream(sources)
+
+
 @router.post("/webhooks/{eid}/redeliver", dependencies=_ADMIN, summary="Re-fire a webhook event")
 def redeliver(eid: str):
     if not webhooks.redeliver(eid):

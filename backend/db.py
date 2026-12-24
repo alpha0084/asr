@@ -185,17 +185,22 @@ def delete_task(tid: str):
 # ---------------------------------------------------------------- durable queue
 def enqueue_recording(jid: str, filename: str, source: str, request_params: dict,
                       ingest_status: str | None = None, url_expires_at=None,
-                      tenant: str | None = None, acquire_deadline=None):
+                      tenant: str | None = None, acquire_deadline=None,
+                      local_path: str | None = None, audio_sha256: str | None = None,
+                      audio_bytes: int | None = None):
     """Enqueue a recording. `ingest_status` is NULL for legacy/lazy jobs (download at process
-    time); set to 'queued' to route it through durable acquisition first (Strategy A).
-    `acquire_deadline` is the hard stop for acquisition retries (URL expiry, or a bounded default)."""
+    time); set to 'queued' to route it through durable acquisition first (Strategy A), or 'done'
+    (with local_path/sha/bytes) when it was acquired synchronously at acceptance. Atomic insert so
+    a sync-acquired recording is durable the instant its row exists."""
     with _conn() as c, c.cursor() as cur:
         cur.execute(
             "INSERT INTO recordings (id, filename, source, status, request_params, "
-            "created_at, updated_at, ingest_status, url_expires_at, tenant, acquire_deadline) "
-            "VALUES (%s,%s,%s,'queued',%s,%s,%s,%s,%s,%s,%s)",
+            "created_at, updated_at, ingest_status, url_expires_at, tenant, acquire_deadline, "
+            "local_path, audio_sha256, audio_bytes) "
+            "VALUES (%s,%s,%s,'queued',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
             (jid, filename, source, Json(request_params or {}), _now(), _now(),
-             ingest_status, url_expires_at, tenant, acquire_deadline))
+             ingest_status, url_expires_at, tenant, acquire_deadline,
+             local_path, audio_sha256, audio_bytes))
 
 
 def load_one(tid: str) -> dict | None:
@@ -332,6 +337,63 @@ def set_ingest_result(tid: str, *, ingest_status: str, local_path: str | None = 
     cols = ", ".join(f"{k}=%s" for k in fields)
     with _conn() as c, c.cursor() as cur:
         cur.execute(f"UPDATE recordings SET {cols} WHERE id=%s", (*fields.values(), tid))
+
+
+def lifecycle_counts() -> dict:
+    """Every accepted recording in EXACTLY ONE lifecycle bucket (no double-counting), so the sum
+    equals total accepted. The basis for recording reconciliation — see pipeline/reconciliation.py."""
+    with _conn() as c, c.cursor(row_factory=dict_row) as cur:
+        cur.execute("""
+            SELECT state, count(*) AS n FROM (
+              SELECT CASE
+                WHEN status='done'                                   THEN 'completed'
+                WHEN status='error' AND ingest_status='error'        THEN 'unrecoverable_source'
+                WHEN status='error'                                  THEN 'failed_transcription'
+                WHEN ingest_status='running'                         THEN 'acquisition_running'
+                WHEN ingest_status='queued' AND next_attempt_at IS NOT NULL THEN 'acquisition_retry_scheduled'
+                WHEN ingest_status='queued'                          THEN 'awaiting_acquisition'
+                WHEN status='running'                                THEN 'transcription_running'
+                WHEN status='queued'                                 THEN 'transcription_queued'
+                ELSE 'other' END AS state
+              FROM recordings
+            ) t GROUP BY state
+        """)
+        counts = {r["state"]: r["n"] for r in cur.fetchall()}
+        cur.execute("SELECT count(*) AS n, count(local_path) AS stored, "
+                    "min(url_expires_at) FILTER (WHERE ingest_status='queued') AS soonest_expiry, "
+                    "min(created_at) FILTER (WHERE ingest_status IN ('queued','running')) AS oldest_unacquired "
+                    "FROM recordings")
+        extra = cur.fetchone() or {}
+    counts["_total"] = extra.get("n", 0)
+    counts["durably_stored"] = extra.get("stored", 0)
+    se = extra.get("soonest_expiry")
+    counts["soonest_awaiting_expiry"] = se.isoformat() if se else None
+    counts["soonest_awaiting_expiry_in_s"] = (
+        round((se - datetime.now(timezone.utc)).total_seconds(), 1) if se else None)
+    ou = extra.get("oldest_unacquired")
+    counts["oldest_unacquired_age_s"] = (
+        round((datetime.now(timezone.utc) - ou).total_seconds(), 1) if ou else None)
+    return counts
+
+
+def durably_stored_sample(limit: int = 200) -> list:
+    """A bounded sample of (id, local_path) for durably-stored rows — to spot-check missing files."""
+    with _conn() as c, c.cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT id, local_path FROM recordings WHERE local_path IS NOT NULL "
+                    "ORDER BY updated_at DESC LIMIT %s", (int(limit),))
+        return cur.fetchall()
+
+
+def find_unaccepted_sources(candidates: list) -> list:
+    """Given upstream source URLs/object-keys, return those NOT present as an accepted ASR job
+    (matched by exact source). Lets an operator reconcile a provider manifest against accepted jobs
+    to find recordings we never received — not merely count the ones we did."""
+    if not candidates:
+        return []
+    with _conn() as c, c.cursor() as cur:
+        cur.execute("SELECT source FROM recordings WHERE source = ANY(%s)", (list(candidates),))
+        present = {r[0] for r in cur.fetchall()}
+    return [x for x in candidates if x not in present]
 
 
 def reschedule_ingest(tid: str, *, next_attempt_at, ingest_attempts: int,
