@@ -26,6 +26,35 @@ _WHISPER_CAN_TRANSLATE_NOTE = (
     "turbo was trained transcription-only; task=translate returns source language, so "
     "this engine refuses translate and warns instead of silently mis-emitting")
 
+# The 99 language codes Whisper/faster-whisper accept. A code OUTSIDE this set (e.g. ceb, war, sco,
+# eo, gv) makes faster-whisper raise — we pass None instead (automatic detection). This is
+# ENGINE-SPECIFIC: it never removes a language globally (Indic Core keeps its own routing).
+_WHISPER_LANGS = {
+    "en", "zh", "de", "es", "ru", "ko", "fr", "ja", "pt", "tr", "pl", "ca", "nl", "ar", "sv", "it",
+    "id", "hi", "fi", "vi", "he", "uk", "el", "ms", "cs", "ro", "da", "hu", "ta", "no", "th", "ur",
+    "hr", "bg", "lt", "la", "mi", "ml", "cy", "sk", "te", "fa", "lv", "bn", "sr", "az", "sl", "kn",
+    "et", "mk", "br", "eu", "is", "hy", "ne", "mn", "bs", "kk", "sq", "sw", "gl", "mr", "pa", "si",
+    "km", "sn", "yo", "so", "af", "oc", "ka", "be", "tg", "sd", "gu", "am", "yi", "lo", "uz", "fo",
+    "ht", "ps", "tk", "nn", "mt", "sa", "lb", "my", "bo", "tl", "mg", "as", "tt", "haw", "ln", "ha",
+    "ba", "jw", "su", "yue",
+}
+# Recognized deprecated/ISO aliases → the code Whisper actually uses (iw was in the Box's failing set).
+_WHISPER_ALIASES = {"iw": "he", "in": "id", "ji": "yi", "mo": "ro", "jv": "jw", "zh-cn": "zh",
+                    "zh-tw": "zh", "nb": "no"}
+
+
+def _whisper_language(code):
+    """Engine-specific language validation: normalize recognized aliases; pass a supported code
+    through; return None (automatic detection) for unknown/unsupported codes so Whisper never
+    raises on an out-of-vocabulary language."""
+    if not code:
+        return None
+    c = str(code).strip().lower()
+    if c == "unknown":
+        return None
+    c = _WHISPER_ALIASES.get(c, c)
+    return c if c in _WHISPER_LANGS else None
+
 
 class FasterWhisperEngine(BaseASREngine):
     def __init__(self, name: str, model_id: str, can_translate: bool):
@@ -60,9 +89,14 @@ class FasterWhisperEngine(BaseASREngine):
                             "ran transcribe instead")
             task = "transcribe"
 
+        lang = _whisper_language(options.language)
+        if options.language and lang is None:
+            warnings.append(f"{self.name}: language {options.language!r} unsupported by Whisper — "
+                            "using automatic detection")
+
         def _run():
             return self._model.transcribe(
-                audio, language=options.language, task=task,
+                audio, language=lang, task=task,
                 word_timestamps=options.word_timestamps, vad_filter=True,
                 beam_size=options.beam_size)
 

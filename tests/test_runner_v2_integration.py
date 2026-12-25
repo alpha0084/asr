@@ -104,6 +104,7 @@ def _patched(*, diar=None, diar_raises=False, lid_raises=False, seg_lang="ml",
          mock.patch("backend.pipeline.runner_v2._transcribe_chunk", side_effect=_chunk), \
          mock.patch("backend.pipeline.runner_v2._translate_turns", side_effect=_translate), \
          mock.patch("backend.engines.speaker.role_resolver.resolve_roles", side_effect=_resolve), \
+         mock.patch("backend.engines._env.ollama_incremental_est_mb", return_value=(5600, "test")), \
          mock.patch("backend.infrastructure.gpu_scheduler.gpu_slot", _slot):
         yield
 

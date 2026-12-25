@@ -35,6 +35,56 @@ def _prod_hosts() -> set[str]:
     return {h.strip().lower() for h in raw.split(",") if h.strip()}
 
 
+def ollama_num_ctx() -> int:
+    return int(os.getenv("V2_OLLAMA_NUM_CTX", "8192"))
+
+
+# GPU admission estimates for the dedicated V2 Ollama (MiB). FULL = cold load; INCREMENTAL = the model
+# is already fully GPU-resident with enough context, so a request needs only marginal headroom.
+OLLAMA_FULL_EST_MB = int(os.getenv("V2_OLLAMA_FULL_EST_MB", "5600"))
+OLLAMA_INCREMENTAL_EST_MB = int(os.getenv("V2_OLLAMA_INCREMENTAL_EST_MB", "400"))
+
+
+def _fetch_ollama_ps(host: str) -> dict:
+    """GET {host}/api/ps with a hard 2s timeout. Raises on any error (caller degrades conservatively)."""
+    import json
+    import urllib.request
+    with urllib.request.urlopen(f"http://{host}/api/ps", timeout=2.0) as r:
+        return json.loads(r.read().decode())
+
+
+def ollama_incremental_est_mb(*, ps_fetcher=None) -> tuple[int, str]:
+    """GPU-admission VRAM estimate for a V2 Ollama request, fixing the double-counting that rejected
+    translation/roles when Qwen was ALREADY resident. Returns (est_mb, reason).
+
+    Returns the small INCREMENTAL estimate ONLY when the EXACT configured model is FULLY GPU-resident
+    (size_vram covers the whole model → no reallocation) AND its loaded context is verified >= the
+    configured num_ctx (so the request won't force a reload). Otherwise the conservative FULL estimate.
+    Never raises — any /api/ps timeout / malformed response / missing field degrades to FULL.
+    """
+    fetch = ps_fetcher or _fetch_ollama_ps
+    try:
+        host = require_v2_ollama()
+        data = fetch(host)
+        model = ollama_model()
+        for m in (data.get("models") or []):
+            if m.get("name") != model and m.get("model") != model:
+                continue
+            size = int(m.get("size") or 0)
+            size_vram = int(m.get("size_vram") or 0)
+            if size <= 0 or size_vram < size:          # not fully GPU-resident (partial/offloaded)
+                return OLLAMA_FULL_EST_MB, f"not_fully_resident(size_vram={size_vram},size={size})"
+            ctx = m.get("context_length")
+            if ctx is None:
+                ctx = (m.get("details") or {}).get("context_length")
+            if ctx is None or int(ctx) < ollama_num_ctx():
+                return OLLAMA_FULL_EST_MB, f"ctx_unverified_or_low(ctx={ctx},need={ollama_num_ctx()})"
+            return OLLAMA_INCREMENTAL_EST_MB, f"resident_full_ctx_ok(ctx={ctx})"
+        return OLLAMA_FULL_EST_MB, "model_not_resident"
+    except Exception as e:
+        return OLLAMA_FULL_EST_MB, f"ps_unavailable:{type(e).__name__}"
+
+
 def require_v2_ollama() -> str:
     """Return the validated dedicated V2 Ollama host, or raise. Called at use/startup by the
     V2 translator and role resolver. A dedicated host (e.g. ollama-v2:11434) MUST be set."""
