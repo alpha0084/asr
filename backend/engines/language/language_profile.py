@@ -42,10 +42,15 @@ def build_recording_profile(detector: BaseLanguageDetector, waveform, speech_int
     accepted = set()
     if primary != UNKNOWN:
         accepted.add(primary)
-    accepted.add("en")
+        accepted.add("en")                 # free-pass for code-mix ONLY alongside a known call language
+    if votes.get("en", 0) >= 1:
+        accepted.add("en")                 # ...or when English actually earned a vote
     for lang, c in votes.items():
         if c >= 2 and total and (c / total) >= 0.25:
             accepted.add(lang)
+    # When the recording language is UNKNOWN (no votes at all), do NOT inject a misleading English-only
+    # profile — leave it empty so confident chunk-level predictions (e.g. Malayalam) are trusted, not
+    # forced to English (segment_language handles that).
     spk_langs: dict[str, list[str]] = {}
     if diar_segments:
         spk_langs = _speaker_profile(detector, waveform, diar_segments)
@@ -93,10 +98,15 @@ def segment_language(detector, chunk_audio, *, profile: LanguageProfile | None =
     if dur >= _MIN_SEG_S:
         r = detector.detect(chunk_audio)
         if r.code != UNKNOWN:
-            seen = set(spk_langs) | set(profile.detected if profile else [])
-            if not seen or r.code in seen:
+            # No INFORMATIVE call profile (recording LID gave no primary) → TRUST the confident chunk
+            # instead of forcing English. Only reject an out-of-profile detection when we actually have
+            # a known call language to contradict it (kills the spurious Telugu/Swahili leak).
+            if profile is None or profile.primary == UNKNOWN:
                 return r
-            # confident but out-of-profile -> treat as a misdetection, fall through to context
+            seen = set(spk_langs) | set(profile.detected or [])
+            if r.code in seen:
+                return r
+            # confident but out-of-profile vs a KNOWN call -> treat as misdetection, fall to context
     if spk_langs:
         return LanguageResult(code=spk_langs[0], source="context")
     if profile and profile.primary != UNKNOWN:
@@ -105,22 +115,35 @@ def segment_language(detector, chunk_audio, *, profile: LanguageProfile | None =
 
 
 def _spread_windows(intervals, n):
-    """Pick up to n fixed-length (_WINDOW_S) windows spread across the speech timeline.
-    Only intervals long enough to hold a real window are used; each returned (start,end)
-    is a genuine >= min(_WINDOW_S, interval) slice — never a millisecond sliver (which
-    crashed SpeechBrain). If no interval is long enough, use the single longest one."""
+    """Pick up to n fixed-length (_WINDOW_S) windows spread across the speech timeline. Each returned
+    (start,end) is a genuine >= min(_WINDOW_S, interval) slice — never a millisecond sliver (which
+    crashed SpeechBrain).
+
+    Crucially, a single LONG interval is sampled ACROSS its whole span, not just its first seconds —
+    so when diarization fails and the recording collapses to one long (0, duration) segment, LID still
+    samples throughout (not just the opening), and a non-English call isn't mislabeled from its intro."""
     usable = sorted(((s, e) for s, e in intervals if (e - s) >= 1.0), key=lambda x: x[0])
     if not usable:
         longest = max(intervals, key=lambda x: x[1] - x[0], default=None)
-        return [longest] if longest and (longest[1] - longest[0]) >= 0.5 else []
-    if len(usable) <= n:
-        picks = usable
+        if longest and (longest[1] - longest[0]) >= 0.5:
+            return [(longest[0], min(longest[1], longest[0] + _WINDOW_S))]
+        return []
+    # Build candidate windows spread WITHIN each interval: a long interval yields several, placed at
+    # an even stride across its span, so coverage follows total speech time rather than interval count.
+    cands = []
+    for s, e in usable:
+        span = e - s
+        k = max(1, int(span // _WINDOW_S))       # how many non-overlapping windows fit
+        if k == 1:
+            cands.append((s, min(e, s + _WINDOW_S)))
+        else:
+            step = span / k
+            for i in range(k):
+                ws = s + i * step
+                cands.append((ws, min(e, ws + _WINDOW_S)))
+    if len(cands) <= n:
+        picks = cands
     else:
-        stride = len(usable) / n
-        picks = [usable[min(len(usable) - 1, int(i * stride))] for i in range(n)]
-    out = []
-    for s, e in picks:
-        end = min(e, s + _WINDOW_S)
-        if end - s >= 0.5:
-            out.append((s, end))
-    return out
+        stride = len(cands) / n                  # pick n evenly across the candidate timeline
+        picks = [cands[min(len(cands) - 1, int(i * stride))] for i in range(n)]
+    return [(s, e) for (s, e) in picks if e - s >= 0.5]

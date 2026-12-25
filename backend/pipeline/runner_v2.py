@@ -90,6 +90,15 @@ def _slice(waveform, start_s, end_s):
 MAX_ASR_ATTEMPTS = int(os.getenv("V2_MAX_ASR_ATTEMPTS", "2"))
 
 
+def _engine_language(seg_lang):
+    """The language value handed to an ASR engine. 'unknown'/None → None (automatic detection);
+    any confident code (incl. Indic ml/hi/ta/...) passes through so Indic Core routing is preserved.
+    Never passes the literal 'unknown' to Whisper (which would treat it as an invalid forced language)."""
+    if seg_lang is None or str(seg_lang).strip().lower() == "unknown":
+        return None
+    return seg_lang
+
+
 def _transcribe_chunk(chunk_audio, seg_lang, duration_s):
     """Walk the router's candidates in policy order, trying each ELIGIBLE engine until the
     quality validator accepts a result or the attempt budget (V2_MAX_ASR_ATTEMPTS, default 2)
@@ -108,6 +117,10 @@ def _transcribe_chunk(chunk_audio, seg_lang, duration_s):
     from ..infrastructure.gpu_scheduler import GpuAdmissionError, gpu_slot
 
     candidates = route(seg_lang)
+    # Never hand "unknown" to an engine as a language — Whisper would treat it as an invalid forced
+    # language. Use None (automatic detection). Confident codes (incl. Indic) pass through unchanged,
+    # so route()'s Indic Core routing for ml/hi/ta/... is preserved.
+    lang_param = _engine_language(seg_lang)
     attempts = []
     best = None
     used = 0                                     # real inference attempts (bounded)
@@ -126,7 +139,7 @@ def _transcribe_chunk(chunk_audio, seg_lang, duration_s):
                     attempts.append({"engine": name, "status": "unavailable"})
                     continue
                 used += 1                         # a real inference attempt
-                res = eng.transcribe(chunk_audio, TranscribeOptions(language=seg_lang, task="transcribe"))
+                res = eng.transcribe(chunk_audio, TranscribeOptions(language=lang_param, task="transcribe"))
         except GpuAdmissionError as e:
             attempts.append({"engine": name, "status": "gpu_admission_rejected", "detail": str(e)[:120]})
             continue                              # admission rejection doesn't count as an attempt
