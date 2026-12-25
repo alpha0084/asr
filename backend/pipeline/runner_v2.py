@@ -154,9 +154,12 @@ def _transcribe_chunk(chunk_audio, seg_lang, duration_s):
         if best is None:
             best = (res, name, v)
         if v.status == "ok":
+            res.warnings = list(res.warnings or []) + list(v.warnings)
             return res, name, attempts
-    if best is not None:                         # nothing passed clean -> keep the first result
-        return best[0], best[1], attempts
+    if best is not None:                         # nothing passed clean -> keep the first result,
+        res0, name0, v0 = best                   # and SURFACE the validator warnings on the turn so a
+        res0.warnings = list(res0.warnings or []) + list(v0.warnings)   # flagged (e.g. implausible_script)
+        return res0, name0, attempts             # transcript is never silently authoritative
     return None, None, attempts
 
 

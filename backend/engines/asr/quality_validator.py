@@ -24,7 +24,23 @@ _SCRIPTS = {
     "gurmukhi": re.compile(r"[਀-੿]"),      # Punjabi — the known misdetection
     "arabic": re.compile(r"[؀-ۿ]"),
     "bengali": re.compile(r"[ঀ-৿]"),
+    "gujarati": re.compile(r"[઀-૿]"),
+    "oriya": re.compile(r"[଀-୿]"),
+    # scripts this product NEVER produces — their presence means a misrouted/mis-transcribed language
+    # (the Macedonian→Cyrillic / implausible-LID failures). Detected so we can flag + recover.
+    "cyrillic": re.compile(r"[Ѐ-ӿ]"),
+    "greek": re.compile(r"[Ͱ-Ͽ΄-ώ]"),
+    "cjk": re.compile(r"[一-鿿]"),
+    "hangul": re.compile(r"[가-힣]"),
+    "kana": re.compile(r"[ぁ-ゟ゠-ヿ]"),
+    "hebrew": re.compile(r"[֐-׿]"),
+    "thai": re.compile(r"[฀-๿]"),
 }
+# Scripts the product legitimately produces (Indic + Latin for code-mix/en + Arabic). A transcript
+# whose DOMINANT script is outside this set is implausible regardless of the routed language.
+_PRODUCT_SCRIPTS = {"latin", "malayalam", "devanagari", "tamil", "telugu", "kannada", "gurmukhi",
+                    "arabic", "bengali", "gujarati", "oriya"}
+_IMPLAUSIBLE_SHARE = 0.30     # dominant implausible script beyond this → flag + retry
 # Which scripts are acceptable for a given internal language code (Latin always allowed —
 # code-mixed English words and romanized tokens are legitimate).
 _LANG_SCRIPTS = {
@@ -89,6 +105,18 @@ def validate(native_text: str, *, expected_lang: str | None, detected_lang: str 
     mix = _script_mix(text)
     v.script_mix = mix
     v.dominant_script = max(mix, key=mix.get) if mix else None
+
+    # PRODUCT-LEVEL script plausibility — independent of the routed language. A transcript dominated by
+    # a script we never produce (Cyrillic/Greek/CJK/...) means the language was misdetected/misrouted
+    # (the Macedonian/Faroese failures gave a Cyrillic transcript with NO warning because the old check
+    # only ran for known expected languages). Flag + retry so it can't become silently authoritative.
+    implausible = {k: s for k, s in mix.items() if k not in _PRODUCT_SCRIPTS}
+    if implausible:
+        worst = max(implausible, key=implausible.get)
+        if implausible[worst] >= _IMPLAUSIBLE_SHARE:
+            v.warnings.append(f"implausible_script:{worst}")
+            v.status = "retry_recommended"
+            v.retry_reason = "implausible_script"
 
     # WRONG SCRIPT for the expected language (the Punjabi-for-Malayalam failure).
     if expected_lang in _LANG_SCRIPTS and v.dominant_script:

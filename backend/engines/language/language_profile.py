@@ -7,6 +7,7 @@ low-confidence chunks inherit the speaker/recording language instead of a bad gu
 """
 from __future__ import annotations
 
+import os
 from collections import Counter
 
 from .base import UNKNOWN, BaseLanguageDetector, LanguageProfile, LanguageResult
@@ -15,6 +16,20 @@ _SR = 16000
 _WINDOW_S = 6.0          # per-sample window
 _MAX_SAMPLES = 8         # cap LID calls per recording
 _MIN_SEG_S = 1.5         # below this, don't trust a standalone segment LID
+
+# Languages this product actually serves. The LID model (VoxLingua107) can CONFIDENTLY emit many
+# languages we never handle (e.g. Macedonian 'mk', Faroese 'fo') — on our Indic/English/Arabic calls
+# those are misdetections. An out-of-set prediction must NOT become an authoritative transcription
+# language: it is dropped to UNKNOWN so routing falls back to automatic detection, never to a bogus
+# forced language. This preserves auto-detect, genuine multilingual (within the set), English
+# code-switching and future Arabic — and does NOT hardcode any single language. Configurable.
+SUPPORTED_LANGS = {s.strip().lower() for s in os.getenv(
+    "V2_SUPPORTED_LANGS",
+    "ml,hi,ta,te,kn,bn,mr,gu,pa,or,as,ur,ne,sa,en,ar").split(",") if s.strip()}
+
+
+def _supported(code: str) -> bool:
+    return bool(code) and code != UNKNOWN and code in SUPPORTED_LANGS
 
 
 def _slice(waveform, start_s, end_s):
@@ -28,10 +43,15 @@ def build_recording_profile(detector: BaseLanguageDetector, waveform, speech_int
     detected. Optional diar_segments [{start,end,speaker}] adds per-speaker languages."""
     picks = _spread_windows(speech_intervals, _MAX_SAMPLES)
     votes: Counter[str] = Counter()
+    out_of_scope = 0
     for (s, e) in picks:
         r = detector.detect(_slice(waveform, s, e))   # _spread_windows guarantees a real window
-        if r.code != UNKNOWN:
+        if r.code == UNKNOWN:
+            continue
+        if _supported(r.code):
             votes[r.code] += 1
+        else:
+            out_of_scope += 1                         # unsupported prediction → never authoritative
     total = sum(votes.values())
     primary = votes.most_common(1)[0][0] if votes else UNKNOWN
     # ACCEPTED = languages we trust enough to route a chunk to. The primary always counts;
@@ -97,7 +117,9 @@ def segment_language(detector, chunk_audio, *, profile: LanguageProfile | None =
     spk_langs = (profile.speaker_languages.get(speaker) if (profile and speaker) else None) or []
     if dur >= _MIN_SEG_S:
         r = detector.detect(chunk_audio)
-        if r.code != UNKNOWN:
+        # Only an in-SCOPE confident code may win — an unsupported prediction (e.g. mk/fo) is a
+        # misdetection on our calls and must never become the authoritative routing language.
+        if r.code != UNKNOWN and _supported(r.code):
             # No INFORMATIVE call profile (recording LID gave no primary) → TRUST the confident chunk
             # instead of forcing English. Only reject an out-of-profile detection when we actually have
             # a known call language to contradict it (kills the spurious Telugu/Swahili leak).

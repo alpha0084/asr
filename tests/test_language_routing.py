@@ -95,9 +95,39 @@ def test_routing_table_and_engine_language():
     ck(route("en")[0] == "whisper_turbo", "en→turbo")
 
 
+def test_unsupported_lid_not_authoritative():
+    # VoxLingua107 can confidently emit mk/fo on our Indic/en/ar calls — those must NOT become the
+    # authoritative language. profile primary stays UNKNOWN; a confident mk chunk is not returned.
+    mk = lp.build_recording_profile(FakeDetector("mk"), _audio(60), [(0.0, 60.0)])
+    ck(mk.primary == UNKNOWN and "mk" not in mk.detected, f"unsupported mk not authoritative: {mk}")
+    r = lp.segment_language(FakeDetector("mk"), _audio(3), profile=mk, speaker=None)
+    ck(r.code != "mk", f"confident unsupported mk rejected (→ {r.code}, auto-detect/context)")
+    r2 = lp.segment_language(FakeDetector("fo"), _audio(3), profile=None, speaker=None)
+    ck(r2.code == UNKNOWN, f"confident unsupported fo on no-profile → unknown (auto-detect): {r2}")
+    # a SUPPORTED language is still trusted
+    sup = lp.build_recording_profile(FakeDetector("ml"), _audio(60), [(0.0, 60.0)])
+    ck(sup.primary == "ml", f"supported ml still authoritative: {sup}")
+
+
+def test_validator_flags_implausible_script():
+    from backend.engines.asr.quality_validator import validate
+    cyr = "Здравейте това е целосно кирилица текст без латиница овде повеќе зборови"
+    # independent of the routed language — flagged even when expected_lang is unsupported/None
+    for exp in (None, "mk", "ml"):
+        v = validate(cyr, expected_lang=exp, detected_lang="mk", duration_s=10, had_speech=True)
+        ck(v.status == "retry_recommended" and any("implausible_script" in w for w in v.warnings),
+           f"Cyrillic transcript flagged (expected={exp}): {v.warnings}")
+    # a legitimate Malayalam transcript is NOT flagged as implausible
+    v2 = validate("നമസ്കാരം ഇത് മലയാളം ആണ്", expected_lang="ml", detected_lang="ml",
+                  duration_s=5, had_speech=True)
+    ck(not any("implausible_script" in w for w in v2.warnings), f"Malayalam not implausible: {v2.warnings}")
+
+
 if __name__ == "__main__":
     test_spread_windows_long_single_segment()
     test_unknown_recording_preserves_confident_chunk()
     test_known_call_routing_scenarios()
     test_routing_table_and_engine_language()
+    test_unsupported_lid_not_authoritative()
+    test_validator_flags_implausible_script()
     print("language routing regression tests OK")
