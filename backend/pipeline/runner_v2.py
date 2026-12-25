@@ -270,13 +270,13 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
 
     stage("Translating")
     _t = time.time()
-    _tr_est, _tr_reason = _env.ollama_incremental_est_mb()   # 400 if Qwen already resident, else 5600
     try:
-        with gpu_slot(est_vram_mb=_tr_est, label=f"translate(est={_tr_est}:{_tr_reason})"):
+        # pass the estimator CALLABLE so admission re-evaluates it after the lock / each poll — a stale
+        # pre-lock 5600 can't reject a call once Qwen is resident (400).
+        with gpu_slot(est_vram_mb=_env.ollama_incremental_est_mb, label="translate"):
             _translate_turns(turns)
     except GpuAdmissionError as e:
-        log.warning("V2 translation GPU admission REJECTED (est=%s reason=%s): %s",
-                    _tr_est, _tr_reason, e, exc_info=True)   # full exception for diagnosis
+        log.warning("V2 translation GPU admission REJECTED: %s", e, exc_info=True)   # full exception
         warnings_v2.append("translation_skipped:gpu_admission")
         for tn in turns:                                      # native text preserved; degradation flagged
             tn["quality_warnings"].append("translation_skipped:gpu_admission")
@@ -285,13 +285,11 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     stage("Assembling")
     from ..engines.speaker.role_resolver import resolve_roles
     if attribution_available:
-        _rl_est, _rl_reason = _env.ollama_incremental_est_mb()   # same resident-aware estimate
         try:
-            with gpu_slot(est_vram_mb=_rl_est, label=f"roles(est={_rl_est}:{_rl_reason})"):
+            with gpu_slot(est_vram_mb=_env.ollama_incremental_est_mb, label="roles"):
                 role_info = resolve_roles(turns, speakers=diar.speakers)
         except GpuAdmissionError as e:
-            log.warning("V2 role-inference GPU admission REJECTED (est=%s reason=%s): %s",
-                        _rl_est, _rl_reason, e, exc_info=True)   # full exception for diagnosis
+            log.warning("V2 role-inference GPU admission REJECTED: %s", e, exc_info=True)  # full exception
             role_info = {"speakerRoles": {}, "assignmentSource": "gpu_admission_skipped", "confidence": None}
         except Exception as e:   # role resolution is non-critical -> never fail the job over it
             log.warning("V2 role-inference failed: %s", e, exc_info=True)

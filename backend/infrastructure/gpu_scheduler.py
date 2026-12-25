@@ -26,8 +26,26 @@ log = logging.getLogger(__name__)
 GPU_RESERVE_MB = int(os.getenv("V2_GPU_RESERVE_MB", "2000"))   # keep this much free for prod
 MAX_WAIT_S = float(os.getenv("V2_GPU_MAX_WAIT_S", "120"))
 FAIL_OPEN = os.getenv("V2_GPU_FAIL_OPEN", "false").strip().lower() in {"1", "true", "yes", "on"}
+# If a callable estimator raises, assume the worst (model not resident) so we never under-reserve.
+ESTIMATOR_FALLBACK_MB = int(os.getenv("V2_GPU_ESTIMATOR_FALLBACK_MB", "5600"))
 _POLL_S = 2.0
 _lock = threading.RLock()
+
+
+def _resolve_est(est_vram_mb):
+    """Resolve an estimate to (mb, reason). `est_vram_mb` may be a number OR a callable that returns
+    an int or an (int, reason) tuple (e.g. _env.ollama_incremental_est_mb). A callable is evaluated
+    HERE — i.e. after the lock / on each poll — so a stale pre-lock estimate can't reject a call that
+    is now admissible (the model became resident while it waited). Estimator errors are conservative."""
+    if callable(est_vram_mb):
+        try:
+            v = est_vram_mb()
+        except Exception as e:
+            return ESTIMATOR_FALLBACK_MB, f"estimator_error:{type(e).__name__}"
+        if isinstance(v, tuple):
+            return int(v[0]), (str(v[1]) if len(v) > 1 else "")
+        return int(v), ""
+    return int(est_vram_mb), ""
 
 
 class GpuAdmissionError(RuntimeError):
@@ -46,19 +64,25 @@ def free_vram_mb() -> int | None:
 
 
 @contextlib.contextmanager
-def gpu_slot(est_vram_mb: int = 0, label: str = "", fail_open: bool | None = None):
-    """Serialize GPU work and gate on free VRAM. FAILS CLOSED by default: raises
-    GpuAdmissionError if VRAM can't be verified or the reserve can't be met in time.
-    est_vram_mb=0 only takes the lock (no VRAM precondition) — use a real estimate for any
-    stage that loads/uses a GPU model. `fail_open` overrides the module default per call."""
+def gpu_slot(est_vram_mb=0, label: str = "", fail_open: bool | None = None):
+    """Serialize GPU work and gate on free VRAM. FAILS CLOSED by default: raises GpuAdmissionError if
+    VRAM can't be verified or the reserve can't be met in time.
+
+    `est_vram_mb` may be a number OR a CALLABLE estimator (int or (int, reason)). A callable is
+    evaluated AFTER the lock is held and RE-EVALUATED on every admission poll, so an estimate can't go
+    stale while a call waits for the lock (e.g. the model becomes resident meanwhile → the next poll
+    sees the smaller estimate and admits). Numeric estimates behave exactly as before. est 0 → lock
+    only (no VRAM precondition). The 2000 MiB reserve, 120s deadline and fail-closed behavior are
+    unchanged; an estimator timeout/failure is conservative and never extends the deadline."""
     fo = FAIL_OPEN if fail_open is None else fail_open
     if not _lock.acquire(timeout=MAX_WAIT_S):
         raise GpuAdmissionError(f"gpu_slot[{label}]: lock wait exceeded {MAX_WAIT_S}s")
     try:
-        if est_vram_mb:
-            need = est_vram_mb + GPU_RESERVE_MB
-            deadline = time.time() + MAX_WAIT_S
+        est, reason = _resolve_est(est_vram_mb)       # resolved AFTER acquiring the lock
+        if est:
+            deadline = time.time() + MAX_WAIT_S        # fixed deadline — estimator cost can't extend it
             while True:
+                need = est + GPU_RESERVE_MB
                 free = free_vram_mb()
                 if free is None:
                     if fo:
@@ -70,13 +94,14 @@ def gpu_slot(est_vram_mb: int = 0, label: str = "", fail_open: bool | None = Non
                     break
                 if time.time() > deadline:
                     if fo:
-                        log.warning("gpu_slot[%s]: low VRAM (free=%s need=%s) — proceeding (FAIL_OPEN)",
-                                    label, free, need)
+                        log.warning("gpu_slot[%s]: low VRAM (free=%s need=%s est=%s:%s) — proceeding "
+                                    "(FAIL_OPEN)", label, free, need, est, reason)
                         break
                     raise GpuAdmissionError(
-                        f"gpu_slot[{label}]: insufficient VRAM (free={free}MB need={need}MB) "
-                        f"after {MAX_WAIT_S}s — rejected")
+                        f"gpu_slot[{label}]: insufficient VRAM (free={free}MB need={need}MB "
+                        f"est={est}MB reason={reason}) after {MAX_WAIT_S}s — rejected")
                 time.sleep(_POLL_S)
+                est, reason = _resolve_est(est_vram_mb)   # REFRESH: model may now be resident
         yield
     finally:
         _lock.release()
