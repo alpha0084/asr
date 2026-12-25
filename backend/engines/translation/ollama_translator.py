@@ -39,8 +39,12 @@ _CHARS_PER_TOKEN = 4
 _JSON_OVERHEAD_TOKENS = 8     # {"i":N,"text":"..."} scaffolding per item
 MAX_RETRY_DEPTH = 4          # bounded split-retry (halving) before single-segment fallback
 # Per-recording guards so recursive retries can't pin the GPU slot when Qwen is unavailable/looping.
-TRANSLATION_DEADLINE_S = float(os.getenv("V2_TRANSLATION_DEADLINE_S", "90"))
-TRANSLATION_MAX_CALLS = int(os.getenv("V2_TRANSLATION_MAX_CALLS", "40"))
+# Both the wall deadline and the call budget SCALE with the number of batches (recording length), so a
+# long recording isn't cut off while a stuck/looping one is still bounded. Floors apply for short calls.
+TRANSLATION_DEADLINE_FLOOR_S = float(os.getenv("V2_TRANSLATION_DEADLINE_S", "90"))
+TRANSLATION_DEADLINE_PER_BATCH_S = float(os.getenv("V2_TRANSLATION_DEADLINE_PER_BATCH_S", "20"))
+TRANSLATION_MAX_CALLS_FLOOR = int(os.getenv("V2_TRANSLATION_MAX_CALLS", "40"))
+TRANSLATION_CALLS_PER_BATCH = int(os.getenv("V2_TRANSLATION_CALLS_PER_BATCH", "8"))  # batch + splits + singleton retries
 SINGLETON_RETRIES = int(os.getenv("V2_TRANSLATION_SINGLETON_RETRIES", "2"))   # transient-failure retries
 # Conservative repetition-loop mitigation (Box: 15/20 runs looped, ~12.5s each). A mild repeat penalty
 # discourages loops without changing faithful output; a post-hoc detector only trips on PATHOLOGICAL
@@ -52,6 +56,10 @@ _SYSTEM = ("You are a professional translator. Translate faithfully and naturall
 
 class TranslationTruncated(Exception):
     """Qwen stopped on `length` (hit num_predict) — the response is truncated even if it parsed."""
+
+
+class TranslationTimeout(Exception):
+    """A single model call exceeded its remaining-deadline wall-clock cap (hung endpoint)."""
 
 
 def _char_chunks(s: str, n: int):
@@ -116,7 +124,7 @@ class OllamaTranslator(BaseTranslator):
         # require_v2_ollama() FAILS CLOSED if the host is missing or a known production endpoint.
         self._client = ollama.Client(host=f"http://{_env.require_v2_ollama()}", timeout=REQUEST_TIMEOUT)
 
-    def _chat_json(self, prompt: str) -> dict:
+    def _raw_chat_json(self, prompt: str) -> dict:
         resp = self._client.chat(
             model=self._model, format="json",
             messages=[{"role": "system", "content": _SYSTEM},
@@ -127,6 +135,33 @@ class OllamaTranslator(BaseTranslator):
         if resp.get("done_reason") == "length":
             raise TranslationTruncated("num_predict reached")
         return json.loads(_strip_fences(resp["message"]["content"]))
+
+    def _chat_json(self, prompt: str) -> dict:
+        """Run one model call under a HARD wall-clock cap = the remaining translation deadline (or
+        REQUEST_TIMEOUT if no deadline is set), so a hung endpoint can't overrun the budget. A
+        pre-request check alone doesn't bound an in-flight read — this does, from our side."""
+        import threading
+        remaining = REQUEST_TIMEOUT
+        if getattr(self, "_deadline", None) is not None:
+            remaining = self._deadline - time.monotonic()
+        cap = max(0.0, min(REQUEST_TIMEOUT, remaining))
+        if cap <= 0:
+            raise TranslationTimeout("no remaining deadline for request")
+        box: dict = {}
+
+        def _work():
+            try:
+                box["v"] = self._raw_chat_json(prompt)
+            except BaseException as e:            # propagate truncation/parse/network to the caller
+                box["e"] = e
+        th = threading.Thread(target=_work, daemon=True)
+        th.start()
+        th.join(cap)
+        if th.is_alive():                          # the request outran the remaining deadline
+            raise TranslationTimeout(f"request exceeded {cap:.1f}s remaining-deadline cap")
+        if "e" in box:
+            raise box["e"]
+        return box["v"]
 
     # ---- batching: bound by input chars AND estimated output tokens AND window count ----
     def _batches(self, subs):
@@ -149,6 +184,7 @@ class OllamaTranslator(BaseTranslator):
         (int, in this batch, non-duplicate) and content (non-empty str). Parse/truncation error →
         everything missing (so it is retried smaller, not discarded)."""
         stats["calls"] += 1
+        self._deadline = stats["deadline"]               # so _chat_json caps the call by remaining time
         payload = [{"i": s[0], "text": s[3]} for s in subs]
         prompt = (f"Translate each item's `text` into {tgt_lang}.\n"
                   f'Return JSON: {{"items":[{{"i":<same index>,"text":"<translation>"}}]}}\n'
@@ -157,6 +193,9 @@ class OllamaTranslator(BaseTranslator):
             resp = self._chat_json(prompt)
         except TranslationTruncated:
             stats["truncations"] += 1                    # valid-or-not, it was cut off → retry smaller
+            return {}, list(subs)
+        except TranslationTimeout:
+            stats["timeouts"] += 1                       # hung endpoint, bounded by remaining deadline
             return {}, list(subs)
         except Exception:
             stats["parse_failures"] += 1
@@ -181,8 +220,8 @@ class OllamaTranslator(BaseTranslator):
 
     def _budget_left(self, stats) -> bool:
         """False once the per-recording model-call budget or wall deadline is spent — so recursive
-        retries can't pin the GPU slot when Qwen is unavailable/looping."""
-        return stats["calls"] < TRANSLATION_MAX_CALLS and time.monotonic() < stats["deadline"]
+        retries can't pin the GPU slot when Qwen is unavailable/looping. Both scale with recording size."""
+        return stats["calls"] < stats["max_calls"] and time.monotonic() < stats["deadline"]
 
     def _resolve(self, subs, tgt_lang, out_pieces, stats, depth=0):
         """Resolve `subs` into out_pieces[sub_idx]=text. Keep valid, retry missing with smaller
@@ -231,11 +270,17 @@ class OllamaTranslator(BaseTranslator):
                 else:
                     pieces[it.i][order] = ""             # empty window → no model call needed
 
+        batches = list(self._batches(subs))
+        n = max(1, len(batches))
+        # budgets SCALE with recording length (batch count), with floors for short calls, so a long
+        # recording isn't truncated while a stuck one stays bounded.
+        max_calls = max(TRANSLATION_MAX_CALLS_FLOOR, n * TRANSLATION_CALLS_PER_BATCH)
+        deadline_s = max(TRANSLATION_DEADLINE_FLOOR_S, n * TRANSLATION_DEADLINE_PER_BATCH_S)
         resolved: dict[int, str] = {}
-        stats = {"calls": 0, "retries": 0, "parse_failures": 0, "truncations": 0,
+        stats = {"calls": 0, "retries": 0, "parse_failures": 0, "truncations": 0, "timeouts": 0,
                  "repetition_rejects": 0, "unresolved": 0, "budget_exhausted": 0,
-                 "deadline": time.monotonic() + TRANSLATION_DEADLINE_S}
-        for batch in self._batches(subs):
+                 "max_calls": max_calls, "deadline": time.monotonic() + deadline_s}
+        for batch in batches:
             self._resolve(batch, tgt_lang, resolved, stats)
 
         # map resolved sub texts back to (orig_i, order); flag any window still unresolved
@@ -248,12 +293,12 @@ class OllamaTranslator(BaseTranslator):
                 pieces[orig_i][order] = ""
                 warn[orig_i].append(f"translation_unresolved:window_{order}")
 
-        if any(stats[k] for k in ("parse_failures", "truncations", "repetition_rejects",
+        if any(stats[k] for k in ("parse_failures", "truncations", "timeouts", "repetition_rejects",
                                   "unresolved", "budget_exhausted")):
-            log.warning("translate: %d items, %d calls (retries=%d truncations=%d repetition=%d "
-                        "unresolved=%d budget_exhausted=%d)", len(items), stats["calls"],
-                        stats["retries"], stats["truncations"], stats["repetition_rejects"],
-                        stats["unresolved"], stats["budget_exhausted"])
+            log.warning("translate: %d items, %d/%d calls (retries=%d truncations=%d timeouts=%d "
+                        "repetition=%d unresolved=%d budget_exhausted=%d)", len(items), stats["calls"],
+                        stats["max_calls"], stats["retries"], stats["truncations"], stats["timeouts"],
+                        stats["repetition_rejects"], stats["unresolved"], stats["budget_exhausted"])
         out = []
         for it in items:
             ordered = [pieces[it.i].get(k, "") for k in range(counts[it.i])]

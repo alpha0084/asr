@@ -164,8 +164,8 @@ def test_singleton_transient_retry():
 
 def test_call_budget_bounds_retries():
     from backend.engines.translation import ollama_translator as ot
-    saved = ot.TRANSLATION_MAX_CALLS
-    ot.TRANSLATION_MAX_CALLS = 2
+    saved = (ot.TRANSLATION_MAX_CALLS_FLOOR, ot.TRANSLATION_CALLS_PER_BATCH)
+    ot.TRANSLATION_MAX_CALLS_FLOOR, ot.TRANSLATION_CALLS_PER_BATCH = 2, 1
     calls = {"n": 0}
 
     def policy(ids):
@@ -174,9 +174,59 @@ def test_call_budget_bounds_retries():
     try:
         out = {o.i: o for o in _translator(policy).translate(_items(6))}
     finally:
-        ot.TRANSLATION_MAX_CALLS = saved
+        ot.TRANSLATION_MAX_CALLS_FLOOR, ot.TRANSLATION_CALLS_PER_BATCH = saved
     ck(calls["n"] <= 3, f"model calls bounded by the per-recording budget: {calls['n']}")
     ck(all(o.text == "" and o.warnings for o in out.values()), "unresolved items flagged, none fabricated")
+
+
+def test_request_bounded_by_remaining_deadline():
+    # a HUNG endpoint must be cut by the remaining-deadline cap, not run to OLLAMA_TIMEOUT.
+    import time as _t
+    from backend.engines.translation.ollama_translator import TranslationTimeout
+    t = OllamaTranslator()
+    t._client = object()
+    t._raw_chat_json = lambda p: (_t.sleep(5), {"items": []})[1]   # hangs 5s
+    t._deadline = _t.monotonic() + 0.3                              # only 0.3s remaining
+    start = _t.monotonic()
+    raised = False
+    try:
+        t._chat_json("p")
+    except TranslationTimeout:
+        raised = True
+    el = _t.monotonic() - start
+    ck(raised and el < 2.0, f"hung request bounded by remaining deadline ({el:.2f}s, raised={raised})")
+
+
+def test_hanging_endpoint_whole_translate_bounded():
+    import time as _t
+    from backend.engines.translation import ollama_translator as ot
+    saved = (ot.TRANSLATION_DEADLINE_FLOOR_S, ot.TRANSLATION_DEADLINE_PER_BATCH_S)
+    ot.TRANSLATION_DEADLINE_FLOOR_S, ot.TRANSLATION_DEADLINE_PER_BATCH_S = 0.4, 0.4
+    t = OllamaTranslator()
+    t._client = object()
+    t._raw_chat_json = lambda p: (_t.sleep(30), {"items": []})[1]   # endpoint hangs
+    start = _t.monotonic()
+    try:
+        out = {o.i: o for o in t.translate(_items(2))}
+    finally:
+        ot.TRANSLATION_DEADLINE_FLOOR_S, ot.TRANSLATION_DEADLINE_PER_BATCH_S = saved
+    el = _t.monotonic() - start
+    ck(el < 5.0, f"whole translate() bounded by the deadline despite a hung endpoint ({el:.2f}s)")
+    ck(all(out[i].text == "" and out[i].warnings for i in (10, 11)),
+       "hung endpoint → unresolved+flagged, never fabricated")
+
+
+def test_budgets_scale_with_recording_length():
+    # a long recording (many batches) must NOT be cut off by the floor budget — budgets scale with n.
+    from backend.engines.translation import ollama_translator as ot
+    saved = ot._OUTPUT_TOKEN_BUDGET
+    ot._OUTPUT_TOKEN_BUDGET = 1                   # force one window per batch → 50 batches
+    try:
+        out = {o.i: o for o in _translator(lambda ids: _ok(ids)).translate(_items(50))}
+    finally:
+        ot._OUTPUT_TOKEN_BUDGET = saved
+    ck(all(out[10 + k].text.startswith("T") and not out[10 + k].warnings for k in range(50)),
+       "50-batch recording fully translated (budget scaled, not capped at the 40-call floor)")
 
 
 if __name__ == "__main__":
@@ -185,6 +235,7 @@ if __name__ == "__main__":
                test_partial_batch_preserved_and_completed, test_output_token_budget_splits_batches,
                test_unicode_safe_oversized_splitting, test_truncation_done_reason_detected,
                test_repetition_detected_and_retried, test_singleton_transient_retry,
-               test_call_budget_bounds_retries):
+               test_call_budget_bounds_retries, test_request_bounded_by_remaining_deadline,
+               test_hanging_endpoint_whole_translate_bounded, test_budgets_scale_with_recording_length):
         fn()
     print("translation reliability regression tests OK")
