@@ -101,9 +101,90 @@ def test_output_token_budget_splits_batches():
     ck(_est_output_tokens(big) > 0, "output-token estimate is positive")
 
 
+def test_unicode_safe_oversized_splitting():
+    from backend.engines.translation import ollama_translator as ot
+    # a long no-whitespace string (e.g. scriptio continua) must split into bounded Unicode-safe windows
+    s = "മലയാളം" * 500                         # no spaces, multi-byte codepoints, >> MAX_WINDOW_CHARS
+    wins = ot._windows(s)
+    ck(len(wins) > 1, "oversized no-space text splits into multiple windows")
+    ck(all(len(w) <= ot.MAX_WINDOW_CHARS for w in wins), "each window within the char cap")
+    ck("".join(wins) == s, "codepoints preserved exactly (no mojibake / lost text)")
+
+
+def test_truncation_done_reason_detected():
+    from backend.engines.translation.ollama_translator import TranslationTruncated
+
+    class _Client:
+        def __init__(self, reason):
+            self._r = reason
+        def chat(self, **kw):
+            return {"done_reason": self._r, "message": {"content": '{"items":[]}'}}
+    t = OllamaTranslator()
+    t._client = _Client("length")
+    raised = False
+    try:
+        t._chat_json("p")
+    except TranslationTruncated:
+        raised = True
+    ck(raised, "done_reason=length → TranslationTruncated even with valid JSON")
+    t._client = _Client("stop")
+    ck(t._chat_json("p") == {"items": []}, "done_reason=stop → parsed normally")
+
+
+def test_repetition_detected_and_retried():
+    from backend.engines.translation import ollama_translator as ot
+    ck(ot._looks_repetitive("na " * 50) is True, "pathological repeat loop detected")
+    ck(ot._looks_repetitive("this is a normal faithful sentence with some words") is False,
+       "normal text not flagged")
+    loop = "na " * 50
+
+    def policy(ids):
+        if len(ids) > 1:                          # batch returns a repetition loop → must be rejected
+            return {"items": [{"i": k, "text": loop} for k in ids]}
+        return _ok(ids)                           # singleton retry returns a clean translation
+    out = {o.i: o for o in _translator(policy).translate(_items(3))}
+    ck(all(out[i].text.startswith("T") for i in (10, 11, 12)), f"looping output rejected + retried: {out}")
+
+
+def test_singleton_transient_retry():
+    state = {}
+
+    def policy(ids):
+        if len(ids) > 1:
+            raise ValueError("batch fail")       # force split to singletons
+        k = ids[0]
+        state[k] = state.get(k, 0) + 1
+        if state[k] == 1:
+            raise ValueError("transient")        # first singleton attempt fails...
+        return _ok(ids)                           # ...bounded retry succeeds
+    out = {o.i: o for o in _translator(policy).translate(_items(2))}
+    ck(all(out[i].text.startswith("T") and not out[i].warnings for i in (10, 11)),
+       f"transient singleton failure recovered by bounded retry: {out}")
+
+
+def test_call_budget_bounds_retries():
+    from backend.engines.translation import ollama_translator as ot
+    saved = ot.TRANSLATION_MAX_CALLS
+    ot.TRANSLATION_MAX_CALLS = 2
+    calls = {"n": 0}
+
+    def policy(ids):
+        calls["n"] += 1
+        raise ValueError("always fails")
+    try:
+        out = {o.i: o for o in _translator(policy).translate(_items(6))}
+    finally:
+        ot.TRANSLATION_MAX_CALLS = saved
+    ck(calls["n"] <= 3, f"model calls bounded by the per-recording budget: {calls['n']}")
+    ck(all(o.text == "" and o.warnings for o in out.values()), "unresolved items flagged, none fabricated")
+
+
 if __name__ == "__main__":
     for fn in (test_truncation_retries_down_to_singletons, test_total_failure_no_fabrication,
                test_missing_ids_retried, test_duplicate_ids_ignored,
-               test_partial_batch_preserved_and_completed, test_output_token_budget_splits_batches):
+               test_partial_batch_preserved_and_completed, test_output_token_budget_splits_batches,
+               test_unicode_safe_oversized_splitting, test_truncation_done_reason_detected,
+               test_repetition_detected_and_retried, test_singleton_transient_retry,
+               test_call_budget_bounds_retries):
         fn()
     print("translation reliability regression tests OK")

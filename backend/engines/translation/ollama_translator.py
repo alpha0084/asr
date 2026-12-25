@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 
 from .. import _env
 from .base import BaseTranslator, TranslationItem, TranslationOut
@@ -27,25 +28,66 @@ from .base import BaseTranslator, TranslationItem, TranslationOut
 log = logging.getLogger(__name__)
 
 MAX_WORDS = 60
+MAX_WINDOW_CHARS = 1200      # a single window never exceeds this (Unicode-safe char split if no spaces)
 CHAR_BUDGET = 3000            # per-prompt INPUT cap; box-measured safe against the 8192 ctx
 MAX_WINDOWS_PER_BATCH = 20
 NUM_PREDICT = int(os.getenv("OLLAMA_NUM_PREDICT", "2500"))
 REQUEST_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "120"))
 # Keep a batch's ESTIMATED output comfortably under num_predict so the JSON response can't truncate.
-# English output ≈ input length; ~4 chars/token; +JSON overhead per item. Use 85% of num_predict.
 _OUTPUT_TOKEN_BUDGET = int(NUM_PREDICT * 0.85)
 _CHARS_PER_TOKEN = 4
 _JSON_OVERHEAD_TOKENS = 8     # {"i":N,"text":"..."} scaffolding per item
 MAX_RETRY_DEPTH = 4          # bounded split-retry (halving) before single-segment fallback
+# Per-recording guards so recursive retries can't pin the GPU slot when Qwen is unavailable/looping.
+TRANSLATION_DEADLINE_S = float(os.getenv("V2_TRANSLATION_DEADLINE_S", "90"))
+TRANSLATION_MAX_CALLS = int(os.getenv("V2_TRANSLATION_MAX_CALLS", "40"))
+SINGLETON_RETRIES = int(os.getenv("V2_TRANSLATION_SINGLETON_RETRIES", "2"))   # transient-failure retries
+# Conservative repetition-loop mitigation (Box: 15/20 runs looped, ~12.5s each). A mild repeat penalty
+# discourages loops without changing faithful output; a post-hoc detector only trips on PATHOLOGICAL
+# repetition so legitimate repeats are never rejected.
+REPEAT_PENALTY = float(os.getenv("OLLAMA_REPEAT_PENALTY", "1.1"))
 _SYSTEM = ("You are a professional translator. Translate faithfully and naturally, "
            "preserving meaning, names, numbers and tone. Return only valid JSON.")
+
+
+class TranslationTruncated(Exception):
+    """Qwen stopped on `length` (hit num_predict) — the response is truncated even if it parsed."""
+
+
+def _char_chunks(s: str, n: int):
+    # Unicode-safe: slices by codepoint (str indexing), never mid-byte. Used for no-whitespace text.
+    return [s[i:i + n] for i in range(0, len(s), n)] or [""]
 
 
 def _windows(text: str):
     w = text.split()
     if not w:
         return [""]
-    return [" ".join(w[i:i + MAX_WORDS]) for i in range(0, len(w), MAX_WORDS)]
+    wins = [" ".join(w[i:i + MAX_WORDS]) for i in range(0, len(w), MAX_WORDS)]
+    # a window with little/no whitespace can still be huge (e.g. scriptio continua) → char-split it
+    out = []
+    for win in wins:
+        out.extend(_char_chunks(win, MAX_WINDOW_CHARS) if len(win) > MAX_WINDOW_CHARS else [win])
+    return out
+
+
+def _looks_repetitive(text: str) -> bool:
+    """True only for PATHOLOGICAL output (a model repetition loop): one short token-run repeated so
+    many times it dominates the text. Conservative — legitimate repeats (a few) never trip it."""
+    toks = text.split()
+    if len(toks) < 30:
+        return False
+    # longest run of a single repeated token
+    longest = run = 1
+    for a, b in zip(toks, toks[1:]):
+        run = run + 1 if a == b else 1
+        longest = max(longest, run)
+    if longest >= 12:
+        return True
+    # a single token taking an implausible share of a long output
+    from collections import Counter
+    top, cnt = Counter(toks).most_common(1)[0]
+    return cnt / len(toks) > 0.5 and len(toks) >= 40
 
 
 def _strip_fences(s: str) -> str:
@@ -79,7 +121,11 @@ class OllamaTranslator(BaseTranslator):
             model=self._model, format="json",
             messages=[{"role": "system", "content": _SYSTEM},
                       {"role": "user", "content": prompt}],
-            options={"temperature": 0.2, "num_ctx": 8192, "num_predict": NUM_PREDICT})
+            options={"temperature": 0.2, "num_ctx": 8192, "num_predict": NUM_PREDICT,
+                     "repeat_penalty": REPEAT_PENALTY})
+        # detect output truncation even when the JSON happens to parse (Qwen finished on `length`)
+        if resp.get("done_reason") == "length":
+            raise TranslationTruncated("num_predict reached")
         return json.loads(_strip_fences(resp["message"]["content"]))
 
     # ---- batching: bound by input chars AND estimated output tokens AND window count ----
@@ -109,7 +155,10 @@ class OllamaTranslator(BaseTranslator):
                   f"Keep the same indices. Translate only; add no commentary.\n{payload}")
         try:
             resp = self._chat_json(prompt)
-        except Exception as e:
+        except TranslationTruncated:
+            stats["truncations"] += 1                    # valid-or-not, it was cut off → retry smaller
+            return {}, list(subs)
+        except Exception:
             stats["parse_failures"] += 1
             return {}, list(subs)
         allowed = {s[0] for s in subs}
@@ -123,23 +172,42 @@ class OllamaTranslator(BaseTranslator):
                 continue
             txt = x.get("text")
             if isinstance(txt, str) and txt.strip():
+                if _looks_repetitive(txt):               # model repetition loop → reject, retry
+                    stats["repetition_rejects"] += 1
+                    continue
                 got[idx] = txt
         missing = [s for s in subs if s[0] not in got]
         return got, missing
 
+    def _budget_left(self, stats) -> bool:
+        """False once the per-recording model-call budget or wall deadline is spent — so recursive
+        retries can't pin the GPU slot when Qwen is unavailable/looping."""
+        return stats["calls"] < TRANSLATION_MAX_CALLS and time.monotonic() < stats["deadline"]
+
     def _resolve(self, subs, tgt_lang, out_pieces, stats, depth=0):
         """Resolve `subs` into out_pieces[sub_idx]=text. Keep valid, retry missing with smaller
-        batches (halving) down to singletons. Unresolved singletons stay absent (caller warns)."""
+        batches (halving) down to singletons (with bounded transient retries). Unresolved singletons
+        stay absent (caller warns). Stops early when the per-recording budget/deadline is spent."""
         if not subs:
+            return
+        if not self._budget_left(stats):
+            stats["budget_exhausted"] += len(subs)       # remaining windows unresolved (caller warns)
             return
         got, missing = self._attempt(subs, tgt_lang, stats)
         out_pieces.update(got)
         if not missing:
             return
-        if len(subs) == 1:                               # single segment already failed its own call
-            stats["unresolved"] += 1                     # bounded local fallback exhausted
+        if len(subs) == 1:                               # singleton: bounded transient retries
+            for _ in range(SINGLETON_RETRIES):
+                if not self._budget_left(stats):
+                    break
+                got2, missing2 = self._attempt(subs, tgt_lang, stats)
+                out_pieces.update(got2)
+                if not missing2:
+                    return
+            stats["unresolved"] += 1                     # local fallback exhausted → absent
             return
-        if depth >= MAX_RETRY_DEPTH:                     # stop halving → try each missing alone, once
+        if depth >= MAX_RETRY_DEPTH:                     # stop halving → try each missing alone
             for s in missing:
                 self._resolve([s], tgt_lang, out_pieces, stats, depth + 1)
             return
@@ -164,7 +232,9 @@ class OllamaTranslator(BaseTranslator):
                     pieces[it.i][order] = ""             # empty window → no model call needed
 
         resolved: dict[int, str] = {}
-        stats = {"calls": 0, "retries": 0, "parse_failures": 0, "unresolved": 0}
+        stats = {"calls": 0, "retries": 0, "parse_failures": 0, "truncations": 0,
+                 "repetition_rejects": 0, "unresolved": 0, "budget_exhausted": 0,
+                 "deadline": time.monotonic() + TRANSLATION_DEADLINE_S}
         for batch in self._batches(subs):
             self._resolve(batch, tgt_lang, resolved, stats)
 
@@ -178,10 +248,12 @@ class OllamaTranslator(BaseTranslator):
                 pieces[orig_i][order] = ""
                 warn[orig_i].append(f"translation_unresolved:window_{order}")
 
-        if stats["parse_failures"] or stats["unresolved"]:
-            log.warning("translate: %d items, %d model calls (%d retries, %d parse-failures, "
-                        "%d unresolved windows)", len(items), stats["calls"], stats["retries"],
-                        stats["parse_failures"], stats["unresolved"])
+        if any(stats[k] for k in ("parse_failures", "truncations", "repetition_rejects",
+                                  "unresolved", "budget_exhausted")):
+            log.warning("translate: %d items, %d calls (retries=%d truncations=%d repetition=%d "
+                        "unresolved=%d budget_exhausted=%d)", len(items), stats["calls"],
+                        stats["retries"], stats["truncations"], stats["repetition_rejects"],
+                        stats["unresolved"], stats["budget_exhausted"])
         out = []
         for it in items:
             ordered = [pieces[it.i].get(k, "") for k in range(counts[it.i])]
