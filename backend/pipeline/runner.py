@@ -300,7 +300,9 @@ def add_summary(result: dict, summary_spec: dict | None = None, on_stage=None) -
         "ollama_host": os.environ.get("OLLAMA_HOST", ""),
         "summary_spec_source": "tenant" if summary_spec else "default",
     }
-    if summary.get("roles"):
+    # Do NOT let the summary LLM's role guess overwrite ALREADY-VALIDATED V2 roles (speaker_roles is
+    # authoritative). For V1 results (no speaker_roles) the summary still sets roles as before.
+    if summary.get("roles") and not result.get("speaker_roles"):
         result["roles"] = summary["roles"]
     _resave(result)
     return result
@@ -311,9 +313,10 @@ def add_analytics(result: dict, scorecard=None, scorecard_version=None,
     """Run the QA scorecard on an existing transcript result (in place)."""
     if on_stage:
         on_stage("Analyzing")
-    # Reuse roles from a prior summary if present; otherwise infer them cheaply.
+    # Reuse roles from a prior summary if present; otherwise infer them cheaply. NEVER re-infer when
+    # V2 already resolved authoritative roles (speaker_roles) — use the validated assignment.
     roles = result.get("roles") or (result.get("summary") or {}).get("roles")
-    if not roles:
+    if not roles and not result.get("speaker_roles"):
         try:
             roles = summarize.infer_roles(result["turns"])
             result["roles"] = roles

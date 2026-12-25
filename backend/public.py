@@ -9,6 +9,23 @@ def _role_of(roles: dict, spk: str):
     return None
 
 
+def _turn_role(result: dict, spk: str):
+    """Authoritative per-turn role. The V1 `roles` map holds only ONE id per role, so with
+    diarization fragmentation the other agent/customer ids (and IVR/OTHER) lost their role
+    (~501 turns). When the richer `speaker_roles` map is present (V2), use it so EVERY turn keeps
+    its resolved role; fall back to the V1 map otherwise. Public contract unchanged: AGENT→'agent',
+    CUSTOMER→'customer', everything else → None (role is still 'agent'|'customer'|null)."""
+    sr = result.get("speaker_roles") or {}
+    if sr:
+        role = str(sr.get(spk, "")).upper()
+        if role == "AGENT":
+            return "agent"
+        if role == "CUSTOMER":
+            return "customer"
+        return None
+    return _role_of(result.get("roles", {}) or {}, spk)
+
+
 def public_result(job: dict) -> dict:
     """Reshape an internal job into the documented public payload."""
     out = {
@@ -34,7 +51,7 @@ def public_result(job: dict) -> dict:
         "speaker_wise": [
             {
                 "speaker": t["speaker"],
-                "role": _role_of(roles, t["speaker"]),
+                "role": _turn_role(r, t["speaker"]),
                 "start": round(t["start"], 2),
                 "end": round(t["end"], 2),
                 "text": t["text"],
@@ -108,7 +125,7 @@ def transcript_result(job: dict) -> dict:
         "speakers": r.get("stats", {}).get("per_speaker", {}),
         "speaker_wise": [
             {
-                "speaker": t["speaker"], "role": _role_of(roles, t["speaker"]),
+                "speaker": t["speaker"], "role": _turn_role(r, t["speaker"]),
                 "start": round(t["start"], 2), "end": round(t["end"], 2),
                 "text": t["text"], "text_translated": t.get("text_translated", ""),
             }

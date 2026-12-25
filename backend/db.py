@@ -46,6 +46,17 @@ def _role_of(roles: dict, spk):
     return None
 
 
+def _turn_role(result: dict, spk):
+    """Authoritative per-turn role for persistence: prefer the rich `speaker_roles` map (every id,
+    incl. diarization fragments) so a turn's role isn't lost to the one-id-per-role V1 map; fall back
+    to the V1 map for V1 results. AGENT/CUSTOMER → agent/customer; IVR/OTHER/UNKNOWN → None."""
+    sr = result.get("speaker_roles") or {}
+    if sr:
+        role = str(sr.get(spk, "")).upper()
+        return "agent" if role == "AGENT" else "customer" if role == "CUSTOMER" else None
+    return _role_of(result.get("roles", {}) or {}, spk)
+
+
 # ---------------------------------------------------------------- schema
 _DDL = [
     """CREATE TABLE IF NOT EXISTS recordings (
@@ -653,18 +664,17 @@ def record_run(recording_id: str, run_type: str, params: dict | None, result: di
 
 
 def _insert_turns(cur, run_id, rec, result):
-    roles = result.get("roles") or {}
     for i, t in enumerate(result.get("turns") or []):
         cur.execute(
             "INSERT INTO turns (run_id, recording_id, idx, speaker, role, start_s, end_s, "
             "text, text_translated) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-            (run_id, rec, i, t.get("speaker"), _role_of(roles, t.get("speaker")),
+            (run_id, rec, i, t.get("speaker"), _turn_role(result, t.get("speaker")),
              t.get("start"), t.get("end"), t.get("text"), t.get("text_translated")))
     for spk, v in ((result.get("stats") or {}).get("per_speaker") or {}).items():
         cur.execute(
             "INSERT INTO speaker_stats (run_id, recording_id, speaker, role, talk_seconds, "
             "talk_share_pct) VALUES (%s,%s,%s,%s,%s,%s)",
-            (run_id, rec, spk, _role_of(roles, spk), v.get("talk_seconds"), v.get("talk_share_pct")))
+            (run_id, rec, spk, _turn_role(result, spk), v.get("talk_seconds"), v.get("talk_share_pct")))
 
 
 def _insert_summary(cur, run_id, rec, result):
