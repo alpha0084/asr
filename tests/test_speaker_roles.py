@@ -103,9 +103,27 @@ def test_no_speakers():
     ck(rr.resolve_roles([], speakers=[])["assignmentSource"] == "none", "empty call → none")
 
 
+def test_two_speaker_uses_previous_validated_path_verbatim():
+    # <=2 speakers must use the d0e1623 prompt EXACTLY (utterances only, no signals) — this is the
+    # path that regressed when signals were added, so it is preserved to avoid a two-speaker regression.
+    system, prompt, num_predict = rr._build_request(_TURNS, ["S1", "S2"])
+    ck(system == rr._SYSTEM_SIMPLE, "two-speaker uses the previous validated system prompt")
+    ck("participation signals" not in prompt and "signals" not in prompt, "no signals in two-speaker prompt")
+    ck("Speakers and their utterances:" in prompt and num_predict == 400, "verbatim two-speaker request")
+
+
+def test_three_plus_speaker_uses_enriched_signal_path():
+    system, prompt, num_predict = rr._build_request(_TURNS, ["S0", "S1", "S2"])
+    ck(system == rr._SYSTEM_MULTI, "3+ speakers use the enriched system prompt")
+    ck("participation signals" in prompt and "exchanges=" in prompt, "signals present for multi-speaker")
+    ck(num_predict == 500, "multi-speaker request")
+
+
 if __name__ == "__main__":
     for fn in (test_signals_are_measurements_only, test_llm_decision_is_honored_no_longest_override,
                test_invalid_and_missing_roles_become_unknown, test_fragments_may_share_a_role,
-               test_unavailable_falls_back_to_unknown_not_a_guess, test_no_speakers):
+               test_unavailable_falls_back_to_unknown_not_a_guess, test_no_speakers,
+               test_two_speaker_uses_previous_validated_path_verbatim,
+               test_three_plus_speaker_uses_enriched_signal_path):
         fn()
     print("speaker-role resolution tests OK")
