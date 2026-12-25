@@ -119,15 +119,20 @@ def test_truncation_done_reason_detected():
             self._r = reason
         def chat(self, **kw):
             return {"done_reason": self._r, "message": {"content": '{"items":[]}'}}
+        def close(self):
+            pass
     t = OllamaTranslator()
-    t._client = _Client("length")
+    t._client = object()
+    t._host = "http://fake"
+    t._deadline = None
+    t._make_client = lambda cap: _Client("length")
     raised = False
     try:
         t._chat_json("p")
     except TranslationTruncated:
         raised = True
     ck(raised, "done_reason=length → TranslationTruncated even with valid JSON")
-    t._client = _Client("stop")
+    t._make_client = lambda cap: _Client("stop")
     ck(t._chat_json("p") == {"items": []}, "done_reason=stop → parsed normally")
 
 
@@ -179,41 +184,84 @@ def test_call_budget_bounds_retries():
     ck(all(o.text == "" and o.warnings for o in out.values()), "unresolved items flagged, none fabricated")
 
 
-def test_request_bounded_by_remaining_deadline():
-    # a HUNG endpoint must be cut by the remaining-deadline cap, not run to OLLAMA_TIMEOUT.
+class _FakeReadTimeout(Exception):            # name contains "Timeout" → _is_timeout() True
+    pass
+
+
+class _FakeClient:
+    """Stands in for ollama.Client: records its per-call timeout + whether it was closed."""
+    created: list = []
+
+    def __init__(self, timeout, behavior="timeout"):
+        self.timeout = timeout
+        self.behavior = behavior
+        self.closed = False
+        _FakeClient.created.append(self)
+
+    def chat(self, **kw):
+        if self.behavior == "timeout":
+            raise _FakeReadTimeout("read operation timed out")
+        return {"done_reason": "stop", "message": {"content": '{"items":[{"i":0,"text":"T0"}]}'}}
+
+    def close(self):
+        self.closed = True
+
+
+def _timeout_translator(behavior="timeout"):
+    _FakeClient.created = []
+    t = OllamaTranslator()
+    t._client = object()                      # skip load()
+    t._host = "http://fake"
+    t._make_client = lambda cap: _FakeClient(cap, behavior)
+    return t
+
+
+def test_per_request_timeout_equals_remaining_and_closes():
+    # the HTTP client is built with timeout == remaining deadline, and closed after the call.
     import time as _t
     from backend.engines.translation.ollama_translator import TranslationTimeout
-    t = OllamaTranslator()
-    t._client = object()
-    t._raw_chat_json = lambda p: (_t.sleep(5), {"items": []})[1]   # hangs 5s
-    t._deadline = _t.monotonic() + 0.3                              # only 0.3s remaining
-    start = _t.monotonic()
+    t = _timeout_translator("timeout")
+    t._deadline = _t.monotonic() + 0.3
     raised = False
     try:
         t._chat_json("p")
     except TranslationTimeout:
         raised = True
-    el = _t.monotonic() - start
-    ck(raised and el < 2.0, f"hung request bounded by remaining deadline ({el:.2f}s, raised={raised})")
+    ck(raised, "timeout error → TranslationTimeout")
+    c = _FakeClient.created[-1]
+    ck(0 < c.timeout <= 0.3 + 0.05, f"per-request timeout == remaining deadline: {c.timeout}")
+    ck(c.closed is True, "connection actively closed on timeout")
 
 
-def test_hanging_endpoint_whole_translate_bounded():
+def test_success_path_closes_connection():
+    t = _timeout_translator("ok")
+    t._deadline = None
+    t._chat_json("p")
+    ck(_FakeClient.created[-1].closed is True, "connection closed on the success path too")
+
+
+def test_hanging_endpoint_whole_translate_bounded_and_no_thread_accumulation():
+    # repeated timeouts: whole translate() returns bounded, every client closed, NO threads abandoned
+    # or accumulating (the fix is synchronous — there are no worker threads at all).
+    import threading
     import time as _t
     from backend.engines.translation import ollama_translator as ot
     saved = (ot.TRANSLATION_DEADLINE_FLOOR_S, ot.TRANSLATION_DEADLINE_PER_BATCH_S)
-    ot.TRANSLATION_DEADLINE_FLOOR_S, ot.TRANSLATION_DEADLINE_PER_BATCH_S = 0.4, 0.4
-    t = OllamaTranslator()
-    t._client = object()
-    t._raw_chat_json = lambda p: (_t.sleep(30), {"items": []})[1]   # endpoint hangs
-    start = _t.monotonic()
+    ot.TRANSLATION_DEADLINE_FLOOR_S, ot.TRANSLATION_DEADLINE_PER_BATCH_S = 0.5, 0.5
+    before = threading.active_count()
     try:
-        out = {o.i: o for o in t.translate(_items(2))}
+        start = _t.monotonic()
+        for _ in range(4):                        # repeated recordings all timing out
+            t = _timeout_translator("timeout")
+            out = {o.i: o for o in t.translate(_items(2))}
+            ck(all(out[i].text == "" and out[i].warnings for i in (10, 11)),
+               "hung endpoint → unresolved+flagged, never fabricated")
+            ck(all(c.closed for c in _FakeClient.created), "every per-call client closed (no orphans)")
+        el = _t.monotonic() - start
     finally:
         ot.TRANSLATION_DEADLINE_FLOOR_S, ot.TRANSLATION_DEADLINE_PER_BATCH_S = saved
-    el = _t.monotonic() - start
-    ck(el < 5.0, f"whole translate() bounded by the deadline despite a hung endpoint ({el:.2f}s)")
-    ck(all(out[i].text == "" and out[i].warnings for i in (10, 11)),
-       "hung endpoint → unresolved+flagged, never fabricated")
+    ck(el < 10.0, f"repeated hung recordings stay bounded ({el:.2f}s)")
+    ck(threading.active_count() <= before, "no worker threads abandoned/accumulated")
 
 
 def test_budgets_scale_with_recording_length():
@@ -235,7 +283,9 @@ if __name__ == "__main__":
                test_partial_batch_preserved_and_completed, test_output_token_budget_splits_batches,
                test_unicode_safe_oversized_splitting, test_truncation_done_reason_detected,
                test_repetition_detected_and_retried, test_singleton_transient_retry,
-               test_call_budget_bounds_retries, test_request_bounded_by_remaining_deadline,
-               test_hanging_endpoint_whole_translate_bounded, test_budgets_scale_with_recording_length):
+               test_call_budget_bounds_retries, test_per_request_timeout_equals_remaining_and_closes,
+               test_success_path_closes_connection,
+               test_hanging_endpoint_whole_translate_bounded_and_no_thread_accumulation,
+               test_budgets_scale_with_recording_length):
         fn()
     print("translation reliability regression tests OK")

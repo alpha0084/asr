@@ -120,48 +120,62 @@ class OllamaTranslator(BaseTranslator):
         self._model = _env.ollama_model()
 
     def load(self) -> None:
-        import ollama
+        import ollama        # noqa: F401 — ensure the client lib is importable; fail early if not
         # require_v2_ollama() FAILS CLOSED if the host is missing or a known production endpoint.
-        self._client = ollama.Client(host=f"http://{_env.require_v2_ollama()}", timeout=REQUEST_TIMEOUT)
+        self._host = f"http://{_env.require_v2_ollama()}"
+        self._client = True  # sentinel: "loaded" (a per-call client is built with a per-call timeout)
 
-    def _raw_chat_json(self, prompt: str) -> dict:
-        resp = self._client.chat(
-            model=self._model, format="json",
-            messages=[{"role": "system", "content": _SYSTEM},
-                      {"role": "user", "content": prompt}],
-            options={"temperature": 0.2, "num_ctx": 8192, "num_predict": NUM_PREDICT,
-                     "repeat_penalty": REPEAT_PENALTY})
-        # detect output truncation even when the JSON happens to parse (Qwen finished on `length`)
-        if resp.get("done_reason") == "length":
-            raise TranslationTruncated("num_predict reached")
-        return json.loads(_strip_fences(resp["message"]["content"]))
+    def _make_client(self, timeout: float):
+        """Build a client whose HTTP timeout == the per-call cap. Separated for tests. A per-call
+        timeout makes the REQUEST itself abort + close the connection at the cap (Box-verified), so a
+        hung endpoint can't leave an orphaned request running — no background thread involved."""
+        import ollama
+        return ollama.Client(host=self._host, timeout=timeout)
+
+    @staticmethod
+    def _close(client):
+        for target in (getattr(client, "close", None),
+                       getattr(getattr(client, "_client", None), "close", None)):
+            if callable(target):
+                try:
+                    target()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _is_timeout(e: Exception) -> bool:
+        return isinstance(e, TimeoutError) or "timeout" in type(e).__name__.lower()
 
     def _chat_json(self, prompt: str) -> dict:
-        """Run one model call under a HARD wall-clock cap = the remaining translation deadline (or
-        REQUEST_TIMEOUT if no deadline is set), so a hung endpoint can't overrun the budget. A
-        pre-request check alone doesn't bound an in-flight read — this does, from our side."""
-        import threading
+        """One model call whose HTTP timeout == the REMAINING translation deadline (min REQUEST_TIMEOUT).
+        The per-request timeout bounds AND closes the connection synchronously — no worker thread, so
+        nothing is abandoned and requests can't accumulate. A timeout raises TranslationTimeout."""
         remaining = REQUEST_TIMEOUT
         if getattr(self, "_deadline", None) is not None:
             remaining = self._deadline - time.monotonic()
         cap = max(0.0, min(REQUEST_TIMEOUT, remaining))
         if cap <= 0:
             raise TranslationTimeout("no remaining deadline for request")
-        box: dict = {}
-
-        def _work():
-            try:
-                box["v"] = self._raw_chat_json(prompt)
-            except BaseException as e:            # propagate truncation/parse/network to the caller
-                box["e"] = e
-        th = threading.Thread(target=_work, daemon=True)
-        th.start()
-        th.join(cap)
-        if th.is_alive():                          # the request outran the remaining deadline
-            raise TranslationTimeout(f"request exceeded {cap:.1f}s remaining-deadline cap")
-        if "e" in box:
-            raise box["e"]
-        return box["v"]
+        client = self._make_client(cap)
+        try:
+            resp = client.chat(
+                model=self._model, format="json",
+                messages=[{"role": "system", "content": _SYSTEM},
+                          {"role": "user", "content": prompt}],
+                options={"temperature": 0.2, "num_ctx": 8192, "num_predict": NUM_PREDICT,
+                         "repeat_penalty": REPEAT_PENALTY})
+        except TranslationTruncated:
+            raise
+        except Exception as e:
+            if self._is_timeout(e):               # httpx read/connect timeout → connection closed
+                raise TranslationTimeout(f"request exceeded {cap:.1f}s remaining-deadline cap: {e}")
+            raise
+        finally:
+            self._close(client)                    # actively close the connection/pool every call
+        # detect output truncation even when the JSON happens to parse (Qwen finished on `length`)
+        if resp.get("done_reason") == "length":
+            raise TranslationTruncated("num_predict reached")
+        return json.loads(_strip_fences(resp["message"]["content"]))
 
     # ---- batching: bound by input chars AND estimated output tokens AND window count ----
     def _batches(self, subs):
