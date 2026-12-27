@@ -49,6 +49,12 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _use_v2() -> bool:
+    """The worker runs the V2 pipeline only when BOTH flags select it (read at call time so a
+    flag flip + app recreate takes effect). Default off → production stays on V1 until activated."""
+    return config.ASR_V2_ENABLED and config.ASR_PIPELINE_VERSION == "v2"
+
+
 def _set_live(jid, **kw):
     with _live_lock:
         _live.setdefault(jid, {}).update(kw)
@@ -622,30 +628,42 @@ def _run_transcribe(claim):
         _set_live(jid, detail=detail)
 
     result = None
-    if GEMINI_LIVE_ROUTING_ENABLED and gemini_quota.try_reserve():
+    if _use_v2():
+        # V2 pipeline (diarize→LID→Indic-Core/Whisper→Qwen translate→roles). Self-hosted, no Gemini.
+        # Imported lazily so a V1-only deploy never loads the V2 engine stack. A V2 failure is a
+        # visible error (no silent fall-through to V1 — never mix pipelines on one recording).
         try:
-            result = runner.transcribe_with_gemini(
-                src, on_stage=on_stage, on_progress=on_progress, work_id=jid)
-        except Exception as e:
-            # ANY failure here (budget was fine but Gemini errored, parsing failed,
-            # audio fetch failed, ...) silently falls through to the existing Whisper
-            # path below -- never a half-built result, never an error for something
-            # that would have transcribed fine on the normal engine.
-            log.warning("Gemini live routing failed for %s (%s: %s) -- falling back to Whisper",
-                        jid, type(e).__name__, e)
-            result = None
-
-    if result is None:
-        try:
-            result = runner.transcribe_only(
-                src, model=p.get("model"), language=p.get("language"),
-                speakers=p.get("speakers"), target_language=p.get("target_language"),
+            from .pipeline import runner_v2
+            result = runner_v2.transcribe_only_v2(
+                src, language=p.get("language"), speakers=p.get("speakers"),
+                target_language=(p.get("target_language") or "English"),
                 on_stage=on_stage, on_progress=on_progress, work_id=jid)
         except Exception as e:
-            db.set_recording(jid, status="error", error=f"{type(e).__name__}: {e}")
+            db.set_recording(jid, status="error", error=f"v2: {type(e).__name__}: {e}")
             _clear_live(jid)
             webhooks.emit(get_job(jid), "error")
             return
+    else:
+        if GEMINI_LIVE_ROUTING_ENABLED and gemini_quota.try_reserve():
+            try:
+                result = runner.transcribe_with_gemini(
+                    src, on_stage=on_stage, on_progress=on_progress, work_id=jid)
+            except Exception as e:
+                # ANY failure here falls through to the existing Whisper path below.
+                log.warning("Gemini live routing failed for %s (%s: %s) -- falling back to Whisper",
+                            jid, type(e).__name__, e)
+                result = None
+        if result is None:
+            try:
+                result = runner.transcribe_only(
+                    src, model=p.get("model"), language=p.get("language"),
+                    speakers=p.get("speakers"), target_language=p.get("target_language"),
+                    on_stage=on_stage, on_progress=on_progress, work_id=jid)
+            except Exception as e:
+                db.set_recording(jid, status="error", error=f"{type(e).__name__}: {e}")
+                _clear_live(jid)
+                webhooks.emit(get_job(jid), "error")
+                return
 
     db.set_recording(jid, status="done", stage="Done", result=result)
     _clear_live(jid)
