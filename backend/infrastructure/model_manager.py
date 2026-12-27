@@ -20,21 +20,33 @@ from ..engines.asr import registry
 log = logging.getLogger(__name__)
 
 MAX_RESIDENT = int(os.getenv("V2_MAX_RESIDENT_ENGINES", "2"))   # how many ASR engines stay loaded
+# PINNED engines are NEVER evicted — Indic Core is the primary Malayalam workload, so with 3 ASR
+# engines competing for 2 slots it was being LRU-evicted and reloaded repeatedly (Box: 5x in 43 min).
+# Pinning keeps it resident; eviction only considers UNPINNED engines. Capacity is NOT increased
+# (VRAM budget unchanged); the gpu_scheduler free-VRAM gate still guards actual admission. Configurable.
+PINNED = {s.strip() for s in os.getenv("V2_PINNED_ENGINES", "indic_core").split(",") if s.strip()}
 _lock = threading.RLock()
 _last_used: dict[str, float] = {}
 
 
 def get_asr(name: str):
-    """Return a loaded ASR engine, evicting the LRU engine first if we're at the resident
-    cap. Returns None if the engine is unavailable (load failed / unregistered)."""
-    # registry has no public "list loaded"; residency is tracked here via _last_used.
+    """Return a loaded ASR engine, evicting the LRU UNPINNED engine first if we're at the resident
+    cap. A pinned engine (Indic Core) is never evicted → no reload thrash. Returns None if the engine
+    is unavailable (load failed / unregistered)."""
     with _lock:
         if name not in _last_used and len(_last_used) >= MAX_RESIDENT:
-            lru = min(_last_used, key=_last_used.get)
-            if lru != name:
-                log.info("model_manager: evicting LRU engine %s to make room for %s", lru, name)
+            # candidates = resident engines that are evictable (not pinned, not the one we're loading)
+            candidates = {n: t for n, t in _last_used.items() if n not in PINNED and n != name}
+            if candidates:
+                lru = min(candidates, key=candidates.get)
+                log.info("model_manager: evicting LRU unpinned engine %s to make room for %s", lru, name)
                 registry.evict(lru)
                 _last_used.pop(lru, None)
+            else:
+                # everything resident is pinned → keep them; load above the soft cap rather than evict
+                # a pinned primary engine (VRAM still gated by the scheduler).
+                log.info("model_manager: resident cap reached but all resident engines are pinned; "
+                         "loading %s above the soft cap (pinned=%s)", name, sorted(PINNED))
         eng = registry.get(name)
         if eng is not None:
             _last_used[name] = time.time()
