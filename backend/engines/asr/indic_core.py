@@ -26,6 +26,16 @@ from .registry import register
 _INDIC_LANGS = {"ml", "hi", "ta", "te", "kn", "bn", "mr", "gu", "pa", "or", "as", "ur", "ne", "sa", "en"}
 
 
+def _looks_looping(text: str) -> bool:
+    """Existing per-piece repetition guard: a decoder loop. Trips only for >= 20 words AND a repetition
+    score above 0.5 (here: more than half the tokens are repeats → distinct/total < 0.5). A looping row
+    is sent through sequential recovery, never kept."""
+    w = text.split()
+    if len(w) < 20:
+        return False
+    return (1.0 - len(set(w)) / len(w)) > 0.5
+
+
 class _IndicTranscribeEngine(BaseASREngine):
     def __init__(self, name: str, repo: str, supports_modes: bool, default_revision: str | None = None):
         super().__init__()
@@ -123,6 +133,102 @@ class _IndicTranscribeEngine(BaseASREngine):
             quality={"mode": mode, "lid": "external_or_model"},
             warnings=warnings,
         )
+
+    def _recover_piece(self, wav, lang, mode) -> str:
+        """Sequential recovery for a single piece whose batched output looped (or a failed row). Uses
+        the model's own guarded decode if present, else the sequential transcribe_long — never drops
+        the row (req 9/10)."""
+        import soundfile as sf
+        guarded = getattr(self._asr, "_decode_guarded", None)
+        if callable(guarded):
+            try:
+                return (guarded(wav, lang=lang, mode=mode) or "").strip()
+            except Exception:
+                pass
+        p = Path(tempfile.gettempdir()) / f"itc_rec_{os.getpid()}_{id(wav)}.wav"
+        try:
+            import numpy as _np
+            sf.write(str(p), _np.asarray(wav), 16000)
+            return (self._transcribe_long(self._asr, str(p), lang=lang, mode=mode) or "").strip()
+        finally:
+            p.unlink(missing_ok=True)
+
+    def transcribe_batch(self, audios: list, options: TranscribeOptions) -> list:
+        """TRUE batched Indic-Core inference (Box-verified API, snapshot e083ab7...): split each turn
+        with split_on_silence, centre-pad short pieces to 16000, pool SAME-LANGUAGE pieces, sort by
+        length, batch (V2_INDIC_BATCH_SIZE) through asr.fe → asr.model.generate → tokenizer.decode, run
+        the repetition guard with sequential recovery, and reassemble each turn's pieces IN ORDER.
+        Returns one ASRResult per input turn, index-aligned. One GPU admission slot per generate batch,
+        sized for the padded length × batch. Same-language only (caller enforces); mixed-lang not batched."""
+        import numpy as np
+        import torch
+        import long_form as _lf
+        from ..infrastructure.gpu_scheduler import gpu_slot
+        from .. import config
+        if not self._loaded:
+            self.load()
+        lang = options.language if options.language in _INDIC_LANGS else None
+        mode = (options.mode or "native") if self._supports_modes else "native"
+        dev = self._asr.device
+        prompt = self._asr.tokenizer.encode_prompt(lang, itn=False, romanized=False)  # exactly 10 tokens
+
+        # 1) split each turn into pieces; keep (turn_idx, piece_idx) so we can reassemble in order.
+        pieces = []                                   # (turn_idx, piece_idx, wav_tensor)
+        n_pieces = [0] * len(audios)
+        for ti, a in enumerate(audios):
+            wav = torch.as_tensor(np.asarray(a), dtype=torch.float32)
+            segs = _lf.split_on_silence(wav, sr=16000, target=25.0, hard_max=30.0)
+            n_pieces[ti] = len(segs)
+            for pi, w in enumerate(segs):
+                w = torch.as_tensor(w, dtype=torch.float32)
+                if w.numel() < 16000:                 # centre-pad short clips EXACTLY as the model does
+                    padded = torch.zeros(16000)
+                    off = round((16000 - w.numel()) / 2)
+                    padded[off:off + w.numel()] = w
+                    w = padded
+                pieces.append((ti, pi, w))
+
+        # 2) sort by length + batch through the model (one admission slot per batch).
+        text_of: dict = {}
+        order = sorted(range(len(pieces)), key=lambda k: pieces[k][2].numel())
+        bs = max(1, config.V2_INDIC_BATCH_SIZE)
+        for s in range(0, len(order), bs):
+            idxs = order[s:s + bs]
+            ws = [pieces[k][2] for k in idxs]
+            lens = torch.tensor([int(w.numel()) for w in ws])
+            X = torch.zeros(len(ws), int(lens.max()))
+            for r, w in enumerate(ws):
+                X[r, :w.numel()] = w
+            est = _VRAM_EST.get("indic_core", 4000) + int(config.V2_INDIC_BATCH_VRAM_MB_PER_CHUNK * len(ws))
+            with gpu_slot(est_vram_mb=est, label=f"indic_core:gen{len(ws)}"):   # fail-closed, 2000MB reserve
+                with torch.inference_mode():
+                    feats, fl = self._asr.fe(X.to(dev), lens.to(dev))
+                    mask = (torch.arange(feats.size(2), device=dev)[None] < fl[:, None]).long()
+                    out = self._asr.model.generate(
+                        input_features=feats, attention_mask=mask,
+                        decoder_input_ids=torch.tensor([prompt] * len(ws), device=dev),
+                        max_new_tokens=512)
+            for r, k in enumerate(idxs):
+                txt = self._asr.tokenizer.decode(
+                    self._asr.tokenizer.strip_prompt_and_trim(out[r].tolist(), prompt))
+                txt = (txt or "").strip()
+                if _looks_looping(txt):               # repetition guard → sequential recovery for that row
+                    txt = self._recover_piece(pieces[k][2], lang, mode)
+                text_of[(pieces[k][0], pieces[k][1])] = txt
+
+        # 3) reassemble each turn's pieces in original order → one ASRResult per input turn.
+        outs = []
+        for ti, a in enumerate(audios):
+            parts = [text_of.get((ti, pi), "") for pi in range(n_pieces[ti])]
+            text = " ".join(p for p in parts if p).strip()
+            dur = len(a) / 16000.0
+            outs.append(ASRResult(
+                native_text=text, language=lang, language_scores=None,
+                segments=[ASRSegment(start=0.0, end=round(dur, 2), text=text, words=None)] if text else [],
+                timestamp_source="audio_chunk", model_name=self._repo, model_revision=self._revision,
+                inference_seconds=0.0,
+                quality={"mode": mode, "lid": "external_or_model", "batched": True}, warnings=[]))
+        return outs
 
     def capabilities(self) -> EngineCapabilities:
         return EngineCapabilities(

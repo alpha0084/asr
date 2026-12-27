@@ -25,6 +25,7 @@ from .speaker_chunker import chunk_speakers
 # register() calls populate the registry. Without this, runner_v2 (unlike asr_bench, which
 # imports them explicitly) left the registry EMPTY, so is_available()/get_asr() skipped every
 # engine and every chunk came back empty. Light imports — heavy deps load lazily in load().
+from .. import config
 from ..engines import _env
 from ..engines.asr import indic_core, whisper_engine  # noqa: F401 (registration side effect)
 
@@ -182,6 +183,58 @@ def _transcribe_chunk(chunk_audio, seg_lang, duration_s):
     return None, None, attempts
 
 
+def _batch_prepass(chunks, seg_langs, waveform, batch_size):
+    """Pre-transcribe Indic-Core-routed chunks in bounded batches grouped by (language, length-bucket).
+    Returns {chunk_index: (ASRResult, "indic_core")} for chunks that batched AND passed quality. A failed
+    batch, or a chunk that fails validation, is simply NOT cached → the sequential loop handles it
+    (quality retry + whisper fallback) — never dropped. GPU admission is sized for the padded batch.
+    Preserves chunk identity: results are keyed by the chunk's index (order/id/timestamps/speaker stay
+    with the chunk in the caller's loop)."""
+    from ..engines.asr.base import TranscribeOptions
+    from ..engines.asr.quality_validator import validate
+    from ..engines.asr.registry import is_available
+    from ..engines.asr.router import route
+    from ..infrastructure import model_manager
+
+    cache = {}
+    groups: dict = {}                                         # language -> [chunk indices], SAME language only
+    for i, (ch, lang) in enumerate(zip(chunks, seg_langs)):
+        primary = (route(lang) or [None])[0]
+        if primary != "indic_core" or not is_available("indic_core"):
+            continue                                          # non-indic / unresolved → sequential path
+        groups.setdefault(lang, []).append(i)
+    if not groups:
+        return cache
+    try:
+        eng = model_manager.get_asr("indic_core")
+    except Exception:
+        eng = None
+    if eng is None or not hasattr(eng, "transcribe_batch"):
+        return cache
+    for lang, idxs in groups.items():                         # one same-language group at a time
+        opts = TranscribeOptions(language=_engine_language(lang), task="transcribe")
+        audios = [_slice(waveform, chunks[j].start, chunks[j].end) for j in idxs]
+        try:
+            # the adapter does piece-level batching (V2_INDIC_BATCH_SIZE) + per-batch GPU admission;
+            # returns one result per input chunk, order-aligned.
+            results = eng.transcribe_batch(audios, opts)
+        except Exception as e:                                # whole group failed → sequential recovery
+            log.warning("indic_core batch failed for %d %s chunks (%s) — sequential fallback",
+                        len(idxs), lang, e)
+            continue
+        if not results or len(results) != len(idxs):
+            continue
+        for j, r in zip(idxs, results):                       # map 1:1 back to chunk indices (order preserved)
+            dur = chunks[j].end - chunks[j].start
+            v = validate(r.native_text, expected_lang=lang, detected_lang=r.language,
+                         duration_s=dur, had_speech=True)
+            if v.status == "ok":
+                r.warnings = list(r.warnings or []) + list(v.warnings)
+                cache[j] = (r, "indic_core")
+            # else: leave uncached → sequential path redoes it (quality retry + fallback metadata)
+    return cache
+
+
 def transcribe_only_v2(src, language=None, speakers=None, target_language="English",
                        on_stage=None, on_progress=None, work_id=None) -> dict:
     from ..infrastructure.perf import Perf
@@ -267,19 +320,37 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     _t = time.time()
     turns = []
     model_attempts = []
+    # routing language per chunk (explicit override > per-chunk LID > call primary), computed ONCE so
+    # the batch pre-pass and the per-chunk loop agree.
+    seg_langs = []
     for ch in chunks:
-        audio = _slice(waveform, ch.start, ch.end)
-        # routing language: explicit override > per-chunk LID (if available) > call primary
         if language:
-            seg_lang = language
+            sl = language
         elif detector is not None:
             try:
-                seg_lang = segment_language(detector, audio, profile=profile, speaker=ch.speaker).code
+                sl = segment_language(detector, _slice(waveform, ch.start, ch.end),
+                                      profile=profile, speaker=ch.speaker).code
             except Exception:
-                seg_lang = (profile.primary if profile else UNKNOWN)
+                sl = (profile.primary if profile else UNKNOWN)
         else:
-            seg_lang = (profile.primary if (profile and profile.primary != UNKNOWN) else UNKNOWN)
-        res, engine, attempts = _transcribe_chunk(audio, seg_lang, ch.end - ch.start)
+            sl = (profile.primary if (profile and profile.primary != UNKNOWN) else UNKNOWN)
+        seg_langs.append(sl)
+    # bounded Indic-Core batching (default size 1 = no batching → identical sequential behavior)
+    batch_cache = {}
+    if config.V2_INDIC_BATCH_SIZE > 1:
+        try:
+            batch_cache = _batch_prepass(chunks, seg_langs, waveform, config.V2_INDIC_BATCH_SIZE)
+        except Exception as e:
+            log.warning("V2 batch pre-pass failed (%s) — full sequential transcription", e)
+            batch_cache = {}
+    for i, ch in enumerate(chunks):
+        seg_lang = seg_langs[i]
+        if i in batch_cache:                         # batched + quality-validated already
+            res, engine = batch_cache[i]
+            attempts = [{"engine": "indic_core", "status": "ok", "batched": True}]
+        else:
+            res, engine, attempts = _transcribe_chunk(
+                _slice(waveform, ch.start, ch.end), seg_lang, ch.end - ch.start)
         model_attempts.append({"chunk": ch.chunk_id, "attempts": attempts})
         text = res.native_text if res else ""
         warns = (res.warnings if res else []) + (["all_engines_failed"] if res is None else [])

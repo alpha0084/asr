@@ -116,6 +116,12 @@ V2_WORKER_CEILING = int(os.getenv("V2_WORKER_CONCURRENCY", "1"))
 # V2_PRIMARY_FULL_READINESS=1 to also load the weights at startup (catches init failures up front).
 V2_REQUIRE_PRIMARY = os.getenv("V2_REQUIRE_PRIMARY", "true").strip().lower() in {"1", "true", "yes", "on"}
 V2_PRIMARY_FULL_READINESS = os.getenv("V2_PRIMARY_FULL_READINESS", "false").strip().lower() in {"1", "true", "yes", "on"}
+# Bounded Indic-Core batch inference. Default 1 = the EXISTING sequential path (zero behavior change);
+# production stays at 1 until the Box validates accuracy + memory. 16 is the initial candidate.
+V2_INDIC_BATCH_SIZE = int(os.getenv("V2_INDIC_BATCH_SIZE", "1"))
+# Per-piece VRAM estimate added per batch row for GPU admission (padded length × batch size). Box
+# measured peak-allocated ~2.4-3.4 GB across batch 1-32; this sizes the slot conservatively.
+V2_INDIC_BATCH_VRAM_MB_PER_CHUNK = int(os.getenv("V2_INDIC_BATCH_VRAM_MB_PER_CHUNK", "350"))
 
 # Autoscaling: when a backlog of recordings builds, temporarily raise the live worker count above
 # the admin-set resting baseline toward the backlog size — bounded by AUTOSCALE_MAX and the
