@@ -388,7 +388,35 @@ def main():
         running = db.running_ingest_ids()
         assert act in running, f"25 running id reported: {running}"
 
-        print("maintenance integration tests OK — 25 scenarios "
+        # --- 26 (P0.3/P0.4): a V2 result persists turns with AUTHORITATIVE roles, and the recording
+        # stays rollback-claimable (no lost queued work on activate/rollback).
+        _cleanup()
+        v2j = _PREFIX + uuid.uuid4().hex[:10]
+        db.enqueue_recording(v2j, "r.wav", "https://p.invalid/r.wav", {}, ingest_status="queued")
+        db.set_ingest_result(v2j, ingest_status="done", local_path="/tmp/r.wav", audio_sha256="x", audio_bytes=1)
+        db.set_recording(v2j, status="done")
+        v2_result = {
+            "roles": {"agent": "S1", "customer": "S2"},
+            "speaker_roles": {"S1": "AGENT", "S2": "CUSTOMER", "S3": "AGENT"},   # S3 = agent fragment
+            "turns": [{"speaker": "S1", "start": 0, "end": 2, "text": "a", "text_translated": "a"},
+                      {"speaker": "S3", "start": 2, "end": 4, "text": "b", "text_translated": "b"}],
+            "stats": {"per_speaker": {}}, "elapsed_seconds": 1.0,
+        }
+        db.record_run(v2j, "transcribe", {}, v2_result)
+        with db._conn() as c, c.cursor() as cur:
+            cur.execute("SELECT speaker, role FROM turns WHERE recording_id=%s ORDER BY idx", (v2j,))
+            rows = dict(cur.fetchall())
+        assert rows.get("S3") == "agent", f"26 fragment turn persisted with authoritative role: {rows}"
+        # rollback safety: a still-queued durable recording is re-claimable (V1 or V2) with its local file
+        rb = _PREFIX + uuid.uuid4().hex[:10]
+        db.enqueue_recording(rb, "r.wav", "https://p.invalid/r.wav", {}, ingest_status="queued")
+        db.set_ingest_result(rb, ingest_status="done", local_path="/tmp/rb.wav", audio_sha256="y", audio_bytes=1)
+        db.requeue_running()                      # simulate a restart during activate/rollback
+        g = db.claim_transcribe()
+        assert g and g["id"] == rb and g["local_path"] == "/tmp/rb.wav", \
+            f"26 durable queued recording re-claimable after restart (no loss): {g}"
+
+        print("maintenance integration tests OK — 26 scenarios "
               f"(FIFO order {order == [a, b, cjob]}, concurrency {len(jobs)} jobs no-loss/no-dup, "
               "durable-ingest claim/gate/requeue/resume)")
     finally:
