@@ -1,9 +1,15 @@
 # ASR_V2_RELEASE — production cutover runbook (night of 2026-12-27)
 
-**Release candidate commit: `2a3e576`** (feat/asr-v2, synced with origin; 88/88 CPU tests pass; Gemini
-absent from the V2 graph; V1 output byte-identical when V2 flags are off). Business calling stopped →
-owner authorizes maintenance/restarts/GPU testing/deploy tonight, **subject to the critical gates below**.
-Box executes on the GPU host; this is the exact sequence + config + rollback.
+**Release candidate commit: `514532c`** (feat/asr-v2, synced; 96/96 CPU tests; Gemini absent; V1 output
+byte-identical when V2 flags off). Includes the production-integration work: worker wired to
+runner_v2 (P0.1), production V2 image `deploy/Dockerfile.v2-prod` + override `deploy/docker-compose.v2-prod.yml`
+(P0.2), bounded summary/scorecard LLM (P0.5), lifecycle/persistence/rollback coverage (P0.3/P0.4).
+Business calling stopped → owner authorizes maintenance/restarts/GPU testing/deploy tonight, **subject
+to the critical gates below**. Box executes on the GPU host.
+
+Deploy builds the prod V2 image via the override (reuses pgdata/appdata → backlog+caches carry over):
+`docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d --build app ollama-v2`
+— activation is env-gated (default-off); step 1 vs step 2 below set the flags.
 
 ## Product requirements (must hold once V2 is live)
 Indic Core primary for supported Indic langs · automatic language detection · native + English
@@ -38,22 +44,22 @@ pg_dump "$DATABASE_URL" > /backups/asr_pre_v2_$(date -u +%Y%m%dT%H%M%SZ).sql   #
 python -m pytest -q tests/ --ignore=tests/test_maintenance_integration.py      # expect 88 passed
 ```
 
-## Deploy step 1 — ship the code + durable ingestion (V2 ASR still OFF)
+## Deploy step 1 — ship the prod V2 image + durable ingestion (V2 ASR still OFF)
 ```
-# build + recreate app at 2a3e576 with durable ingestion ON but V2 ASR OFF:
-#   V2_DURABLE_INGEST=true  V2_SYNC_ACQUIRE_AT_ACCEPT=true
-#   ASR_PIPELINE_VERSION=v1  ASR_V2_ENABLED=false   (V1 still transcribing)
-#   OLLAMA_HOST=<dedicated ollama-v2>  OLLAMA_MODEL=qwen2.5:7b   (NOT prod ollama)
-#   V2_GPU_FAIL_OPEN unset (fail-closed)
-docker compose build app && docker compose up -d app
-docker compose logs --since=2m app | grep -E 'ingestion pool started|worker pool started'
+C="-f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml"
+# build the prod V2 image + dedicated ollama-v2; durable ingestion ON, V2 ASR OFF (V1 still transcribing):
+V2_DURABLE_INGEST=true V2_SYNC_ACQUIRE_AT_ACCEPT=true ASR_PIPELINE_VERSION=v1 ASR_V2_ENABLED=false \
+  docker compose $C up -d --build app ollama-v2
+docker compose $C exec ollama-v2 ollama pull qwen2.5:7b        # dedicated V2 model
+docker compose $C logs --since=2m app | grep -E 'ingestion pool started|worker pool started'
 ```
-Verify **G1** now (durable acquisition on real/queued recordings) and that V1 still works. **Gate here.**
+Verify **G1** now (durable acquisition on real/queued recordings) and that V1 still transcribes. **Gate here.**
 
 ## Deploy step 2 — activate V2 (only after G1–G7 pass)
 ```
-# flip V2 on: ASR_PIPELINE_VERSION=v2  ASR_V2_ENABLED=true   (keep durable-ingest ON)
-docker compose up -d app
+# flip V2 on (durable-ingest stays ON):
+ASR_PIPELINE_VERSION=v2 ASR_V2_ENABLED=true V2_DURABLE_INGEST=true V2_SYNC_ACQUIRE_AT_ACCEPT=true \
+  docker compose $C up -d app
 # verify on a few real/queued recordings:
 #   native + English transcript, speaker roles present, Indic Core used for ml,
 #   public API shape + webhook + summary/scorecard/analytics intact, no Gemini/paid call.
@@ -64,8 +70,8 @@ V2 then consumes the accumulated `queued` backlog (transcribing from the durable
 ## Rollback to the working V1 (any time)
 ```
 curl -s -X PUT -H "Authorization: Bearer $TOK" 'http://<app>/admin/api/maintenance?paused=true'  # halt claims
-# set ASR_PIPELINE_VERSION=v1  ASR_V2_ENABLED=false   (keep V2_DURABLE_INGEST as desired)
-docker compose up -d app          # startup requeue_running returns running->queued (transcribe + ingest)
+# restore V1 (durable audio stays; keep V2_DURABLE_INGEST as desired):
+ASR_PIPELINE_VERSION=v1 ASR_V2_ENABLED=false docker compose $C up -d app   # requeue_running recovers in-flight
 curl -s -X PUT -H "Authorization: Bearer $TOK" 'http://<app>/admin/api/maintenance?paused=false'  # V1 drains
 # OR full image rollback: docker compose up -d app from the recorded pre-deploy image digest.
 ```
