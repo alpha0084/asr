@@ -53,14 +53,70 @@ class GpuAdmissionError(RuntimeError):
     the stage/engine and degrades per policy — it must NOT bypass admission to run anyway."""
 
 
-def free_vram_mb() -> int | None:
+# --- free-VRAM query: in-process NVML (init once) with a nvidia-smi subprocess fallback. The old
+# per-chunk subprocess cost ~240ms INSIDE the GPU lock (2x the ~120ms inference) → the pipeline was
+# lock/subprocess-bound at 15-17% GPU util. NVML (nvmlDeviceGetMemoryInfo) is sub-millisecond and
+# keeps the lock short, while preserving a REAL memory read (never a stale cache) and fail-closed.
+_GPU_INDEX = int(os.getenv("V2_GPU_INDEX", "0"))
+_nvml = {"tried": False, "ok": False, "lib": None, "handle": None}
+_nvml_lock = threading.Lock()
+_last_query_ms: float | None = None      # measured separately from lock-wait + inference (observability)
+
+
+def _init_nvml() -> bool:
+    with _nvml_lock:
+        if _nvml["tried"]:
+            return _nvml["ok"]
+        _nvml["tried"] = True
+        try:
+            import pynvml                               # nvidia-ml-py; in-process, no subprocess
+            pynvml.nvmlInit()
+            _nvml["lib"] = pynvml
+            _nvml["handle"] = pynvml.nvmlDeviceGetHandleByIndex(_GPU_INDEX)
+            _nvml["ok"] = True
+            log.info("gpu_scheduler: NVML initialised (in-process VRAM queries, device %d)", _GPU_INDEX)
+        except Exception as e:                          # not installed / no driver → fall back
+            log.warning("gpu_scheduler: NVML unavailable (%s) — using nvidia-smi fallback", e)
+            _nvml["ok"] = False
+        return _nvml["ok"]
+
+
+def _free_vram_nvml() -> int | None:
+    if not _init_nvml():
+        return None
+    try:
+        mi = _nvml["lib"].nvmlDeviceGetMemoryInfo(_nvml["handle"])
+        return int(mi.free) // (1024 * 1024)
+    except Exception:
+        return None
+
+
+def _free_vram_nvidia_smi() -> int | None:
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=memory.free",
-                              "--format=csv,noheader,nounits", "-i", "0"],
+                              "--format=csv,noheader,nounits", "-i", str(_GPU_INDEX)],
                              capture_output=True, text=True, timeout=10).stdout.strip().splitlines()
         return int(out[0]) if out else None
     except Exception:
         return None
+
+
+def free_vram_mb() -> int | None:
+    """Real free VRAM (MiB) via NVML (fast, in-process), falling back to nvidia-smi. Returns None only
+    when BOTH are unavailable → gpu_slot then fails CLOSED. Records the query latency separately."""
+    global _last_query_ms
+    t0 = time.monotonic()
+    v = _free_vram_nvml()
+    if v is None:
+        v = _free_vram_nvidia_smi()
+    _last_query_ms = round((time.monotonic() - t0) * 1000, 2)
+    return v
+
+
+def last_query_latency_ms() -> float | None:
+    """Latency of the most recent free_vram_mb() call — so memory-query time is measurable apart from
+    lock-wait and inference."""
+    return _last_query_ms
 
 
 @contextlib.contextmanager

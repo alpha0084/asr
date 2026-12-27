@@ -25,3 +25,6 @@ ollama                    # V2 translator calls the Ollama client directly (no D
 python-dotenv             # backend.config loads .env at import; required or the bench crashes
 sacrebleu>=2.4            # chrF/BLEU (reuse finetune eval metric)
 jiwer>=3.0                # WER/CER
+
+# in-process GPU memory query (NVML) — replaces the per-chunk nvidia-smi subprocess in admission
+nvidia-ml-py
