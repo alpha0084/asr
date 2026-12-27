@@ -50,9 +50,11 @@ def _now() -> str:
 
 
 def _use_v2() -> bool:
-    """The worker runs the V2 pipeline only when BOTH flags select it (read at call time so a
-    flag flip + app recreate takes effect). Default off → production stays on V1 until activated."""
-    return config.ASR_V2_ENABLED and config.ASR_PIPELINE_VERSION == "v2"
+    """True iff the VALIDATED pipeline config selects V2. config.resolved_pipeline() fails CLOSED on an
+    invalid/mismatched/conflicting config (raising PipelineConfigError) rather than silently running V1
+    — so a bad config never quietly falls through to V1/Gemini. Read at call time (flag flip + recreate)."""
+    ver, enabled = config.resolved_pipeline()
+    return ver == "v2" and enabled
 
 
 def _set_live(jid, **kw):
@@ -187,6 +189,9 @@ def queue_status() -> dict:
         running = [{"id": jid, "stage": v.get("stage"), "detail": v.get("detail")}
                    for jid, v in _live.items()]
     return {"workers": WORKER_CONCURRENCY,
+            "configured_baseline": current_baseline(), "live_concurrency": current_concurrency(),
+            "effective_ceiling": _hard_ceiling(), "v2_worker_ceiling": config.V2_WORKER_CEILING,
+            "pipeline_version": config.ASR_PIPELINE_VERSION,
             "counts": {"queued": c["queued"], "running": c["running"]},
             "queued": [], "running": running, "active_stages": c["active_stages"]}
 
@@ -258,11 +263,22 @@ def _spawn(n: int) -> None:
                          daemon=True).start()
 
 
+def _hard_ceiling() -> int:
+    """The absolute worker ceiling enforced on EVERY resize path. While V2 is active it is the
+    conservative V2_WORKER_CEILING (default 1) — DB settings, manual resize and the autoscaler CANNOT
+    exceed it, because every count change funnels through _resize() which clamps to this. V1 keeps its
+    normal cap. Non-raising (uses parsed flags) so it's safe in the hot/loop paths."""
+    if config.ASR_V2_ENABLED and config.ASR_PIPELINE_VERSION == "v2":
+        return max(1, config.V2_WORKER_CEILING)
+    return max(1, config.MAX_WORKER_CONCURRENCY)
+
+
 def _resize(n: int) -> int:
     """Set the LIVE target worker count — grow instantly, shrink by retiring surplus workers between
-    jobs. Does NOT persist; used by both the manual setter and the autoscaler."""
+    jobs. Does NOT persist; used by both the manual setter and the autoscaler. HARD-CLAMPED to
+    _hard_ceiling() so the V2 ceiling can never be exceeded by any caller."""
     global _desired
-    n = max(1, int(n))
+    n = min(max(1, int(n)), _hard_ceiling())
     with _pool_lock:
         _desired = n
         if _live_count < n:
@@ -283,9 +299,10 @@ def set_concurrency(n: int) -> int:
         db.set_setting("worker_concurrency", n)
     except Exception as e:
         print(f"[jobs] persist worker_concurrency failed: {e}", flush=True)
-    _resize(n)
-    print(f"[jobs] worker concurrency baseline set to {n}", flush=True)
-    return n
+    eff = _resize(n)
+    print(f"[jobs] worker concurrency baseline requested={n} effective={eff} "
+          f"(ceiling={_hard_ceiling()})", flush=True)
+    return eff
 
 
 def set_autoscale(on: bool) -> bool:
@@ -343,7 +360,8 @@ def _autoscale_ceiling() -> int:
     real-time VRAM/RAM headroom, so a burst never overcommits the shared GPU."""
     from . import metrics
     hr = metrics.headroom()
-    return max(current_baseline(), min(autoscale_max(), hr.get("max_safe", current_concurrency())))
+    ceiling = max(current_baseline(), min(autoscale_max(), hr.get("max_safe", current_concurrency())))
+    return min(ceiling, _hard_ceiling())      # the V2 hard ceiling caps the autoscaler too
 
 
 def _autoscaler_loop():
@@ -398,6 +416,11 @@ def start():
         if _started:
             return
         _started = True
+    # FAIL CLOSED before any worker claims a job: an invalid/conflicting pipeline config raises here
+    # (explicit startup error) rather than silently running V1.
+    ver, enabled = config.resolved_pipeline()
+    print(f"[jobs] pipeline config: version={ver} v2_enabled={enabled} "
+          f"worker_ceiling={_hard_ceiling()}", flush=True)
     from .config import AUTOSCALE_ENABLED_DEFAULT
     persisted = None
     try:

@@ -106,7 +106,11 @@ WORKER_VRAM_MB = int(os.getenv("WORKER_VRAM_MB", "2200"))      # est. VRAM per c
 WORKER_RAM_GB = float(os.getenv("WORKER_RAM_GB", "1.5"))       # est. system RAM per concurrent job
 VRAM_RESERVE_MB = int(os.getenv("VRAM_RESERVE_MB", "3000"))    # keep free for prod + headroom
 RAM_RESERVE_GB = float(os.getenv("RAM_RESERVE_GB", "2"))       # keep free for the OS + prod
-MAX_WORKER_CONCURRENCY = int(os.getenv("MAX_WORKER_CONCURRENCY", "12"))  # absolute hard cap
+MAX_WORKER_CONCURRENCY = int(os.getenv("MAX_WORKER_CONCURRENCY", "12"))  # absolute hard cap (V1)
+# V2-ONLY hard worker ceiling. V2 degrades/loses text above a low concurrency, so while V2 is active NO
+# path (startup baseline, DB-persisted settings, manual resize, autoscaler) may exceed this. Default 1
+# (conservative) until the Box establishes the safe value; env-tunable. V1 is unaffected.
+V2_WORKER_CEILING = int(os.getenv("V2_WORKER_CONCURRENCY", "1"))
 
 # Autoscaling: when a backlog of recordings builds, temporarily raise the live worker count above
 # the admin-set resting baseline toward the backlog size — bounded by AUTOSCALE_MAX and the
@@ -148,6 +152,32 @@ GEMINI_DAILY_BUDGET = int(os.getenv("GEMINI_DAILY_BUDGET", "400"))
 #   v2 = diarize-first + LID + ASR router + translation router (backend/engines/*)
 ASR_PIPELINE_VERSION = os.getenv("ASR_PIPELINE_VERSION", "v1").strip().lower()
 ASR_V2_ENABLED = os.getenv("ASR_V2_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+_BOOL_TRUE = {"1", "true", "yes", "on"}
+_BOOL_FALSE = {"0", "false", "no", "off", ""}
+
+
+class PipelineConfigError(RuntimeError):
+    """Invalid/mismatched ASR pipeline configuration — fail CLOSED (never silently run V1)."""
+
+
+def resolved_pipeline() -> tuple[str, bool]:
+    """Validate ASR_PIPELINE_VERSION + ASR_V2_ENABLED from the environment and return (version,
+    enabled). FAILS CLOSED: an unknown version, a malformed boolean, or a conflicting combination
+    raises PipelineConfigError instead of silently selecting V1 (which could invoke Gemini). The only
+    valid combinations are ('v1', False) and ('v2', True)."""
+    ver = os.getenv("ASR_PIPELINE_VERSION", "v1").strip().lower()
+    raw_en = os.getenv("ASR_V2_ENABLED", "false").strip().lower()
+    if ver not in {"v1", "v2"}:
+        raise PipelineConfigError(f"ASR_PIPELINE_VERSION={ver!r} is invalid — must be 'v1' or 'v2'.")
+    if raw_en not in (_BOOL_TRUE | _BOOL_FALSE):
+        raise PipelineConfigError(f"ASR_V2_ENABLED={raw_en!r} is not a valid boolean.")
+    enabled = raw_en in _BOOL_TRUE
+    if (ver == "v2") != enabled:
+        raise PipelineConfigError(
+            f"conflicting pipeline flags: ASR_PIPELINE_VERSION={ver!r}, ASR_V2_ENABLED={enabled} — "
+            "use ('v1', false) for V1 or ('v2', true) for V2.")
+    return ver, enabled
 # Shadow mode: run V2 alongside V1 for comparison WITHOUT replacing the V1 result or
 # firing duplicate customer webhooks (spec §40 step 3). Off by default.
 ASR_SHADOW_MODE = os.getenv("ASR_SHADOW_MODE", "false").strip().lower() in {"1", "true", "yes", "on"}

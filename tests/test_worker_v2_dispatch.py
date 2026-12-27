@@ -36,8 +36,7 @@ _CLAIM = {"id": "j1", "source": "http://rec.invalid/a.wav", "local_path": None,
 
 
 def test_worker_dispatches_to_v2_when_flags_on():
-    with mock.patch.object(jobs.config, "ASR_V2_ENABLED", True), \
-         mock.patch.object(jobs.config, "ASR_PIPELINE_VERSION", "v2"), \
+    with mock.patch.dict(os.environ, {"ASR_PIPELINE_VERSION": "v2", "ASR_V2_ENABLED": "true"}), \
          mock.patch("backend.pipeline.runner_v2.transcribe_only_v2",
                     return_value={"params": {}, "pipeline_version": "v2"}) as v2, \
          mock.patch("backend.pipeline.runner.transcribe_only") as v1, \
@@ -52,8 +51,7 @@ def test_worker_dispatches_to_v2_when_flags_on():
 
 
 def test_worker_uses_v1_when_flags_off():
-    with mock.patch.object(jobs.config, "ASR_V2_ENABLED", False), \
-         mock.patch.object(jobs.config, "ASR_PIPELINE_VERSION", "v1"), \
+    with mock.patch.dict(os.environ, {"ASR_PIPELINE_VERSION": "v1", "ASR_V2_ENABLED": "false"}), \
          mock.patch("backend.pipeline.runner_v2.transcribe_only_v2") as v2, \
          mock.patch("backend.pipeline.runner.transcribe_only", return_value={"params": {}}) as v1, \
          mock.patch.object(jobs.db, "set_recording"), \
@@ -67,8 +65,7 @@ def test_worker_uses_v1_when_flags_off():
 
 
 def test_v2_failure_is_visible_error_not_v1_fallback():
-    with mock.patch.object(jobs.config, "ASR_V2_ENABLED", True), \
-         mock.patch.object(jobs.config, "ASR_PIPELINE_VERSION", "v2"), \
+    with mock.patch.dict(os.environ, {"ASR_PIPELINE_VERSION": "v2", "ASR_V2_ENABLED": "true"}), \
          mock.patch("backend.pipeline.runner_v2.transcribe_only_v2", side_effect=RuntimeError("boom")), \
          mock.patch("backend.pipeline.runner.transcribe_only") as v1, \
          mock.patch.object(jobs.db, "set_recording") as setrec, \
