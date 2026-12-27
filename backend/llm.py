@@ -1,10 +1,15 @@
 """Thin Ollama client — chat + JSON-enforced chat, used by the Phase 2 stages."""
 import json
+import os
 
 from . import settings
 
-# Give the model enough context for a typical call transcript.
-_OPTIONS = {"temperature": 0.2, "num_ctx": 8192}
+# BOUNDED output + request timeout: summary/scorecard generation was unbounded (no num_predict, no
+# timeout), so a looping/slow model could run indefinitely and pin the GPU (Box-reported). num_predict
+# caps the output; a per-request timeout bounds a hung call. Both configurable.
+_NUM_PREDICT = int(os.getenv("OLLAMA_MAX_OUTPUT_TOKENS", "2000"))
+_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "120"))
+_OPTIONS = {"temperature": 0.2, "num_ctx": 8192, "num_predict": _NUM_PREDICT}
 
 
 def chat(prompt: str, system: str | None = None, model: str | None = None,
@@ -14,7 +19,10 @@ def chat(prompt: str, system: str | None = None, model: str | None = None,
     if system:
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": prompt})
-    resp = ollama.chat(
+    # a Client with a timeout (default host, same as before) bounds a hung request; the module-level
+    # ollama.chat had no timeout.
+    client = ollama.Client(timeout=_TIMEOUT)
+    resp = client.chat(
         model=model or settings.ollama_model(),
         messages=messages,
         options={**_OPTIONS, **(options or {})},
