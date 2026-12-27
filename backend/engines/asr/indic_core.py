@@ -143,10 +143,35 @@ class _IndicTranscribeEngine(BaseASREngine):
         self._loaded = False
 
 
+_CORE_REPO = "bodhan-ai/indic-transcribe-core"
+_CORE_REV = "e083ab7dfeeddcb5c0b4a2d7df53f53e7b0f1537"
+
+
+def assert_primary_ready(full: bool = False) -> bool:
+    """Validate that the PRIMARY Indic engine (Core) is usable, BEFORE V2 claims production jobs.
+    Resolves the local snapshot + imports the custom package (cheap, offline → catches missing/invalid/
+    corrupted models); with full=True also loads the weights (catches initialization failures). Raises
+    on any problem so the caller can REFUSE V2 activation rather than silently degrade Malayalam to
+    Whisper. Does not download (runtime path uses the cache)."""
+    import sys as _sys
+    eng = _IndicTranscribeEngine("indic_core", _CORE_REPO, supports_modes=False,
+                                 default_revision=_CORE_REV)
+    model_dir = eng._resolve_snapshot()                       # missing/invalid/offline → RuntimeError
+    _sys.path.insert(0, model_dir)
+    try:
+        from indic_transcribe import IndicTranscribe          # noqa: F401
+        from long_form import transcribe_long, identify_long  # noqa: F401
+    except Exception as e:
+        raise RuntimeError(f"indic_core: snapshot at {model_dir} is missing/invalid the custom package "
+                           f"({type(e).__name__}: {e}) — reprovision.")
+    if full:
+        eng.load()                                            # full weights → catches init failures
+    return True
+
+
 # Pinned to the revisions validated on the box (2026-12-23); override via {NAME}_REVISION.
 register("indic_core", lambda: _IndicTranscribeEngine(
-    "indic_core", "bodhan-ai/indic-transcribe-core", supports_modes=False,
-    default_revision="e083ab7dfeeddcb5c0b4a2d7df53f53e7b0f1537"))
+    "indic_core", _CORE_REPO, supports_modes=False, default_revision=_CORE_REV))
 register("indic_flex", lambda: _IndicTranscribeEngine(
     "indic_flex", "bodhan-ai/indic-transcribe-flex", supports_modes=True,
     default_revision="ecba9bac9013c0340fe814b336897ee51ed80be9"))

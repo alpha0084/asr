@@ -91,6 +91,19 @@ def _slice(waveform, start_s, end_s):
 MAX_ASR_ATTEMPTS = int(os.getenv("V2_MAX_ASR_ATTEMPTS", "2"))
 
 
+def _fallback_warning(primary, chosen, attempts):
+    """If a chunk was transcribed by a NON-primary engine (e.g. Indic→Whisper), surface WHY as a
+    warning so the degradation is never silent. Returns None when the primary was used."""
+    if not chosen or chosen == primary:
+        return None
+    reason = "unknown"
+    for a in attempts:                      # the primary's recorded status = why it didn't win
+        if a.get("engine") == primary:
+            reason = a.get("status") or a.get("retry_reason") or "unknown"
+            break
+    return f"fallback_from_primary:{primary}->{chosen}:{reason}"
+
+
 def _engine_language(seg_lang):
     """The language value handed to an ASR engine. 'unknown'/None → None (automatic detection);
     any confident code (incl. Indic ml/hi/ta/...) passes through so Indic Core routing is preserved.
@@ -155,10 +168,16 @@ def _transcribe_chunk(chunk_audio, seg_lang, duration_s):
             best = (res, name, v)
         if v.status == "ok":
             res.warnings = list(res.warnings or []) + list(v.warnings)
+            fw = _fallback_warning(candidates[0] if candidates else None, name, attempts)
+            if fw:                               # non-primary engine used → expose the degradation
+                res.warnings.append(fw)
             return res, name, attempts
     if best is not None:                         # nothing passed clean -> keep the first result,
         res0, name0, v0 = best                   # and SURFACE the validator warnings on the turn so a
         res0.warnings = list(res0.warnings or []) + list(v0.warnings)   # flagged (e.g. implausible_script)
+        fw = _fallback_warning(candidates[0] if candidates else None, name0, attempts)
+        if fw:
+            res0.warnings.append(fw)
         return res0, name0, attempts             # transcript is never silently authoritative
     return None, None, attempts
 

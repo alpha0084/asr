@@ -420,6 +420,16 @@ def start():
     # (explicit startup error) rather than silently running V1.
     ver, enabled = config.resolved_pipeline()
     config.require_v2_preservation()   # V2 active ⇒ durable ingestion ON (preservation can't be disabled)
+    if enabled and config.V2_REQUIRE_PRIMARY:
+        # V2 must NOT activate if the primary Indic engine (Core) is missing/invalid/unusable — else it
+        # would silently transcribe Malayalam with Whisper. Fail CLOSED before any worker claims a job.
+        from .engines.asr import indic_core as _ic
+        try:
+            _ic.assert_primary_ready(full=config.V2_PRIMARY_FULL_READINESS)
+        except Exception as e:
+            raise config.PipelineConfigError(
+                f"V2 primary engine (Indic Core) not ready: {e} — refusing to activate V2 "
+                "(would silently degrade Malayalam to Whisper). Provision/repair the model first.")
     print(f"[jobs] pipeline config: version={ver} v2_enabled={enabled} "
           f"durable_ingest={config.V2_DURABLE_INGEST} worker_ceiling={_hard_ceiling()}", flush=True)
     from .config import AUTOSCALE_ENABLED_DEFAULT

@@ -111,6 +111,11 @@ MAX_WORKER_CONCURRENCY = int(os.getenv("MAX_WORKER_CONCURRENCY", "12"))  # absol
 # path (startup baseline, DB-persisted settings, manual resize, autoscaler) may exceed this. Default 1
 # (conservative) until the Box establishes the safe value; env-tunable. V1 is unaffected.
 V2_WORKER_CEILING = int(os.getenv("V2_WORKER_CONCURRENCY", "1"))
+# V2 must not activate if the PRIMARY Indic engine (Core) isn't ready (missing/invalid/unusable model) —
+# otherwise it would silently transcribe Malayalam with Whisper. Default: require readiness; set
+# V2_PRIMARY_FULL_READINESS=1 to also load the weights at startup (catches init failures up front).
+V2_REQUIRE_PRIMARY = os.getenv("V2_REQUIRE_PRIMARY", "true").strip().lower() in {"1", "true", "yes", "on"}
+V2_PRIMARY_FULL_READINESS = os.getenv("V2_PRIMARY_FULL_READINESS", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 # Autoscaling: when a backlog of recordings builds, temporarily raise the live worker count above
 # the admin-set resting baseline toward the backlog size — bounded by AUTOSCALE_MAX and the
