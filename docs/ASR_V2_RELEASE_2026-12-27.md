@@ -48,7 +48,7 @@ python -m pytest -q tests/ --ignore=tests/test_maintenance_integration.py      #
 ```
 C="-f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml"
 # build the prod V2 image + dedicated ollama-v2; durable ingestion ON, V2 ASR OFF (V1 still transcribing):
-V2_DURABLE_INGEST=true V2_SYNC_ACQUIRE_AT_ACCEPT=true ASR_PIPELINE_VERSION=v1 ASR_V2_ENABLED=false \
+V2_DURABLE_INGEST=true V2_SYNC_ACQUIRE_AT_ACCEPT=false ASR_PIPELINE_VERSION=v1 ASR_V2_ENABLED=false \
   docker compose $C up -d --build app ollama-v2
 docker compose $C exec ollama-v2 ollama pull qwen2.5:7b        # dedicated V2 model
 docker compose $C logs --since=2m app | grep -E 'ingestion pool started|worker pool started'
@@ -58,7 +58,7 @@ Verify **G1** now (durable acquisition on real/queued recordings) and that V1 st
 ## Deploy step 2 — activate V2 (only after G1–G7 pass)
 ```
 # flip V2 on (durable-ingest stays ON):
-ASR_PIPELINE_VERSION=v2 ASR_V2_ENABLED=true V2_DURABLE_INGEST=true V2_SYNC_ACQUIRE_AT_ACCEPT=true \
+ASR_PIPELINE_VERSION=v2 ASR_V2_ENABLED=true V2_DURABLE_INGEST=true V2_SYNC_ACQUIRE_AT_ACCEPT=false \
   docker compose $C up -d app
 # verify on a few real/queued recordings:
 #   native + English transcript, speaker roles present, Indic Core used for ml,
