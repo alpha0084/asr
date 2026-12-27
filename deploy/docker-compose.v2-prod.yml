@@ -48,6 +48,11 @@ services:
       # ASYNCHRONOUS durable acquisition is the production default (sync-at-accept OFF): the dedicated
       # ingestion pool captures audio off the request path, so acceptance never blocks on the provider.
       V2_SYNC_ACQUIRE_AT_ACCEPT: "${V2_SYNC_ACQUIRE_AT_ACCEPT:-false}"
+      # FULL primary readiness: load + initialise Indic Core WEIGHTS at startup, so missing/corrupted
+      # weights prevent V2 activation (not just a missing snapshot/package). Workers never claim jobs
+      # with an unusable primary that would silently fall back to Whisper for Malayalam.
+      V2_REQUIRE_PRIMARY: "${V2_REQUIRE_PRIMARY:-true}"
+      V2_PRIMARY_FULL_READINESS: "${V2_PRIMARY_FULL_READINESS:-true}"
       # V2_GPU_FAIL_OPEN intentionally unset → GPU admission stays fail-closed.
 
 volumes:
