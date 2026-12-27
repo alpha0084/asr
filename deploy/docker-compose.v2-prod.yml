@@ -42,8 +42,10 @@ services:
       # --- activation flags, default-OFF; set in the environment to activate (see header) ---
       ASR_PIPELINE_VERSION: "${ASR_PIPELINE_VERSION:-v1}"
       ASR_V2_ENABLED: "${ASR_V2_ENABLED:-false}"
-      V2_DURABLE_INGEST: "${V2_DURABLE_INGEST:-false}"
-      V2_SYNC_ACQUIRE_AT_ACCEPT: "${V2_SYNC_ACQUIRE_AT_ACCEPT:-false}"
+      # preservation ON by default in the V2 image — the startup guard (require_v2_preservation) also
+      # REFUSES to run V2 with this off, so activation can never silently disable recording preservation.
+      V2_DURABLE_INGEST: "${V2_DURABLE_INGEST:-true}"
+      V2_SYNC_ACQUIRE_AT_ACCEPT: "${V2_SYNC_ACQUIRE_AT_ACCEPT:-true}"
       # V2_GPU_FAIL_OPEN intentionally unset → GPU admission stays fail-closed.
 
 volumes:

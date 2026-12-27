@@ -419,8 +419,9 @@ def start():
     # FAIL CLOSED before any worker claims a job: an invalid/conflicting pipeline config raises here
     # (explicit startup error) rather than silently running V1.
     ver, enabled = config.resolved_pipeline()
+    config.require_v2_preservation()   # V2 active ⇒ durable ingestion ON (preservation can't be disabled)
     print(f"[jobs] pipeline config: version={ver} v2_enabled={enabled} "
-          f"worker_ceiling={_hard_ceiling()}", flush=True)
+          f"durable_ingest={config.V2_DURABLE_INGEST} worker_ceiling={_hard_ceiling()}", flush=True)
     from .config import AUTOSCALE_ENABLED_DEFAULT
     persisted = None
     try:

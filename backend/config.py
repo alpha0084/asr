@@ -178,6 +178,18 @@ def resolved_pipeline() -> tuple[str, bool]:
             f"conflicting pipeline flags: ASR_PIPELINE_VERSION={ver!r}, ASR_V2_ENABLED={enabled} — "
             "use ('v1', false) for V1 or ('v2', true) for V2.")
     return ver, enabled
+
+
+def require_v2_preservation() -> None:
+    """Recording preservation CANNOT be disabled while V2 is active: V2 gates transcription on
+    durable-acquired audio, so running V2 with V2_DURABLE_INGEST off would risk losing accepted
+    recordings. Raises PipelineConfigError (fail-closed at startup) if V2 is active without it. V1 is
+    unaffected; rollback to V1 keeps V2_DURABLE_INGEST on so previously-saved recordings stay usable."""
+    _, enabled = resolved_pipeline()
+    if enabled and not V2_DURABLE_INGEST:
+        raise PipelineConfigError(
+            "V2 is active but V2_DURABLE_INGEST is off — recording preservation cannot be disabled "
+            "while V2 runs. Set V2_DURABLE_INGEST=true.")
 # Shadow mode: run V2 alongside V1 for comparison WITHOUT replacing the V1 result or
 # firing duplicate customer webhooks (spec §40 step 3). Off by default.
 ASR_SHADOW_MODE = os.getenv("ASR_SHADOW_MODE", "false").strip().lower() in {"1", "true", "yes", "on"}
