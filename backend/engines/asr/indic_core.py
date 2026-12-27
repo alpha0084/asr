@@ -38,24 +38,45 @@ class _IndicTranscribeEngine(BaseASREngine):
         self._identify_long = None
         self._revision = None
 
-    def load(self) -> None:
+    def _resolve_snapshot(self) -> str:
+        """Return the local model-snapshot dir. RUNTIME loads from the cache WITHOUT network (so a
+        cached model starts fine offline — the reported bug was a network call failing despite a valid
+        cache). Only PROVISIONING (cache miss, network allowed) downloads. A missing local snapshot
+        while offline, or no token to download, is an EXPLICIT error — never a silent degrade of the
+        primary Malayalam path."""
+        from huggingface_hub import snapshot_download
+        self._revision = os.getenv(f"{self.name.upper()}_REVISION", "").strip() or self._default_revision
+        ignore = None if os.getenv(f"{self.name.upper()}_DOWNLOAD_NEMO", "").strip() in {"1", "true"} else ["*.nemo"]
+        # 1) runtime: try the local cache only (no network, no token needed)
+        try:
+            return snapshot_download(self._repo, revision=self._revision,
+                                     ignore_patterns=ignore, local_files_only=True)
+        except Exception:
+            pass
+        # 2) provisioning: not cached → download, unless offline is forced
+        offline = (os.getenv("HF_HUB_OFFLINE", "").strip() in {"1", "true"}
+                   or os.getenv(f"{self.name.upper()}_OFFLINE", "").strip() in {"1", "true"})
+        if offline:
+            raise RuntimeError(
+                f"{self.name}: no local snapshot for {self._repo}@{self._revision} and offline mode is "
+                "set — provision the model (HF_TOKEN + network) before running offline.")
         token = os.getenv("HF_TOKEN", "").strip()
         if not token:
-            raise RuntimeError(f"{self.name}: HF_TOKEN not set (gated repo {self._repo})")
-        from huggingface_hub import HfApi, snapshot_download
-        # Validate gated access first — a clean, cheap 401/403 here beats a half-finished
-        # multi-GB download. Pin the verified revision (spec §5); env overrides the default.
-        self._revision = os.getenv(f"{self.name.upper()}_REVISION", "").strip() or self._default_revision
-        HfApi(token=token).model_info(self._repo, revision=self._revision)
-        # Skip the ~5 GB .nemo copy: the HF/custom-package path (IndicTranscribe + long_form)
-        # uses the safetensors weights, not the NeMo toolkit variant (we don't call load_nemo).
-        # Halves the download; override via {NAME}_DOWNLOAD_NEMO=1 if a NeMo path is ever needed.
-        ignore = None if os.getenv(f"{self.name.upper()}_DOWNLOAD_NEMO", "").strip() in {"1", "true"} else ["*.nemo"]
-        model_dir = snapshot_download(self._repo, token=token, revision=self._revision,
-                                      ignore_patterns=ignore)
+            raise RuntimeError(f"{self.name}: model not cached and HF_TOKEN not set — cannot provision "
+                               f"gated repo {self._repo}.")
+        from huggingface_hub import HfApi
+        HfApi(token=token).model_info(self._repo, revision=self._revision)   # access check before a multi-GB pull
+        return snapshot_download(self._repo, token=token, revision=self._revision, ignore_patterns=ignore)
+
+    def load(self) -> None:
+        model_dir = self._resolve_snapshot()
         sys.path.insert(0, model_dir)
-        from indic_transcribe import IndicTranscribe       # custom package in the snapshot
-        from long_form import transcribe_long, identify_long
+        try:
+            from indic_transcribe import IndicTranscribe   # custom package shipped inside the snapshot
+            from long_form import transcribe_long, identify_long
+        except Exception as e:
+            raise RuntimeError(f"{self.name}: local snapshot at {model_dir} is missing/invalid "
+                               f"({type(e).__name__}: {e}) — reprovision it; not degrading silently.")
         self._asr = IndicTranscribe.from_pretrained(model_dir)
         self._transcribe_long = transcribe_long
         self._identify_long = identify_long
