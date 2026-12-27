@@ -1,6 +1,6 @@
 # ASR_V2_RELEASE — production cutover runbook (night of 2026-12-27)
 
-**Release candidate commit: `514532c`** (feat/asr-v2, synced; 96/96 CPU tests; Gemini absent; V1 output
+**Release candidate commit: `c9f0521`** (feat/asr-v2, synced; 96/96 CPU tests; Gemini absent; V1 output
 byte-identical when V2 flags off). Includes the production-integration work: worker wired to
 runner_v2 (P0.1), production V2 image `deploy/Dockerfile.v2-prod` + override `deploy/docker-compose.v2-prod.yml`
 (P0.2), bounded summary/scorecard LLM (P0.5), lifecycle/persistence/rollback coverage (P0.3/P0.4).
