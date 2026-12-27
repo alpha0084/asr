@@ -1,0 +1,16 @@
+# Production-capable ASR V2 image deps = the V2 ENGINE stack (requirements-v2.txt: torch-free, the
+# CUDA base provides torch) PLUS the API server / DB driver / queue-worker / admin layer, so ONE
+# image serves the public API, runs the durable-acquisition + transcription workers, and runs the V2
+# engines (Indic Core / Whisper / SpeechBrain LID / pyannote) + Qwen-via-ollama translation/summaries.
+#
+# Indic-Transcribe Core ships INSIDE the gated HF model snapshot (indic_transcribe + long_form,
+# snapshot_download at runtime, cached on the appdata volume) — NOT pip-installed here. IndicTrans2 is
+# NOT included (translation is Qwen via the Ollama client), so there is no transformers 4-vs-5 conflict.
+-r requirements-v2.txt
+
+# --- API server + uploads + DB driver + admin container stats ---
+fastapi
+uvicorn[standard]
+python-multipart
+psycopg[binary]
+docker

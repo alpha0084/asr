@@ -1,0 +1,50 @@
+# Production V2 OVERRIDE — merge onto the base stack so the existing pgdata/appdata (and thus the
+# queue backlog + model caches) carry over unchanged:
+#
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d --build app ollama-v2
+#
+# It rebuilds `app` from the production V2 image (API + worker + V2 engines + durable acquisition),
+# adds a DEDICATED ollama-v2 (so V2 never touches production Ollama), and routes translation/summaries/
+# analytics to it. Activation stays DEFAULT-OFF: V2 only runs when ASR_V2_ENABLED=true is set in the
+# environment — e.g. step 1 (durable ingest, V2 off):
+#   V2_DURABLE_INGEST=true ASR_V2_ENABLED=false docker compose -f ... -f ... up -d app ollama-v2
+# step 2 (activate, after gates pass):
+#   ASR_PIPELINE_VERSION=v2 ASR_V2_ENABLED=true V2_DURABLE_INGEST=true V2_SYNC_ACQUIRE_AT_ACCEPT=true \
+#     docker compose -f ... -f ... up -d app
+# Rollback: ASR_V2_ENABLED=false ASR_PIPELINE_VERSION=v1 docker compose -f ... -f ... up -d app
+
+services:
+  ollama-v2:
+    image: ollama/ollama:latest
+    environment:
+      OLLAMA_KEEP_ALIVE: 10m          # keep Qwen resident → the resident-aware GPU admission uses the small estimate
+    volumes:
+      - ollama_v2:/root/.ollama       # dedicated model store, separate from production Ollama
+    networks: [asr]
+    restart: unless-stopped
+    gpus: all
+
+  app:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.v2-prod     # API + worker + V2 engines + durable acquisition
+    image: asr-app-v2:latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ollama-v2:
+        condition: service_started
+    environment:
+      DATABASE_URL: "host=postgres port=5432 dbname=asr user=asr_admin"
+      OLLAMA_HOST: "ollama-v2:11434"            # dedicated — NOT production Ollama
+      OLLAMA_MODEL: "qwen2.5:7b"
+      ASR_BACKEND: "cuda"
+      # --- activation flags, default-OFF; set in the environment to activate (see header) ---
+      ASR_PIPELINE_VERSION: "${ASR_PIPELINE_VERSION:-v1}"
+      ASR_V2_ENABLED: "${ASR_V2_ENABLED:-false}"
+      V2_DURABLE_INGEST: "${V2_DURABLE_INGEST:-false}"
+      V2_SYNC_ACQUIRE_AT_ACCEPT: "${V2_SYNC_ACQUIRE_AT_ACCEPT:-false}"
+      # V2_GPU_FAIL_OPEN intentionally unset → GPU admission stays fail-closed.
+
+volumes:
+  ollama_v2:        # dedicated V2 LLM store (translation/summaries/analytics), isolated from prod Ollama

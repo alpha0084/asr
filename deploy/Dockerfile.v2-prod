@@ -1,0 +1,47 @@
+# PRODUCTION-capable ASR V2 image: the API server + Postgres driver + queue worker + durable
+# recording acquisition + V2 engines (Indic Core / Whisper / SpeechBrain LID / pyannote) + existing
+# postprocessing — in ONE runnable image. Fixes the gap where the V2 image had no API/DB and the V1
+# image had no V2 engines. Build from repo root: `docker build -f deploy/Dockerfile.v2-prod .`
+#
+# Base = the CUDA PyTorch image the box confirmed for the V2 engines (torch 2.8.0 / cu128, pyannote 4
+# needs torch>=2.8). Do NOT pip torch. Serves the API AND runs the worker (uvicorn startup →
+# jobs.start() launches the transcription + ingestion pools).
+ARG BASE=pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime
+FROM ${BASE}
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg curl ca-certificates git \
+    && rm -rf /var/lib/apt/lists/*
+
+# non-root runtime user; uid matches the V1 image so the shared appdata/pgdata volumes stay owned
+RUN useradd -m -u 10001 -s /bin/bash asr
+WORKDIR /app
+
+# Deps first for layer caching (the heavy engine layer rarely changes; code changes stay cheap).
+COPY requirements-v2.txt requirements-v2-prod.txt ./
+RUN pip install --no-cache-dir -U pip setuptools wheel \
+    && pip install --no-cache-dir -r requirements-v2-prod.txt
+
+# App code (API + worker + V2 engines + postprocessing) and the admin frontend.
+COPY backend ./backend
+COPY frontend ./frontend
+COPY deploy/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh \
+    && mkdir -p /app/data/hf /app/data/cache /app/data/_downloads /app/data/tmp /app/data/recordings \
+    && chown -R asr:asr /app
+
+USER asr
+# HF cache on the mounted volume so the gated Indic-Core snapshot persists across rebuilds.
+# CTranslate2 (faster-whisper) dlopens libcublas/libcudnn by bare name from torch's nvidia wheels;
+# the pytorch base is conda py3.11, so point LD_LIBRARY_PATH there (mirrors Dockerfile.v2).
+ENV HF_HOME=/app/data/hf \
+    XDG_CACHE_HOME=/app/data/cache \
+    HF_HUB_DISABLE_XET=1 \
+    PYTHONUNBUFFERED=1 \
+    ASR_BACKEND=cuda \
+    LD_LIBRARY_PATH=/opt/conda/lib/python3.11/site-packages/nvidia/cublas/lib:/opt/conda/lib/python3.11/site-packages/nvidia/cudnn/lib:/opt/conda/lib
+# V2 activation flags (ASR_PIPELINE_VERSION/ASR_V2_ENABLED/V2_DURABLE_INGEST) are intentionally NOT
+# baked here — they are set at deploy time (compose env) so the image stays default-off until the
+# release gates pass. OLLAMA_HOST must point at the dedicated ollama-v2 (NOT production Ollama).
+EXPOSE 5530
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
