@@ -31,6 +31,29 @@ ESTIMATOR_FALLBACK_MB = int(os.getenv("V2_GPU_ESTIMATOR_FALLBACK_MB", "5600"))
 _POLL_S = 2.0
 _lock = threading.RLock()
 
+# Optional reclaim hook (model_manager registers it) invoked when admission is short on VRAM: it evicts
+# idle, UNPINNED V2 engines + releases the allocator cache, then returns MB freed. Lets admission recover
+# memory held by an idle model BEFORE giving up — and, since we hold the only GPU slot, lets us refuse
+# PROMPTLY (no 120s wait) when reclaim can free nothing more (P0.14 Priority 2 / #4). Never evicts pinned
+# (Core), active, or production V1 models.
+_reclaimer = None
+
+
+def register_reclaimer(fn) -> None:
+    """fn(label:str) -> freed_mb. Registered once by model_manager; keeps gpu_scheduler import-cycle free."""
+    global _reclaimer
+    _reclaimer = fn
+
+
+def _safe_reclaim(label: str) -> float:
+    if _reclaimer is None:
+        return 0.0
+    try:
+        return float(_reclaimer(label) or 0.0)
+    except Exception as e:
+        log.warning("gpu_slot[%s]: reclaim hook failed (%s)", label, e)
+        return 0.0
+
 
 def _resolve_est(est_vram_mb):
     """Resolve an estimate to (mb, reason). `est_vram_mb` may be a number OR a callable that returns
@@ -137,6 +160,7 @@ def gpu_slot(est_vram_mb=0, label: str = "", fail_open: bool | None = None):
         est, reason = _resolve_est(est_vram_mb)       # resolved AFTER acquiring the lock
         if est:
             deadline = time.time() + MAX_WAIT_S        # fixed deadline — estimator cost can't extend it
+            tried_reclaim = False
             while True:
                 need = est + GPU_RESERVE_MB
                 free = free_vram_mb()
@@ -148,6 +172,27 @@ def gpu_slot(est_vram_mb=0, label: str = "", fail_open: bool | None = None):
                         f"gpu_slot[{label}]: cannot verify VRAM (nvidia-smi unavailable) — rejected")
                 if free >= need:
                     break
+                # Short on VRAM: FIRST try to reclaim idle, unpinned V2 engines + the allocator cache
+                # (the stall was admission waiting for memory that only frees once the idle model is
+                # evicted). Recheck immediately if that freed anything.
+                if _reclaimer is not None and not tried_reclaim:
+                    tried_reclaim = True
+                    freed = _safe_reclaim(label)
+                    est, reason = _resolve_est(est_vram_mb)   # refresh (model may now be the only resident)
+                    if freed > 0:
+                        log.info("gpu_slot[%s]: reclaimed ~%dMB from idle engines — rechecking", label, int(freed))
+                        continue
+                    # We hold the ONLY GPU slot, so no other V2 work will release memory, and reclaim
+                    # freed nothing more. The shortfall is structural (pinned Core / external V1). Refuse
+                    # PROMPTLY instead of blocking the worker for the full deadline (P0.14 Priority 2 / #5).
+                    if fo:
+                        log.warning("gpu_slot[%s]: low VRAM (free=%s need=%s) reclaim exhausted — "
+                                    "proceeding (FAIL_OPEN)", label, free, need)
+                        break
+                    raise GpuAdmissionError(
+                        f"gpu_slot[{label}]: insufficient VRAM (free={free}MB need={need}MB est={est}MB "
+                        f"reason={reason}); reclaim freed nothing — rejected promptly (no idle V2 memory "
+                        f"to free; held by pinned/V1)")
                 if time.time() > deadline:
                     if fo:
                         log.warning("gpu_slot[%s]: low VRAM (free=%s need=%s est=%s:%s) — proceeding "

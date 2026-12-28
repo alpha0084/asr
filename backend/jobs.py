@@ -49,6 +49,13 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _retry_at(attempts: int):
+    """Future timestamp for a bounded transient requeue: base×attempts, capped — spaces retries so a
+    short outage doesn't exhaust the budget and the oldest failure can't continuously re-claim a worker."""
+    wait = min(config.V2_RETRY_BACKOFF_MAX_S, config.V2_RETRY_BACKOFF_BASE_S * max(1, attempts))
+    return datetime.now(timezone.utc) + timedelta(seconds=wait)
+
+
 def _use_v2() -> bool:
     """True iff the VALIDATED pipeline config selects V2. config.resolved_pipeline() fails CLOSED on an
     invalid/mismatched/conflicting config (raising PipelineConfigError) rather than silently running V1
@@ -682,6 +689,7 @@ def _run_transcribe(claim):
             if attempts < maxa:
                 p2 = dict(p); p2["_admission_attempts"] = attempts
                 db.set_recording(jid, status="queued", stage="Queued (GPU busy)", request_params=p2,
+                                 next_attempt_at=_retry_at(attempts),
                                  error=f"gpu_admission (transient): {e} — requeue {attempts}/{maxa}")
                 _clear_live(jid)
                 log.warning("V2 primary GPU admission deferred for %s — requeue %d/%d", jid, attempts, maxa)
@@ -732,7 +740,7 @@ def _run_transcribe(claim):
             # bounded requeue: keep the native-bearing result visible, no success event emitted.
             p2 = dict(p); p2["_translate_attempts"] = attempts
             db.set_recording(jid, status="queued", stage="Queued (translation retry)",
-                             request_params=p2, result=result,
+                             request_params=p2, result=result, next_attempt_at=_retry_at(attempts),
                              error=f"translation_incomplete: {missing} turn(s) missing English — "
                                    f"retry {attempts}/{maxa}")
             _clear_live(jid)
@@ -749,7 +757,7 @@ def _run_transcribe(claim):
 
     # error=None clears any stale message left by a prior bounded requeue (P0.14 review gap 4) so a
     # successful retry doesn't retain "translation_incomplete …"/"gpu_admission …".
-    db.set_recording(jid, status="done", stage="Done", result=result, error=None)
+    db.set_recording(jid, status="done", stage="Done", result=result, error=None, next_attempt_at=None)
     _clear_live(jid)
     _record_run(jid, "transcribe", result.get("params"), result)
     webhooks.emit(get_job(jid), "transcribed")

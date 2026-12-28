@@ -69,3 +69,52 @@ def unload_all() -> None:
 def resident() -> list[str]:
     with _lock:
         return sorted(_last_used)
+
+
+def release_cache() -> None:
+    """Free the CUDA allocator's cached (unused) blocks back to the driver without evicting any model.
+    Safe to call between stages (e.g. after the batch pre-pass) to hand memory back to admission/V1."""
+    try:
+        import gc
+
+        import torch
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception as e:                               # torch absent (CPU/tests) or no CUDA — no-op
+        log.debug("release_cache no-op: %s", e)
+
+
+def _engine_from_label(label: str) -> str | None:
+    """The engine a gpu_slot is admitting, parsed from its label, so reclaim never evicts it."""
+    if not label:
+        return None
+    if label.startswith("asr:"):
+        return label[4:]
+    if label.startswith("indic_core"):
+        return "indic_core"
+    return None
+
+
+def reclaim_idle(label: str = "") -> float:
+    """gpu_scheduler reclaim hook: evict idle, UNPINNED V2 engines (NEVER pinned Core, NEVER the engine
+    we're admitting, NEVER production V1 — which isn't managed here) and release the allocator cache.
+    Called while the caller HOLDS the GPU lock, so no engine is mid-inference → every resident unpinned
+    engine is genuinely idle. Returns MB freed (best-effort)."""
+    from .gpu_scheduler import free_vram_mb
+    protect = _engine_from_label(label)
+    with _lock:
+        before = free_vram_mb() or 0
+        victims = [n for n in list(_last_used) if n not in PINNED and n != protect]
+        for n in victims:
+            log.info("reclaim: evicting idle unpinned engine %s (admitting %s)", n, protect or label)
+            registry.evict(n)
+            _last_used.pop(n, None)
+        release_cache()
+        after = free_vram_mb() or 0
+    return max(0.0, after - before)
+
+
+# Wire reclaim into the GPU scheduler so admission can free idle engines before giving up (one-time).
+from . import gpu_scheduler as _gpu_scheduler  # noqa: E402
+_gpu_scheduler.register_reclaimer(reclaim_idle)

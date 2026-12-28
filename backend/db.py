@@ -298,6 +298,7 @@ def claim_transcribe() -> dict | None:
             UPDATE recordings SET status='running', stage='Ingesting', updated_at=%s
             WHERE id = (SELECT id FROM recordings WHERE status='queued' AND {_NOT_PAUSED}
                         AND {_AUDIO_READY}
+                        AND (next_attempt_at IS NULL OR next_attempt_at <= now())
                         ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
             RETURNING id, source, local_path, request_params
         """, (_now(),))

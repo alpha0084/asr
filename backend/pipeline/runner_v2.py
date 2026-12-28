@@ -373,6 +373,10 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         except Exception as e:
             log.warning("V2 batch pre-pass failed (%s) — full sequential transcription", e)
             batch_cache = {}
+        # P0.14 Priority 2 (#3): hand the batch's transient allocations back to the allocator before the
+        # per-chunk/translation stages compete for admission.
+        from ..infrastructure import model_manager as _mm
+        _mm.release_cache()
     # P0.13 defect 9: surface the adapter's batch statistics in the result (not just logs) for the
     # throughput/accuracy benchmark. Results within a language group share one stats dict; dedupe by id.
     batch_stats = []

@@ -138,6 +138,11 @@ V2_TRANSLATE_MAX_ATTEMPTS = int(os.getenv("V2_TRANSLATE_MAX_ATTEMPTS", "3"))
 # requeued this many times before becoming an explicit error — prevents an infinite requeue loop while
 # letting it wait for memory to free (never substitutes a secondary engine for the primary).
 V2_ADMISSION_MAX_REQUEUES = int(os.getenv("V2_ADMISSION_MAX_REQUEUES", "10"))
+# Bounded delayed-retry backoff for transient transcribe requeues (translation/admission). Spacing the
+# retries (next_attempt_at) stops a short outage from burning the whole attempt budget in seconds and
+# stops the oldest failing recording from continuously re-claiming the worker (P0.14 gap 3 / Priority 2 #6).
+V2_RETRY_BACKOFF_BASE_S = int(os.getenv("V2_RETRY_BACKOFF_BASE_S", "30"))
+V2_RETRY_BACKOFF_MAX_S = int(os.getenv("V2_RETRY_BACKOFF_MAX_S", "300"))
 
 # Autoscaling: when a backlog of recordings builds, temporarily raise the live worker count above
 # the admin-set resting baseline toward the backlog size — bounded by AUTOSCALE_MAX and the
