@@ -482,6 +482,9 @@ def reset_for_retranscribe(tid: str) -> bool:
             UPDATE recordings SET
               status='queued', stage=NULL, error=NULL, result_json=NULL,
               summary_status=NULL, analytics_status=NULL,
+              -- P0.14 gap 4: a manual retranscribe starts fresh — drop the bounded-retry counters so
+              -- prior transient failures don't instantly exhaust the new run's budget.
+              request_params = request_params - '_translate_attempts' - '_admission_attempts',
               ingest_status = CASE
                   WHEN ingest_status IS NULL     THEN NULL
                   WHEN local_path IS NOT NULL    THEN 'done'
@@ -558,6 +561,10 @@ def set_recording(tid: str, **fields):
     """Patch a recording's columns (pass result=<dict> to store the result blob)."""
     if "result" in fields:
         fields["result_json"] = Json(fields.pop("result"))
+    # jsonb columns need the psycopg Json adapter — a bare dict raises "cannot adapt type 'dict'".
+    # (request_params is written on the bounded translation/admission requeue paths.)
+    if isinstance(fields.get("request_params"), dict):
+        fields["request_params"] = Json(fields["request_params"])
     fields["updated_at"] = _now()
     cols = ", ".join(f"{k}=%s" for k in fields)
     with _conn() as c, c.cursor() as cur:

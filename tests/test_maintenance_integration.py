@@ -416,9 +416,41 @@ def main():
         assert g and g["id"] == rb and g["local_path"] == "/tmp/rb.wav", \
             f"26 durable queued recording re-claimable after restart (no loss): {g}"
 
-        print("maintenance integration tests OK — 26 scenarios "
+        # --- 27 (P0.14 Priority 1): translation/admission requeue is DURABLE on real Postgres. The
+        #     request_params dict must be adapted (a bare dict raised "cannot adapt type 'dict'", leaving
+        #     the row stuck 'running' forever). Verify queued → running → retry(queued) → running → done,
+        #     the counter persists across the requeue, and a stale error clears on success.
+        _cleanup(); db.set_transcription_paused(False)
+        r27, = _mk(1)
+        g1 = db.claim_transcribe()
+        assert g1 and g1["id"] == r27, "27 claim -> running"
+        p2 = dict(g1.get("request_params") or {}); p2["_translate_attempts"] = 1
+        db.set_recording(r27, status="queued", stage="Queued (translation retry)", request_params=p2,
+                         error="translation_incomplete: retry 1/3")          # would crash pre-fix
+        assert db.get_request_params(r27).get("_translate_attempts") == 1, "27 dict adapted + counter persisted"
+        g2 = db.claim_transcribe()
+        assert g2 and g2["id"] == r27, "27 requeued row re-claimable (running again) — not stuck"
+        db.set_recording(r27, status="done", stage="Done", error=None)
+        with db._conn() as c, c.cursor() as cur:
+            cur.execute("SELECT status, error FROM recordings WHERE id=%s", (r27,))
+            status27, error27 = cur.fetchone()
+        assert status27 == "done" and error27 is None, f"27 done + stale error cleared: {status27}/{error27}"
+
+        # --- 28 (P0.14 gap 4): a manual retranscribe resets BOTH bounded-retry counters so a fresh run
+        #     starts with a full budget (not instantly exhausted by prior transient failures).
+        _cleanup(); db.set_transcription_paused(False)
+        r28, = _mk(1)
+        db.merge_request_params(r28, {"_admission_attempts": 2, "_translate_attempts": 1, "language": "ml"})
+        assert db.get_request_params(r28).get("_admission_attempts") == 2, "28 counters set"
+        assert db.reset_for_retranscribe(r28) is True, "28 reset applied"
+        rp28 = db.get_request_params(r28)
+        assert "_admission_attempts" not in rp28 and "_translate_attempts" not in rp28, \
+            f"28 both counters dropped on retranscribe: {rp28}"
+        assert rp28.get("language") == "ml", "28 other request params preserved"
+
+        print("maintenance integration tests OK — 28 scenarios "
               f"(FIFO order {order == [a, b, cjob]}, concurrency {len(jobs)} jobs no-loss/no-dup, "
-              "durable-ingest claim/gate/requeue/resume)")
+              "durable-ingest claim/gate/requeue/resume, requeue dict-adapt + retranscribe reset)")
     finally:
         db.set_transcription_paused(False)
         _cleanup()
