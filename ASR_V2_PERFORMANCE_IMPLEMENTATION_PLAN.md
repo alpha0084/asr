@@ -24,6 +24,22 @@ and legitimate recording playback.
   HMAC** sample over a fixed payload+secret. Every phase must pass it unchanged before acceptance. (Mac
   builds it from `backend/public.py` + `backend/webhooks.py` + `backend/schemas.py` at `85c2dc1`.)
 
+## 0b. Live production baseline — authoritative (V2_LIVE_REPORT_1800.md, 16:22–18:00 IST, `85c2dc1`)
+Real production numbers to anchor W1 and the quality gates (not estimates):
+- **Throughput 15.3x** real-time (14.8x → 15.6x across the two hours); **1 effective worker, ~98% busy**.
+- **Demand ~36% over capacity** (17:00–18:00: 20.95 audio-h in, 15.39 out); **queue 372 calls / 740 min**,
+  oldest 31.5 min; ~48 min to drain if arrivals stopped. → the gap is real; translation+worker levers matter.
+- **Time split (authoritative): Translation 46%, Transcription 35%, Speaker 10%, other 9%** → Phases 3/4/7/8
+  (translation) are the highest-leverage; a worker bump alone won't close 36% (matches the 1.05–1.20x model).
+- **Health:** 686 finished, **0 failed, 0 retries, 0 OOM, 0 duplicates**, 686/686 webhooks first-attempt;
+  lowest free GPU 9.4 GB (brief). Processing p50/p95/p99 = 5.3 / 25.3 / 52.2 s.
+- **Quality baseline for gates:** of 32,533 turns, 1,462 (4.5%) no-text (mostly likely-silence; **18 speech
+  unresolved**); 1,386 turn warnings across 53 calls = language disagreement; 15 recording warnings, all
+  `transcription_ambiguous_empty`; **0 materially incomplete**. → benchmark "turns-with-text / missing-English
+  / role-labels no worse than W1" must hold against THESE counts, and the C1 gate (role-skipped-by-lock = 0)
+  is tested against a run that currently shows 0.
+- **Post-processing starvation confirmed:** 5 scorecards/summaries waiting, oldest since 15:11 → Phase 2 need.
+
 ## 0. Baseline verification (done)
 Repo at `85c2dc1`; all Box findings re-checked against the actual code (anchors below are from this commit). CPU suite green (194). Confirmed: one GPU lock (`gpu_scheduler.py` `gpu_slot`), `V2_WORKER_CONCURRENCY=1` ceiling (`config.py:113`, `jobs.py` `_hard_ceiling`), translation serialized (`ollama_translator.py` per-call client), models shared single-copy (`model_manager.py`).
 
