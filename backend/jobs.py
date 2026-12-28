@@ -674,12 +674,18 @@ def _run_transcribe(claim):
         # Imported lazily so a V1-only deploy never loads the V2 engine stack. A V2 failure is a
         # visible error (no silent fall-through to V1 — never mix pipelines on one recording).
         from .infrastructure.gpu_scheduler import GpuAdmissionError
+        # Allow a bounded GPU-admission retry only while budget remains; on the LAST allowed attempt the
+        # runner stops raising and completes, so the completeness safeguard decides deliver-vs-error
+        # (P0.18 defect 1: don't deliver immediately, but don't loop forever either).
+        _adm_so_far = int(p.get("_admission_attempts") or 0)
+        _allow_adm_retry = _adm_so_far < (config.V2_ADMISSION_MAX_REQUEUES - 1)
         try:
             from .pipeline import runner_v2
             result = runner_v2.transcribe_only_v2(
                 src, language=p.get("language"), speakers=p.get("speakers"),
                 target_language=(p.get("target_language") or "English"),
-                on_stage=on_stage, on_progress=on_progress, work_id=jid)
+                on_stage=on_stage, on_progress=on_progress, work_id=jid,
+                allow_admission_retry=_allow_adm_retry)
         except GpuAdmissionError as e:
             # Transient GPU shortage (e.g. the required primary engine couldn't be admitted). Bounded-
             # requeue and wait for memory to free — NEVER a permanent error and NEVER a secondary-engine

@@ -292,6 +292,29 @@ def test_admission_refusal_raises_for_delayed_retry():
         pass
 
 
+def test_admission_exhausted_completes_and_gates_isolated():
+    # P0.18 defect 1: on the LAST allowed attempt (allow_admission_retry=False) the runner does NOT raise;
+    # the admission chunk becomes unresolved and the completeness safeguard decides. 3 transcribed + 1
+    # admission → isolated → complete=True with warnings; native preserved.
+    with _patched(diar=_diar_n(4),
+                  chunk_fn=_seq([_transcribed(), _transcribed(), _transcribed(), _admission()]),
+                  speech_sec=30.0):
+        res = runner_v2.transcribe_only_v2("/tmp/x.wav", work_id="t", allow_admission_retry=False)
+    assert res["transcription"]["complete"] is True
+    assert res["transcription"]["unresolved_chunks"] == 1
+    assert any("asr_admission_retry_exhausted" in t["quality_warnings"] for t in res["turns"])
+    assert res["turns"][0]["text"]                       # native preserved
+
+
+def test_admission_exhausted_material_is_incomplete():
+    # 1 transcribed + 3 admission(exhausted→unresolved) → unresolved >= transcribed → materially incomplete.
+    with _patched(diar=_diar_n(4),
+                  chunk_fn=_seq([_transcribed(), _admission(), _admission(), _admission()]),
+                  speech_sec=30.0):
+        res = runner_v2.transcribe_only_v2("/tmp/x.wav", work_id="t", allow_admission_retry=False)
+    assert res["transcription"]["complete"] is False
+
+
 def test_successful_retry_completes_normally():
     # a re-run (the retry) that transcribes everything completes with no incompleteness warning.
     r = _run(diar=_diar_n(4), chunk_fn=_seq([_transcribed()] * 4), speech_sec=30.0)

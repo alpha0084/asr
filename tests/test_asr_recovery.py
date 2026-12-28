@@ -148,12 +148,16 @@ def _crash(): return {"engine": "whisper_large_v3", "status": "error:IndexError"
 def _refused(): return {"engine": "whisper_large_v3", "status": "gpu_admission_rejected"}
 
 
-def test_clean_empty_never_hard_fails_regardless_of_fallback():
-    # the Box repro: Core runs clean-empty, Whisper then crashes/refused. Because an engine executed
-    # cleanly, the chunk is NEVER a hard crash — VAD only chooses the warning class.
+def test_clean_empty_with_speech_and_refused_fallback_retries():
+    # Box defect 1: Core runs clean-empty, VAD says speech, Whisper fallback REFUSED → the refused engine
+    # is an untried capability → admission retry (NOT deliver-immediately).
+    assert r._classify_empty_chunk(5.0, [_ok(), _refused()]) == "admission"
+
+
+def test_clean_empty_never_hard_crashes():
+    # a clean execution means the chunk is never a hard crash; VAD + admission choose the class.
     assert r._classify_empty_chunk(0.0, [_ok(), _crash()]) == "empty_no_speech"   # low VAD
-    assert r._classify_empty_chunk(5.0, [_ok(), _crash()]) == "unresolved"        # VAD speech >=0.3
-    assert r._classify_empty_chunk(5.0, [_ok(), _refused()]) == "unresolved"      # clean read wins
+    assert r._classify_empty_chunk(5.0, [_ok(), _crash()]) == "unresolved"        # speech, no admission
 
 
 def test_low_vad_clean_empty_is_empty_no_speech_not_confirmed_silence():
@@ -166,16 +170,27 @@ def test_vad_unavailable_clean_empty_is_unresolved():
     assert r._classify_empty_chunk(float("inf"), [_ok()]) == "unresolved"
 
 
-def test_admission_without_clean_execution_defers_to_retry():
-    # #5/#8: no clean engine execution + a GPU admission refusal → bounded delayed retry.
+def test_admission_with_speech_defers_to_retry():
+    # #5/#8: a GPU admission refusal on a chunk with speech → bounded delayed retry.
     assert r._classify_empty_chunk(5.0, [_refused()]) == "admission"
-    assert r._classify_empty_chunk(0.0, [_refused()]) == "admission"
+    # low-VAD + refused-only (no clean read) → ambiguous empty, not a retry on probable silence.
+    assert r._classify_empty_chunk(0.0, [_refused()]) == "empty_no_speech"
 
 
-def test_all_engines_crash_is_explicit_failure():
-    # #9: no clean execution, all crashed → hard failure (material).
+def test_crashed_speech_is_explicit_failure():
+    # #9: no clean execution, speech present, all crashed → hard failure (material).
     assert r._classify_empty_chunk(5.0, [_crash()]) == "crashed"
-    assert r._classify_empty_chunk(0.0, [_crash(), _crash()]) == "crashed"
+    assert r._classify_empty_chunk(5.0, [_crash(), _crash()]) == "crashed"
+    # low-VAD crash (no clean read) → ambiguous empty, not material.
+    assert r._classify_empty_chunk(0.0, [_crash()]) == "empty_no_speech"
+
+
+def test_material_ratio_rounding_boundaries():
+    # defect 2: direct float comparison, no int(round()).
+    assert r._material_incomplete(crashed=0, unresolved=2, transcribed=3) is False   # 2 >= 2.5? no
+    assert r._material_incomplete(crashed=0, unresolved=2, transcribed=2) is True    # 2 >= 2.0
+    assert r._material_incomplete(crashed=0, unresolved=3, transcribed=2) is True    # 3 >= 2.5
+    assert r._material_incomplete(crashed=0, unresolved=23, transcribed=1) is True   # 23 >= 12
 
 
 def test_material_incompleteness_decision():

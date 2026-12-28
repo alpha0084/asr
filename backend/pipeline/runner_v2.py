@@ -121,12 +121,19 @@ def _classify_empty_chunk(chunk_speech_s, attempts) -> str:
       'empty_no_speech' — a clean execution returned empty with LOW VAD evidence: likely silence, but not
                     CONFIRMED; flag + count, never fails the recording on its own."""
     clean = any(_is_clean_attempt(a) for a in attempts)
+    admission = any("gpu_admission" in str(a.get("status", "")) for a in attempts)
+    has_speech = chunk_speech_s >= MIN_CHUNK_SPEECH_S     # VAD unavailable → inf → treated as speech
+    # A GPU-admission-refused fallback is an UNTRIED capability: if the chunk plausibly has speech and we
+    # have no usable text, retry — even if another engine already executed cleanly and returned empty
+    # (Box: Core clean-empty + VAD speech + Whisper refused must retry, not deliver immediately).
+    if admission and has_speech:
+        return "admission"
     if not clean:
-        if any("gpu_admission" in str(a.get("status", "")) for a in attempts):
-            return "admission"
-        return "crashed"
-    # an engine ran and produced empty — ambiguous, never a hard crash. VAD only splits the warning.
-    return "empty_no_speech" if chunk_speech_s < MIN_CHUNK_SPEECH_S else "unresolved"
+        # nothing read the audio. With speech evidence and no retryable admission → hard crash; with low
+        # VAD (likely silence, no clean read to confirm) → ambiguous empty (never fails the recording).
+        return "crashed" if has_speech else "empty_no_speech"
+    # a clean execution returned empty — ambiguous, never a hard crash. VAD only splits the warning.
+    return "empty_no_speech" if not has_speech else "unresolved"
 
 
 def _material_incomplete(crashed: int, unresolved: int, transcribed: int) -> bool:
@@ -144,7 +151,8 @@ def _material_incomplete(crashed: int, unresolved: int, transcribed: int) -> boo
         return True
     if unresolved <= 0:
         return False
-    return unresolved >= max(1, int(round((transcribed + unresolved) * UNRESOLVED_MATERIAL_RATIO)))
+    # direct float comparison (no int/round): 3T+2U→ok, 2T+2U→incomplete, 2T+3U→incomplete, 1T+23U→incomplete
+    return unresolved >= (transcribed + unresolved) * UNRESOLVED_MATERIAL_RATIO
 
 
 def _fallback_warning(primary, chosen, attempts):
@@ -368,7 +376,8 @@ def _batch_prepass(chunks, seg_langs, waveform, batch_size):
 
 
 def transcribe_only_v2(src, language=None, speakers=None, target_language="English",
-                       on_stage=None, on_progress=None, work_id=None) -> dict:
+                       on_stage=None, on_progress=None, work_id=None,
+                       allow_admission_retry=True) -> dict:
     from ..infrastructure.perf import Perf
     perf = Perf()
     _prev = {"name": None}
@@ -522,9 +531,14 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         if not text.strip():
             asr_status = _classify_empty_chunk(vad.speech_stats(chunk_audio, sr)[0], attempts)
             if asr_status == "admission":
-                raise GpuAdmissionError(
-                    f"chunk {ch.chunk_id}: required speech unresolved — a fallback engine was "
-                    f"GPU-admission-refused; defer to bounded retry")
+                if allow_admission_retry:
+                    raise GpuAdmissionError(
+                        f"chunk {ch.chunk_id}: required speech unresolved — a fallback engine was "
+                        f"GPU-admission-refused; defer to bounded retry")
+                # retries exhausted → stop retrying; treat as unresolved speech and let the completeness
+                # safeguard decide deliver-with-warnings vs explicit error (native text is preserved).
+                asr_status = "unresolved"
+                warns.append("asr_admission_retry_exhausted")
             # P0.18: expose the right per-turn warning; recovery already ran inside _transcribe_chunk.
             warns.append("empty_no_speech_detected" if asr_status == "empty_no_speech"
                          else "asr_unresolved_speech")
