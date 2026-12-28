@@ -741,10 +741,22 @@ def _run_transcribe(claim):
         _wake.set()
 
 
+def _stage_output_error(out) -> str | None:
+    """P0.15: the required stage output is only VALID if it's a non-empty dict without an `error` marker.
+    add_summary/add_analytics swallow their LLM failures into {"error": ...} (and never re-raise), so the
+    stage must inspect the payload — not just the absence of an exception — before claiming success."""
+    if not isinstance(out, dict) or not out:
+        return "empty output"
+    if out.get("error"):
+        return str(out["error"])
+    return None
+
+
 def _run_stage(claim, stage):
     jid = claim["id"]
     result = claim.get("result_json") or {}
     p = claim.get("request_params") or {}
+    key = "summary" if stage == "summary" else "analytics"
     _set_live(jid, stage=("Summarizing" if stage == "summary" else "Analyzing"))
     try:
         if stage == "summary":
@@ -756,16 +768,27 @@ def _run_stage(claim, stage):
                 scorecard_version=p.get("scorecard_version"),
                 on_progress=lambda d: _set_live(jid, detail=d))
             params, event = result.get("analytics_params"), "analyzed"
-        db.set_recording(jid, result=result, **{f"{stage}_status": "done"})
-        _clear_live(jid)
-        _record_run(jid, stage, params, result)
-        webhooks.emit(get_job(jid), event)
+        # P0.15: validate the REQUIRED output before completion. A failed/timed-out generation must become
+        # an explicit error — never a `done` status or a success event. The transcription result (and any
+        # prior stage) is PRESERVED in `result`, and the stage stays repeatable (trigger_stage / retry).
+        err = _stage_output_error(result.get(key))
+        if err:
+            db.set_recording(jid, result=result, **{f"{stage}_status": f"error: {err}"})
+            _clear_live(jid)
+            log.warning("%s generation failed for %s (%s) — explicit error, no success event", stage, jid, err)
+        else:
+            db.set_recording(jid, result=result, **{f"{stage}_status": "done"})
+            _clear_live(jid)
+            _record_run(jid, stage, params, result)
+            webhooks.emit(get_job(jid), event)
     except Exception as e:
-        db.set_recording(jid, **{f"{stage}_status": f"error: {e}"})
+        # an UNswallowed failure (e.g. missing turns) — same explicit error, transcript preserved.
+        db.set_recording(jid, result=result, **{f"{stage}_status": f"error: {type(e).__name__}: {e}"})
         _clear_live(jid)
-        return
+        log.warning("%s stage raised for %s: %s", stage, jid, e)
 
-    # Chain analytics after summary for the all-in-one path.
+    # Chain analytics after summary for the all-in-one path (independent stage; runs regardless of the
+    # summary outcome so a summary failure doesn't silently drop the requested scorecard).
     if stage == "summary" and p.get("include_analytics"):
         db.set_recording(jid, analytics_status="queued")
         _wake.set()
