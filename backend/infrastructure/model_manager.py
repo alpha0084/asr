@@ -86,11 +86,13 @@ def release_cache() -> None:
 
 
 def _engine_from_label(label: str) -> str | None:
-    """The engine a gpu_slot is admitting, parsed from its label, so reclaim never evicts it."""
+    """The engine a gpu_slot is admitting, parsed from its label, so reclaim never evicts it. Labels look
+    like 'asr:<name>' or 'asr:<name>:recovery' or 'indic_core:gen16' — strip the prefix AND any suffix
+    (P0.18 #6: 'asr:whisper_turbo:recovery' must resolve to 'whisper_turbo', not 'whisper_turbo:recovery')."""
     if not label:
         return None
     if label.startswith("asr:"):
-        return label[4:]
+        return label[4:].split(":", 1)[0]
     if label.startswith("indic_core"):
         return "indic_core"
     return None

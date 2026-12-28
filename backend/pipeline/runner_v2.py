@@ -93,6 +93,23 @@ MAX_ASR_ATTEMPTS = int(os.getenv("V2_MAX_ASR_ATTEMPTS", "2"))
 # P0.16: extra bounded ASR attempts for a FAILED/REJECTED speech chunk, using alternate engines chosen
 # from the call's OTHER in-call detected languages (existing evidence — never a forced per-chunk guess).
 MAX_ASR_RECOVERY_ATTEMPTS = int(os.getenv("V2_MAX_ASR_RECOVERY_ATTEMPTS", "2"))
+# P0.18: a chunk with at least this much VAD-detected speech is treated as containing speech; an empty
+# transcript for it is UNRESOLVED (not silence). Below it, an empty transcript is CONFIRMED SILENCE.
+MIN_CHUNK_SPEECH_S = float(os.getenv("V2_MIN_CHUNK_SPEECH_S", "0.3"))
+
+
+def _classify_empty_chunk(chunk_speech_s, attempts) -> str:
+    """P0.18: classify an empty transcript from VAD evidence + attempt outcomes.
+      'silence'   — VAD found <MIN_CHUNK_SPEECH_S of speech: a clean empty is legitimate silence and must
+                    NOT fail the recording, even if a later fallback engine crashed/was-refused.
+      'admission' — the chunk HAS speech and a capable engine couldn't run because GPU admission was
+                    refused → caller raises GpuAdmissionError for the bounded delayed retry.
+      'failed'    — the chunk HAS speech and stayed unresolved after valid recovery → explicit failure."""
+    if chunk_speech_s < MIN_CHUNK_SPEECH_S:
+        return "silence"
+    if any("gpu_admission" in str(a.get("status", "")) for a in attempts):
+        return "admission"
+    return "failed"
 
 
 def _fallback_warning(primary, chosen, attempts):
@@ -450,20 +467,34 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         alt_langs.append(profile.primary)
     for i, ch in enumerate(chunks):
         seg_lang = seg_langs[i]
+        chunk_audio = _slice(waveform, ch.start, ch.end)
         if i in batch_cache:                         # batched + quality-validated already
             res, engine = batch_cache[i]
             attempts = [{"engine": "indic_core", "status": "ok", "batched": True}]
         else:
             res, engine, attempts = _transcribe_chunk(
-                _slice(waveform, ch.start, ch.end), seg_lang, ch.end - ch.start, alt_langs=alt_langs)
+                chunk_audio, seg_lang, ch.end - ch.start, alt_langs=alt_langs)
         model_attempts.append({"chunk": ch.chunk_id, "attempts": attempts})
         text = res.native_text if res else ""
-        warns = (res.warnings if res else []) + (["all_engines_failed"] if res is None else [])
-        # P0.16: a SPEECH chunk that produced no text because an engine CRASHED/was-rejected (not because
-        # the engine ran cleanly and found silence) is a transcription FAILURE — flag it so the recording
-        # is not reported as a clean success. A clean empty (engine ran ok) is treated as legitimate silence.
-        hard_err = any(str(a.get("status", "")).startswith(("error:", "gpu_admission")) for a in attempts)
-        asr_failed = (res is None) or (not text.strip() and hard_err)
+        warns = list(res.warnings if res else []) + (["all_engines_failed"] if res is None else [])
+        # P0.18: classify an EMPTY transcript using VAD/audio evidence, not the attempt outcomes alone.
+        #   - A chunk with little/no VAD speech is CONFIRMED SILENCE → never a failure, even if a later
+        #     fallback engine crashed or was admission-refused after a clean engine already read it.
+        #   - A chunk WITH speech but no transcript is UNRESOLVED: if a capable engine couldn't run because
+        #     GPU admission was refused, raise GpuAdmissionError → existing bounded delayed retry (#4);
+        #     otherwise it's an explicit transcription failure after valid recovery (#5).
+        asr_failed = False
+        if not text.strip():
+            kind = _classify_empty_chunk(vad.speech_stats(chunk_audio, sr)[0], attempts)
+            if kind == "admission":
+                raise GpuAdmissionError(
+                    f"chunk {ch.chunk_id}: required speech unresolved — a fallback engine was "
+                    f"GPU-admission-refused; defer to bounded retry")
+            elif kind == "failed":
+                asr_failed = True
+                warns.append("asr_unresolved_speech")
+            else:
+                warns.append("confirmed_silence")             # engine empty + VAD silence → legitimate
         turns.append({"speaker": ch.speaker, "start": ch.start, "end": ch.end,
                       "text": text, "text_translated": "",
                       "language": (res.language if res else seg_lang),

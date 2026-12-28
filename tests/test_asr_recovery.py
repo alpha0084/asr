@@ -142,6 +142,44 @@ def test_complete_transcription_marks_done():
     assert emit == ["transcribed"]
 
 
+# ---- P0.18: silence vs unresolved-speech classification ----
+def _ok(): return {"engine": "indic_core", "status": "retry_recommended"}       # engine ran, empty
+def _crash(): return {"engine": "whisper_large_v3", "status": "error:IndexError"}
+def _refused(): return {"engine": "whisper_large_v3", "status": "gpu_admission_rejected"}
+
+
+def test_silent_chunk_not_failed_even_if_fallback_crashes():
+    # the exact Box repro: Core returns empty on a SILENT turn, Whisper then crashes/refused → the chunk
+    # is confirmed silence (VAD < threshold) and must NOT fail the recording.
+    assert r._classify_empty_chunk(0.0, [_ok(), _crash()]) == "silence"
+    assert r._classify_empty_chunk(0.1, [_ok(), _refused()]) == "silence"
+
+
+def test_speech_chunk_admission_refusal_defers_to_retry():
+    # chunk HAS speech, unresolved because a fallback engine was GPU-admission-refused → bounded retry.
+    assert r._classify_empty_chunk(5.0, [_ok(), _refused()]) == "admission"
+
+
+def test_speech_chunk_crash_is_explicit_failure():
+    # chunk HAS speech, engines crashed/empty with no admission issue → explicit failure.
+    assert r._classify_empty_chunk(5.0, [_ok(), _crash()]) == "failed"
+    assert r._classify_empty_chunk(5.0, [_crash()]) == "failed"
+
+
+def test_empty_speech_result_is_unresolved_not_silence():
+    # P0.18 #1: an engine returning empty on a chunk that VAD says contains speech is UNRESOLVED, not
+    # assumed-silence (no admission issue → explicit failure).
+    assert r._classify_empty_chunk(4.0, [_ok()]) == "failed"
+
+
+def test_engine_from_label_strips_recovery_suffix():
+    from backend.infrastructure.model_manager import _engine_from_label
+    assert _engine_from_label("asr:whisper_turbo:recovery") == "whisper_turbo"
+    assert _engine_from_label("asr:whisper_large_v3") == "whisper_large_v3"
+    assert _engine_from_label("indic_core:gen16") == "indic_core"
+    assert _engine_from_label("translate") is None
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
