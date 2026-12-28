@@ -90,6 +90,9 @@ def _slice(waveform, start_s, end_s):
 
 
 MAX_ASR_ATTEMPTS = int(os.getenv("V2_MAX_ASR_ATTEMPTS", "2"))
+# P0.16: extra bounded ASR attempts for a FAILED/REJECTED speech chunk, using alternate engines chosen
+# from the call's OTHER in-call detected languages (existing evidence — never a forced per-chunk guess).
+MAX_ASR_RECOVERY_ATTEMPTS = int(os.getenv("V2_MAX_ASR_RECOVERY_ATTEMPTS", "2"))
 
 
 def _fallback_warning(primary, chosen, attempts):
@@ -114,10 +117,15 @@ def _engine_language(seg_lang):
     return seg_lang
 
 
-def _transcribe_chunk(chunk_audio, seg_lang, duration_s):
+def _transcribe_chunk(chunk_audio, seg_lang, duration_s, alt_langs=None):
     """Walk the router's candidates in policy order, trying each ELIGIBLE engine until the
     quality validator accepts a result or the attempt budget (V2_MAX_ASR_ATTEMPTS, default 2)
     is spent. Returns (ASRResult-or-None, chosen_engine, attempts).
+
+    P0.16: if the chunk FAILS or is REJECTED by every primary candidate (e.g. an unknown-language chunk
+    that only had Whisper, and Whisper crashed), a bounded alternate-engine recovery pass retries with
+    engines reachable from the call's OTHER in-call detected languages (`alt_langs` — existing evidence,
+    not a forced guess). Speech is never silently discarded on an engine exception.
 
     Distinguishes load-failure from inference-failure: an UNAVAILABLE engine (load failed /
     unregistered) or an admission rejection is recorded but does NOT consume the attempt
@@ -178,6 +186,50 @@ def _transcribe_chunk(chunk_audio, seg_lang, duration_s):
             if fw:                               # non-primary engine used → expose the degradation
                 res.warnings.append(fw)
             return res, name, attempts
+    # P0.16: targeted alternate-engine recovery — only for a FAILED (no result) or REJECTED (best not ok)
+    # speech chunk. Try engines reachable from the call's OTHER in-call languages, with that language as
+    # evidence (never a forced guess). Bounded; best-effort (recovery never raises/discards speech).
+    if alt_langs and (best is None or best[2].status != "ok"):
+        tried = {a["engine"] for a in attempts}
+        rec_used = 0
+        for alt in alt_langs:
+            if rec_used >= MAX_ASR_RECOVERY_ATTEMPTS:
+                break
+            alt_lp = _engine_language(alt)
+            for name in route(alt):
+                if rec_used >= MAX_ASR_RECOVERY_ATTEMPTS:
+                    break
+                if name in tried or not is_available(name):
+                    continue
+                tried.add(name)
+                newly = name not in model_manager.resident()
+                est = (_VRAM_EST.get(name, 4000) if newly else 400)
+                try:
+                    with gpu_slot(est_vram_mb=est, label=f"asr:{name}:recovery"):
+                        eng = model_manager.get_asr(name)
+                        if eng is None:
+                            attempts.append({"engine": name, "status": "unavailable", "recovery": True})
+                            continue
+                        rec_used += 1
+                        res = eng.transcribe(chunk_audio, TranscribeOptions(language=alt_lp, task="transcribe"))
+                except GpuAdmissionError as e:    # recovery is best-effort — never propagate/discard
+                    attempts.append({"engine": name, "status": "gpu_admission_rejected",
+                                     "recovery": True, "detail": str(e)[:120]})
+                    continue
+                except Exception as e:
+                    attempts.append({"engine": name, "status": f"error:{type(e).__name__}", "recovery": True})
+                    continue
+                v = validate(res.native_text, expected_lang=alt, detected_lang=res.language,
+                             duration_s=duration_s, had_speech=True)
+                attempts.append({"engine": name, "status": v.status,
+                                 "retry_reason": v.retry_reason, "recovery": True})
+                # prefer a recovery result that actually produced text over an empty/rejected best
+                if best is None or (not best[0].native_text.strip() and res.native_text.strip()):
+                    best = (res, name, v)
+                if v.status == "ok":
+                    res.warnings = list(res.warnings or []) + list(v.warnings) + ["asr_recovery_used"]
+                    return res, name, attempts
+
     if best is not None:                         # nothing passed clean -> keep the first result,
         res0, name0, v0 = best                   # and SURFACE the validator warnings on the turn so a
         res0.warnings = list(res0.warnings or []) + list(v0.warnings)   # flagged (e.g. implausible_script)
@@ -386,6 +438,16 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         if st and id(st) not in _seen_stats:
             _seen_stats.add(id(st))
             batch_stats.append(st)
+    # P0.16: the call's OTHER in-call detected languages (existing evidence) — used only to pick a
+    # COMPATIBLE alternate engine when a chunk fails/rejects. Excludes unknown; never a forced guess.
+    alt_langs = []
+    for sl in seg_langs:
+        el = _engine_language(sl)
+        if el and el not in alt_langs:
+            alt_langs.append(el)
+    if profile and getattr(profile, "primary", None) and profile.primary != UNKNOWN \
+            and profile.primary not in alt_langs:
+        alt_langs.append(profile.primary)
     for i, ch in enumerate(chunks):
         seg_lang = seg_langs[i]
         if i in batch_cache:                         # batched + quality-validated already
@@ -393,16 +455,25 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
             attempts = [{"engine": "indic_core", "status": "ok", "batched": True}]
         else:
             res, engine, attempts = _transcribe_chunk(
-                _slice(waveform, ch.start, ch.end), seg_lang, ch.end - ch.start)
+                _slice(waveform, ch.start, ch.end), seg_lang, ch.end - ch.start, alt_langs=alt_langs)
         model_attempts.append({"chunk": ch.chunk_id, "attempts": attempts})
         text = res.native_text if res else ""
         warns = (res.warnings if res else []) + (["all_engines_failed"] if res is None else [])
+        # P0.16: a SPEECH chunk that produced no text because an engine CRASHED/was-rejected (not because
+        # the engine ran cleanly and found silence) is a transcription FAILURE — flag it so the recording
+        # is not reported as a clean success. A clean empty (engine ran ok) is treated as legitimate silence.
+        hard_err = any(str(a.get("status", "")).startswith(("error:", "gpu_admission")) for a in attempts)
+        asr_failed = (res is None) or (not text.strip() and hard_err)
         turns.append({"speaker": ch.speaker, "start": ch.start, "end": ch.end,
                       "text": text, "text_translated": "",
                       "language": (res.language if res else seg_lang),
                       "asr_engine": engine, "timestamp_source": "audio_chunk",
-                      "has_overlap": ch.has_overlap, "quality_warnings": warns})
+                      "has_overlap": ch.has_overlap, "quality_warnings": warns,
+                      "asr_failed": asr_failed})
     timings["transcribe"] = round(time.time() - _t, 1)
+    _asr_failed_chunks = sum(1 for t in turns if t.get("asr_failed"))
+    if _asr_failed_chunks:
+        warnings_v2.append("transcription_incomplete")
 
     stage("Translating")
     _t = time.time()
@@ -494,6 +565,11 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         "performance": performance,
         "batch_stats": batch_stats,                   # P0.13 defect 9: per-batch sizes/padding/retries/loops
         "translation": translation_status,           # P0.14: English completeness (gates job success)
+        "transcription": {                            # P0.16: native-ASR completeness (gates job success)
+            "complete": _asr_failed_chunks == 0,
+            "failed_chunks": _asr_failed_chunks,
+            "speech_chunks": len(turns),
+        },
         "params": {"pipeline": "v2", "audio_cleanup": ASR_V2_AUDIO_CLEANUP,
                    "audio_cleanup_filters": _effective_filters(), "stage_timings": timings,
                    "target_language": target_language},
@@ -567,6 +643,7 @@ def _no_speech_result(audio_path, duration, speech_sec, t0) -> dict:
         "roles": {}, "turns": [], "full_text": "", "full_text_translated": "",
         "translation": {"required": False, "complete": True, "turns_requiring": 0,
                         "turns_translated": 0, "missing": 0, "transient_failure": False},
+        "transcription": {"complete": True, "failed_chunks": 0, "speech_chunks": 0},
         "summary": {}, "analytics": {}, "no_speech": True, "speech_seconds": round(speech_sec, 2),
         "elapsed_seconds": round(time.time() - t0, 1),
         "pipeline_version": "v2", "params": {"pipeline": "v2", "vad_gate": True},

@@ -727,6 +727,22 @@ def _run_transcribe(claim):
                 webhooks.emit(get_job(jid), "error")
                 return
 
+    # P0.16: a V2 recording where SPEECH chunks were lost to engine crashes/rejections (after bounded
+    # alternate-engine recovery) is NOT a clean success. Native text (the chunks that did transcribe) is
+    # preserved in `result`; mark an explicit error + warning, no `transcribed` event, repeatable. Not
+    # auto-requeued (an engine crash is usually deterministic; retranscribe re-runs on demand).
+    txs = (result or {}).get("transcription") or {}
+    if _use_v2() and txs and not txs.get("complete", True):
+        failed = txs.get("failed_chunks")
+        db.set_recording(jid, status="error", stage="Done", result=result,
+                         error=f"transcription_incomplete: {failed} speech chunk(s) failed ASR "
+                               f"(engine crash/rejection) after recovery")
+        _clear_live(jid)
+        _record_run(jid, "transcribe", result.get("params"), result)
+        log.warning("transcription incomplete for %s — %s speech chunk(s) failed ASR", jid, failed)
+        webhooks.emit(get_job(jid), "error")
+        return
+
     # P0.14: a V2 recording whose REQUIRED English translation is incomplete must NOT be marked done or
     # emit a successful "transcribed" event. Native text is already in `result` and is preserved whatever
     # we do next. Transient (server-unreachable) failures are bounded-retried via requeue; otherwise it
