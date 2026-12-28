@@ -18,6 +18,30 @@ from .settings import K_MODELS, K_SCORECARD, K_SCORECARD_VERSION, K_SUMMARY, K_W
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
+
+# ---- secret masking (S1): never return a stored plaintext secret; never overwrite a secret with its
+# mask. The STORED secret is untouched unless the caller explicitly replaces or removes it, so webhook
+# HMAC signing stays byte-identical (Rhymecall compatibility) and no secret is ever rotated by display.
+_SECRET_MASK = "••••••••"          # shown in place of a set secret; also the "unchanged" sentinel on write
+_ABSENT = object()
+
+
+def _mask_secret(s) -> str:
+    return _SECRET_MASK if s else ""
+
+
+def _resolve_secret(incoming, current: str) -> str:
+    """Decide the stored secret from a write. `incoming`:
+      _ABSENT / None / the mask → UNCHANGED (keep current, never store the mask);
+      ""                        → EXPLICITLY REMOVED;
+      any other string          → EXPLICITLY REPLACED."""
+    if incoming is _ABSENT or incoming is None or incoming == _SECRET_MASK:
+        return current or ""
+    if incoming == "":
+        return ""
+    return incoming
+
+
 router = APIRouter(prefix="/admin/api", tags=["Admin"])
 
 _ADMIN = [Depends(admin_auth.require_admin)]
@@ -308,14 +332,19 @@ def put_summary(summary: dict = Body(..., embed=True)):
 # ---------------------------------------------------------------- config: webhook
 @router.get("/settings/webhook", dependencies=_ADMIN, summary="Global webhook config")
 def get_webhook():
-    return settings.webhook()
+    w = settings.webhook()
+    return {**w, "secret": _mask_secret(w.get("secret")), "secret_set": bool(w.get("secret"))}
 
 
 @router.put("/settings/webhook", dependencies=_ADMIN, summary="Update global webhook config")
 def put_webhook(webhook: dict = Body(..., embed=True)):
     cur = settings.webhook()
-    db.set_setting(K_WEBHOOK, {**cur, **webhook})
-    return settings.webhook()
+    incoming = {**webhook}
+    secret = _resolve_secret(incoming.pop("secret", _ABSENT), cur.get("secret") or "")
+    merged = {**cur, **incoming, "secret": secret}     # mask never overwrites the stored secret
+    db.set_setting(K_WEBHOOK, merged)
+    w = settings.webhook()
+    return {**w, "secret": _mask_secret(w.get("secret")), "secret_set": bool(w.get("secret"))}
 
 
 # ---------------------------------------------------------------- X-API-Keys
@@ -325,7 +354,11 @@ class KeyBody(BaseModel):
 
 @router.get("/keys", dependencies=_ADMIN, summary="List issued API keys (no secrets)")
 def list_keys():
-    return db.list_api_keys()
+    rows = db.list_api_keys()
+    for r in rows:                                     # never expose a key's stored webhook secret
+        r["webhook_secret_set"] = bool(r.get("webhook_secret"))
+        r["webhook_secret"] = _mask_secret(r.get("webhook_secret"))
+    return rows
 
 
 @router.post("/keys", dependencies=_ADMIN, summary="Create an API key (secret shown once)")
@@ -347,7 +380,7 @@ def revoke_key(kid: str):
 
 class KeyWebhookBody(BaseModel):
     url: str = ""
-    secret: str = ""
+    secret: str | None = None        # None/absent = unchanged; "" = remove; mask = unchanged; else replace
     events: list = []
 
 
@@ -355,7 +388,10 @@ class KeyWebhookBody(BaseModel):
             summary="Set a key's webhook target (routes that environment's results)")
 def set_key_webhook(kid: str, body: KeyWebhookBody):
     events = [e for e in (body.events or []) if e] or ["transcribed", "summarized", "analyzed"]
-    if not db.set_key_webhook(kid, body.url.strip(), body.secret.strip(), events):
+    cur = db.key_webhook(kid) or {}
+    incoming = _ABSENT if body.secret is None else body.secret
+    secret = _resolve_secret(incoming, cur.get("secret") or "")   # mask never overwrites the stored secret
+    if not db.set_key_webhook(kid, body.url.strip(), secret, events):
         raise HTTPException(404, "key not found")
     return {"ok": True}
 
