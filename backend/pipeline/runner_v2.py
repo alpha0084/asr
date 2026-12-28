@@ -525,6 +525,9 @@ def _translate_turns(turns) -> dict:
     if not items:
         return {"required": 0, "translated": 0, "transient": False}
     required = len(items)
+    # turns that genuinely need the translation server (non-English source). English passthrough must NOT
+    # mask a server outage affecting the real work (P0.14 review gap 1 — mixed-language retry).
+    server_required = sum(1 for it in items if (it.src_lang or "").lower() != "en")
     try:
         out = {o.i: o for o in translate_items(items, tgt_lang="en")}
     except Exception as e:
@@ -532,7 +535,8 @@ def _translate_turns(turns) -> dict:
             turns[ti]["quality_warnings"].append(f"translation_failed:{type(e).__name__}")
         return {"required": required, "translated": 0, "transient": type(e).__name__ in _TRANSIENT_TR_ERRORS}
     translated = 0
-    for j, ti in enumerate(idx):
+    server_translated = 0
+    for j, (ti, it) in enumerate(zip(idx, items)):
         o = out.get(j)
         txt = (o.text if o else "") or ""
         turns[ti]["text_translated"] = txt
@@ -540,9 +544,12 @@ def _translate_turns(turns) -> dict:
             turns[ti]["quality_warnings"].append("translation_partial")
         if txt.strip():
             translated += 1
-    # a transient (server-side) failure typically zeroes the whole batch; a content-specific partial
-    # leaves some turns translated — don't spin the full pipeline on the latter.
-    return {"required": required, "translated": translated, "transient": translated == 0}
+            if (it.src_lang or "").lower() != "en":
+                server_translated += 1
+    # transient when the SERVER-dependent turns produced nothing — covers the mixed-language case where
+    # English passthrough already filled some `translated` slots, which would otherwise look non-transient.
+    transient = server_required > 0 and server_translated == 0
+    return {"required": required, "translated": translated, "transient": transient}
 
 
 def _no_speech_result(audio_path, duration, speech_sec, t0) -> dict:

@@ -83,14 +83,29 @@ def test_translate_turns_partial_is_not_transient():
     out = [types.SimpleNamespace(i=0, text="A", warnings=[]), types.SimpleNamespace(i=1, text="", warnings=[])]
     with mock.patch("backend.engines.translation.router.translate_items", return_value=out):
         info = runner_v2._translate_turns(turns)
+    # one ML turn translated, one not → server IS producing output → content partial, not transient
     assert info == {"required": 2, "translated": 1, "transient": False}, info
+
+
+def test_translate_turns_mixed_language_server_outage_is_transient():
+    # gap 1: an English passthrough succeeds but every server-dependent (ml) turn is empty → the server
+    # is effectively down for the real work → transient, so it retries (not a false non-transient error).
+    turns = [{"speaker": "S1", "text": "hello", "language": "en", "quality_warnings": []},
+             {"speaker": "S2", "text": "vanakkam", "language": "ml", "quality_warnings": []}]
+    out = [types.SimpleNamespace(i=0, text="hello", warnings=[]), types.SimpleNamespace(i=1, text="", warnings=[])]
+    with mock.patch("backend.engines.translation.router.translate_items", return_value=out):
+        info = runner_v2._translate_turns(turns)
+    assert info["transient"] is True, f"mixed-language ml-outage must be transient: {info}"
+    assert info["translated"] == 1, info
 
 
 # ---------------- lifecycle gate ----------------
 def test_complete_translation_marks_done_and_emits_transcribed():
     tr = {"required": True, "complete": True, "missing": 0, "transient_failure": False}
     calls = _run(_result(tr), {"target_language": "English"})
-    assert _last_status(calls)["status"] == "done"
+    done = _last_status(calls)
+    assert done["status"] == "done"
+    assert done["error"] is None, "gap 4: a successful (re)try clears any stale error message"
     assert calls["emit"] == ["transcribed"]
 
 

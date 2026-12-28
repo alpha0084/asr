@@ -747,7 +747,9 @@ def _run_transcribe(claim):
         webhooks.emit(get_job(jid), "error")
         return
 
-    db.set_recording(jid, status="done", stage="Done", result=result)
+    # error=None clears any stale message left by a prior bounded requeue (P0.14 review gap 4) so a
+    # successful retry doesn't retain "translation_incomplete …"/"gpu_admission …".
+    db.set_recording(jid, status="done", stage="Done", result=result, error=None)
     _clear_live(jid)
     _record_run(jid, "transcribe", result.get("params"), result)
     webhooks.emit(get_job(jid), "transcribed")
