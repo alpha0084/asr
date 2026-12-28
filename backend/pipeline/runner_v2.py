@@ -13,8 +13,10 @@ imported lazily so importing this module never requires GPU libraries.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
+import threading
 import time
 
 from ..config import (ASR_V2_AUDIO_CLEANUP, ASR_V2_AUDIO_CLEANUP_FILTERS, DATA_DIR,
@@ -35,6 +37,7 @@ STAGES = ["Ingesting", "Preprocessing", "Checking speech", "Diarizing",
           "Profiling language", "Chunking", "Transcribing", "Translating", "Assembling"]
 
 _lid = None   # SpeechBrain detector cached across calls
+_lid_lock = threading.Lock()   # C5: serialize first-load so 2+ workers don't double-load the detector
 # Rough VRAM estimates (MB) for the gpu_slot free-VRAM gate; conservative. ASR values are
 # load footprints (used when an engine isn't resident); stage values cover diar/LID/ollama.
 _VRAM_EST = {"indic_core": 4000, "indic_flex": 4000,
@@ -76,13 +79,45 @@ def _v1_roles(speaker_roles: dict, turns: list) -> dict:
 
 
 def _get_lid():
+    # C5: thread-safe, idempotent, double-checked. Without the lock two workers reaching this together
+    # each build + load a SpeechBrain detector (duplicate GPU load / wasted memory). The lock makes the
+    # load happen exactly once; subsequent callers get the cached instance.
     global _lid
     if _lid is None:
-        from ..engines.language.speechbrain_lid import SpeechBrainLID
-        d = SpeechBrainLID()
-        d.load()
-        _lid = d
+        with _lid_lock:
+            if _lid is None:
+                from ..engines.language.speechbrain_lid import SpeechBrainLID
+                d = SpeechBrainLID()
+                d.load()
+                _lid = d
     return _lid
+
+
+def warmup_models(include_whisper: bool = False) -> dict:
+    """C5: optionally pre-load the GPU models at startup so first *use* never races the model manager
+    (a cold load of Indic Core while another worker needs the manager can stall up to the lock wait).
+    Gated by V2_WARMUP_MODELS (default off) and called from startup only when enabled — additive, and a
+    no-op/ best-effort on CPU/offline. Returns what was warmed. Does NOT change effective concurrency."""
+    warmed = {}
+    try:
+        _get_lid()
+        warmed["lid"] = True
+    except Exception as e:                 # best-effort; a warmup failure never blocks startup
+        log.warning("warmup: LID detector load failed (%s)", e)
+    try:
+        from ..engines.asr import indic_core
+        indic_core.assert_primary_ready(full=True)
+        warmed["indic_core"] = True
+    except Exception as e:
+        log.warning("warmup: indic_core full-readiness failed (%s)", e)
+    if include_whisper:
+        try:
+            from ..infrastructure import model_manager
+            model_manager.get_asr("whisper_large_v3")
+            warmed["whisper_large_v3"] = True
+        except Exception as e:
+            log.warning("warmup: whisper load failed (%s)", e)
+    return warmed
 
 
 def _slice(waveform, start_s, end_s):
@@ -464,19 +499,31 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     model_attempts = []
     # routing language per chunk (explicit override > per-chunk LID > call primary), computed ONCE so
     # the batch pre-pass and the per-chunk loop agree.
+    # C5: per-turn LID uses the GPU; run it UNDER admission (one slot for the whole per-call pass, not
+    # unprotected as before). It's a routing hint, so an admission rejection degrades to the profile
+    # language rather than requeueing the call.
     seg_langs = []
-    for ch in chunks:
-        if language:
-            sl = language
-        elif detector is not None:
-            try:
-                sl = segment_language(detector, _slice(waveform, ch.start, ch.end),
-                                      profile=profile, speaker=ch.speaker).code
-            except Exception:
-                sl = (profile.primary if profile else UNKNOWN)
-        else:
-            sl = (profile.primary if (profile and profile.primary != UNKNOWN) else UNKNOWN)
-        seg_langs.append(sl)
+    _lid_needed = (not language) and (detector is not None)
+    _lid_cm = (gpu_slot(est_vram_mb=(lambda: _VRAM_EST.get("lid", 600)), label="lid_segment")
+               if _lid_needed else contextlib.nullcontext())
+    try:
+        with _lid_cm:
+            for ch in chunks:
+                if language:
+                    sl = language
+                elif detector is not None:
+                    try:
+                        sl = segment_language(detector, _slice(waveform, ch.start, ch.end),
+                                              profile=profile, speaker=ch.speaker).code
+                    except Exception:
+                        sl = (profile.primary if profile else UNKNOWN)
+                else:
+                    sl = (profile.primary if (profile and profile.primary != UNKNOWN) else UNKNOWN)
+                seg_langs.append(sl)
+    except GpuAdmissionError:
+        log.warning("V2 per-turn LID GPU admission rejected — routing by the profile language")
+        _fallback = (profile.primary if (profile and profile.primary != UNKNOWN) else UNKNOWN)
+        seg_langs = [_fallback for _ in chunks]
     # bounded Indic-Core batching (default size 1 = no batching → identical sequential behavior)
     batch_cache = {}
     if config.V2_INDIC_BATCH_SIZE > 1:
