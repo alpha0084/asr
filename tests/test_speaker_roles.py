@@ -103,27 +103,33 @@ def test_no_speakers():
     ck(rr.resolve_roles([], speakers=[])["assignmentSource"] == "none", "empty call → none")
 
 
-def test_two_speaker_uses_previous_validated_path_verbatim():
-    # <=2 speakers must use the d0e1623 prompt EXACTLY (utterances only, no signals) — this is the
-    # path that regressed when signals were added, so it is preserved to avoid a two-speaker regression.
-    system, prompt, num_predict = rr._build_request(_TURNS, ["S1", "S2"])
-    ck(system == rr._SYSTEM_SIMPLE, "two-speaker uses the previous validated system prompt")
-    ck("participation signals" not in prompt and "signals" not in prompt, "no signals in two-speaker prompt")
-    ck("Speakers and their utterances:" in prompt and num_predict == 400, "verbatim two-speaker request")
+def test_chronological_input_for_every_speaker_count():
+    # P0.17: the Box-validated chronological input with _SYSTEM_MULTI is used for ALL counts (no more
+    # per-speaker-bucket two-path split). num_predict=400.
+    for spk in (["S1", "S2"], ["S0", "S1", "S2"]):
+        system, prompt, num_predict = rr._build_request(_TURNS, spk)
+        ck(system == rr._SYSTEM_MULTI, f"_SYSTEM_MULTI for {len(spk)} speakers")
+        ck("Conversation in order" in prompt, "chronological conversation input")
+        ck(num_predict == 400, "num_predict 400 (Box-tested)")
+        ck(("for speakers " + ", ".join(spk)) in prompt, "names the known speaker ids")
+    # the lines are the conversation in time order, 'speaker: text'
+    _, prompt3, _ = rr._build_request(_TURNS, ["S0", "S1", "S2"])
+    ck(prompt3.index("S0: welcome") < prompt3.index("S1: hello"), "lines preserve chronological order")
 
 
-def test_three_plus_speaker_uses_enriched_signal_path():
-    system, prompt, num_predict = rr._build_request(_TURNS, ["S0", "S1", "S2"])
-    ck(system == rr._SYSTEM_MULTI, "3+ speakers use the enriched system prompt")
-    ck("participation signals" in prompt and "exchanges=" in prompt, "signals present for multi-speaker")
-    ck(num_predict == 500, "multi-speaker request")
+def test_chronological_prefers_translated_then_native():
+    turns = [{"speaker": "A", "text": "नमस्ते", "text_translated": "hello"},
+             {"speaker": "B", "text": "ok", "text_translated": ""}]
+    p = rr._dialogue_prompt(turns, ["A", "B"])
+    ck("A: hello" in p, "translated text preferred")
+    ck("B: ok" in p, "native text used when translation absent")
 
 
 if __name__ == "__main__":
     for fn in (test_signals_are_measurements_only, test_llm_decision_is_honored_no_longest_override,
                test_invalid_and_missing_roles_become_unknown, test_fragments_may_share_a_role,
                test_unavailable_falls_back_to_unknown_not_a_guess, test_no_speakers,
-               test_two_speaker_uses_previous_validated_path_verbatim,
-               test_three_plus_speaker_uses_enriched_signal_path):
+               test_chronological_input_for_every_speaker_count,
+               test_chronological_prefers_translated_then_native):
         fn()
     print("speaker-role resolution tests OK")
