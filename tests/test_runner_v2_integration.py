@@ -222,6 +222,97 @@ def test_no_gemini_or_prod_ollama_invoked():
     assert "11434" not in src
 
 
+# ---- P0.18 follow-up: completeness through ACTUAL result construction (transcribe_only_v2) ----
+def _diar_n(n):
+    segs = [{"speaker": "S%d" % (i % 2), "start": float(i * 4), "end": float(i * 4 + 3)} for i in range(n)]
+    return DiarResult(speakers=["S0", "S1"], segments=segs, overlapping_speech=[])
+
+
+def _seq(outcomes):
+    st = {"i": 0}
+    def fn():
+        o = outcomes[min(st["i"], len(outcomes) - 1)]
+        st["i"] += 1
+        return o
+    return fn
+
+
+def _transcribed():
+    return (_res("some native text"), "indic_core", [{"engine": "indic_core", "status": "ok"}])
+def _unresolved():                                   # clean engine run, empty text
+    return (_res(""), "indic_core", [{"engine": "indic_core", "status": "retry_recommended"}])
+def _crashed():                                      # no clean execution
+    return (None, None, [{"engine": "whisper_large_v3", "status": "error:IndexError"}])
+def _admission():
+    return (None, None, [{"engine": "whisper_large_v3", "status": "gpu_admission_rejected"}])
+
+
+def test_complete_four_turn_recording_is_complete():
+    r = _run(diar=_diar_n(4), chunk_fn=_seq([_transcribed()] * 4), speech_sec=30.0)
+    assert len(r["turns"]) == 4
+    assert r["transcription"]["complete"] is True
+    assert r["transcription"]["transcribed_chunks"] == 4 and r["transcription"]["failed_chunks"] == 0
+    assert "transcription_incomplete" not in r["warnings"]
+
+
+def test_isolated_ambiguous_empty_is_complete_with_warning():
+    r = _run(diar=_diar_n(4),
+             chunk_fn=_seq([_transcribed(), _transcribed(), _transcribed(), _unresolved()]), speech_sec=30.0)
+    assert r["transcription"]["complete"] is True                      # the 2/24-style case
+    assert r["transcription"]["unresolved_chunks"] == 1
+    assert "transcription_ambiguous_empty" in r["warnings"]
+
+
+def test_one_transcribed_many_unresolved_is_incomplete():
+    r = _run(diar=_diar_n(24), chunk_fn=_seq([_transcribed()] + [_unresolved() for _ in range(23)]),
+             speech_sec=30.0)
+    assert r["transcription"]["transcribed_chunks"] == 1 and r["transcription"]["unresolved_chunks"] == 23
+    assert r["transcription"]["complete"] is False
+    assert "transcription_incomplete" in r["warnings"]
+
+
+def test_equal_unresolved_and_transcribed_is_incomplete():
+    r = _run(diar=_diar_n(4),
+             chunk_fn=_seq([_transcribed(), _transcribed(), _unresolved(), _unresolved()]), speech_sec=30.0)
+    assert r["transcription"]["complete"] is False                     # unresolved >= transcribed (50%)
+
+
+def test_all_crashed_speech_is_incomplete():
+    r = _run(diar=_diar_n(3), chunk_fn=_seq([_crashed(), _crashed(), _crashed()]), speech_sec=30.0)
+    assert r["transcription"]["complete"] is False
+    assert r["transcription"]["failed_chunks"] == 3
+
+
+def test_admission_refusal_raises_for_delayed_retry():
+    from backend.infrastructure.gpu_scheduler import GpuAdmissionError
+    try:
+        _run(diar=_diar_n(2), chunk_fn=_seq([_transcribed(), _admission()]), speech_sec=30.0)
+        assert False, "expected GpuAdmissionError (→ bounded delayed retry)"
+    except GpuAdmissionError:
+        pass
+
+
+def test_successful_retry_completes_normally():
+    # a re-run (the retry) that transcribes everything completes with no incompleteness warning.
+    r = _run(diar=_diar_n(4), chunk_fn=_seq([_transcribed()] * 4), speech_sec=30.0)
+    assert r["transcription"]["complete"] is True
+    assert not any(w.startswith("transcription_") for w in r["warnings"])
+
+
+def test_completeness_exposed_in_public_and_webhook():
+    import backend.public as public
+    r = _run(diar=_diar_n(4),
+             chunk_fn=_seq([_transcribed(), _transcribed(), _transcribed(), _unresolved()]), speech_sec=30.0)
+    job = {"id": "j1", "status": "done", "stage": "Done", "result": r}
+    pub = public.public_result(job)
+    assert pub["completeness"]["transcription"]["complete"] is True
+    assert pub["completeness"]["transcription"]["unresolved_chunks"] == 1
+    assert "transcription_ambiguous_empty" in pub["warnings"]
+    wh = public.webhook_result(job)                   # camelCased contract with rhymecall
+    assert wh["completeness"]["transcription"]["unresolvedChunks"] == 1
+    assert wh["completeness"]["transcription"]["complete"] is True
+
+
 if __name__ == "__main__":
     for fn in [v for k, v in sorted(globals().items()) if k.startswith("test_")]:
         fn()

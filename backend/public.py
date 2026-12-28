@@ -66,6 +66,13 @@ def public_result(job: dict) -> dict:
         # VAD gate: true when the recording was blank (no speech) and the pipeline was skipped.
         "no_speech": bool(r.get("no_speech", False)),
         "speech_seconds": r.get("speech_seconds"),
+        # P0.18 #3: surface the existing completeness counts + warnings in the public payload (and thus
+        # the webhook, via _camelize) — additive only; no existing field removed/renamed.
+        "warnings": r.get("warnings", []) or [],
+        "completeness": {
+            "transcription": r.get("transcription", {}) or {},
+            "translation": r.get("translation", {}) or {},
+        },
     })
     return out
 
@@ -108,6 +115,9 @@ def status_result(job: dict) -> dict:
         "transcript_ready": bool(r.get("turns")),
         "summary_ready": bool((r.get("summary") or {}).get("summary")),
         "analytics_ready": bool((r.get("analytics") or {}).get("scorecard")),
+        # P0.18 #3: completeness flags for the polling path (additive).
+        "transcription_complete": (r.get("transcription") or {}).get("complete"),
+        "translation_complete": (r.get("translation") or {}).get("complete"),
     }
 
 

@@ -96,6 +96,10 @@ MAX_ASR_RECOVERY_ATTEMPTS = int(os.getenv("V2_MAX_ASR_RECOVERY_ATTEMPTS", "2"))
 # P0.18: a chunk with at least this much VAD-detected speech is treated as containing speech; an empty
 # transcript for it is UNRESOLVED (not silence). Below it, an empty transcript is CONFIRMED SILENCE.
 MIN_CHUNK_SPEECH_S = float(os.getenv("V2_MIN_CHUNK_SPEECH_S", "0.3"))
+# Provisional safeguard: a recording is materially incomplete if unresolved speech turns are >= this
+# fraction of (transcribed + unresolved) turns. 0.5 ⇒ "unresolved >= transcribed". Subject to Box's
+# real-recording validation.
+UNRESOLVED_MATERIAL_RATIO = float(os.getenv("V2_UNRESOLVED_MATERIAL_RATIO", "0.5"))
 
 
 def _is_clean_attempt(a) -> bool:
@@ -127,10 +131,20 @@ def _classify_empty_chunk(chunk_speech_s, attempts) -> str:
 
 def _material_incomplete(crashed: int, unresolved: int, transcribed: int) -> bool:
     """P0.18 (follow-up) #6: a recording is MATERIALLY incomplete — and must not be a clean success —
-    only when speech was LOST to engine crashes, OR it produced NO usable transcript at all while speech
-    was present. An isolated ambiguous empty among transcribed turns is delivered WITH warnings (not a
-    failure) and is never silently dropped. Reuses existing signals; no arbitrary fraction threshold."""
-    return (crashed > 0) or (transcribed == 0 and unresolved > 0)
+    when:
+      - speech was LOST to unrecoverable engine crashes, OR
+      - it produced NO usable transcript at all while speech was present (zero transcribed, some
+        unresolved), OR
+      - unresolved speech turns are at least half of the (transcribed + unresolved) speech turns
+        (i.e. unresolved >= transcribed) — a provisional 50% safeguard, subject to Box's real-recording
+        validation; tune via V2_UNRESOLVED_MATERIAL_RATIO.
+    An ISOLATED unresolved turn below that ratio is delivered WITH warnings (not a failure), never
+    silently dropped. Low-VAD ambiguous empties are counted separately and never gate on their own."""
+    if crashed > 0:
+        return True
+    if unresolved <= 0:
+        return False
+    return unresolved >= max(1, int(round((transcribed + unresolved) * UNRESOLVED_MATERIAL_RATIO)))
 
 
 def _fallback_warning(primary, chosen, attempts):
@@ -625,7 +639,7 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         "batch_stats": batch_stats,                   # P0.13 defect 9: per-batch sizes/padding/retries/loops
         "translation": translation_status,           # P0.14: English completeness (gates job success)
         "transcription": {                            # P0.16/P0.18: native-ASR completeness (gates success)
-            "complete": not _material_incomplete,
+            "complete": not _incomplete,              # _incomplete = _material_incomplete(...) result
             "failed_chunks": _crashed,                # speech lost to engine crashes (material)
             "unresolved_chunks": _unresolved,         # clean-empty with speech/unavailable VAD (ambiguous)
             "empty_no_speech_chunks": _empty_no_speech,   # clean-empty with low VAD (likely silence)
