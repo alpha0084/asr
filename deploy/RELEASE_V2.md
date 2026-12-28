@@ -1,6 +1,6 @@
 # ASR V2 — Release Candidate
 
-**Branch:** `feat/asr-v2`   **RC HEAD:** `d0f3532`   **Pipeline:** fully self-hosted (Indic-Transcribe Core + Whisper + Qwen via dedicated Ollama). **No Gemini / no paid fallback.**
+**Branch:** `feat/asr-v2`   **RC HEAD:** `e18708d`   **Pipeline:** fully self-hosted (Indic-Transcribe Core + Whisper + Qwen via dedicated Ollama). **No Gemini / no paid fallback.**
 
 V2 is **activation-gated and default-OFF**: the production image can be deployed with V2 code resident while the box keeps serving V1, and is flipped to V2 only via environment flags after the gates pass. Rollback is a one-line env change + redeploy.
 
@@ -20,6 +20,7 @@ V2 is **activation-gated and default-OFF**: the production image can be deployed
 | Alternate-engine ASR recovery + completeness gate (P0.16) | `0043a98` |
 | **RC hardening:** partial-reclaim prompt refusal, transient conn/5xx, bounded lock order | `cdfe00a` |
 | **P0.18:** silence vs unresolved-speech classification (VAD evidence); `_engine_from_label` recovery-suffix | `d0f3532` |
+| **P0.18 follow-up:** clean-execution primary signal (VAD secondary), material-vs-ambiguous completeness gate | `e18708d` |
 
 **CPU test suite: 169 passing.** Real-PostgreSQL integration: 28 scenarios (run on the box; skip without `TEST_DATABASE_URL`).
 
@@ -102,26 +103,29 @@ Merge the base + V2-prod override so the existing `pgdata`/`appdata` (queue back
   OLLAMA_MODEL=qwen2.5:7b
   ```
 
-**MANDATORY model seeding BEFORE activation** — V2 refuses to start / will stall admission if the weights aren't present. Seed and verify all three, then activate:
-```bash
-# Qwen into the DEDICATED ollama-v2 volume (translation/summary/analytics):
-docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml \
-  exec ollama-v2 ollama pull qwen2.5:7b
-docker compose -p asr ... exec ollama-v2 ollama list     # verify qwen2.5:7b present
-
-# Indic-Transcribe Core + Whisper weights must be present in the mounted model cache (gated HF snapshot).
-# Verify Core is fully ready (weights load) — V2_PRIMARY_FULL_READINESS makes this a startup gate:
-docker compose -p asr ... exec app python -c "from backend.engines.asr import indic_core as c; c._IndicTranscribeEngine('indic_core','bodhan-ai/indic-transcribe-core',False).assert_primary_ready(full=True); print('core OK')"
-```
+**MANDATORY model seeding BEFORE activation.** The `V2_PRIMARY_FULL_READINESS` startup gate loads the
+Indic-Core WEIGHTS when V2 is enabled, and translation needs Qwen resident — so **all weights must exist
+before the readiness check / activation**, or the app refuses to start / stalls admission. Seed in this
+ORDER (weights first, readiness check last), with V2 still OFF:
 
 ```bash
-# Step 0 — build the V2 image + dedicated Ollama, V2 still OFF (durable ingest begins preserving audio):
+# Step 0 — build the V2 image + dedicated Ollama, V2 OFF (durable ingest begins preserving audio):
 V2_DURABLE_INGEST=true ASR_V2_ENABLED=false \
   docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d --build app ollama-v2
 
-# Step 1 — seed + verify models (see "MANDATORY model seeding" above). Do NOT proceed until all three verify.
+# Step 1a — SEED WEIGHTS FIRST (must exist before any readiness check):
+#   (i) Indic-Transcribe Core + Whisper snapshots present in the mounted model cache (gated HF snapshot);
+#   (ii) Qwen into the DEDICATED ollama-v2 volume:
+docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml \
+  exec ollama-v2 ollama pull qwen2.5:7b
 
-# Step 2 — ACTIVATE V2 after the gates pass (set the keys in deploy/.env, then redeploy `app`):
+# Step 1b — VERIFY all three are present BEFORE activating (run only after 1a completes):
+docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml \
+  exec ollama-v2 ollama list                              # expect qwen2.5:7b
+docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml \
+  exec app python -c "from backend.engines.asr import indic_core as c; c._IndicTranscribeEngine('indic_core','bodhan-ai/indic-transcribe-core',False).assert_primary_ready(full=True); print('core weights OK')"
+
+# Step 2 — ACTIVATE only after Step 1b passes: set the keys in deploy/.env, then redeploy `app`:
 docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d app
 ```
 
@@ -149,12 +153,22 @@ ASR_V2_ENABLED=false
 docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d app
 ```
 
-**B. Image rollback (last known-good maintenance image).** Pin `app` to the verified image and redeploy with V1 flags:
+**B. Image rollback (last known-good maintenance image).** The `app` service **hardcodes
+`image: asr-app-v2:latest`** and has a `build:` section — there is **no `ASR_APP_IMAGE` variable**, so
+setting one does nothing. Roll back by pointing that tag at the verified image and recreating **without
+rebuilding**, then verifying the effective image before it serves traffic:
 ```bash
-# verified-good rollback image:
-ASR_APP_IMAGE=asr-app:maint-c13ee74 \
-  docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d app
-# (or set `image: asr-app:maint-c13ee74` for the app service, then `up -d app`)
+# 1. restore the V1 flags in deploy/.env first (see "Always restore the V1 flags" below).
+# 2. point the compose-referenced tag at the verified maintenance image:
+docker tag asr-app:maint-c13ee74 asr-app-v2:latest
+# 3. VERIFY the retag BEFORE starting — the two image IDs must be identical:
+docker image inspect --format '{{.Id}}' asr-app:maint-c13ee74
+docker image inspect --format '{{.Id}}' asr-app-v2:latest        # must equal the line above
+# 4. recreate app from the retagged image WITHOUT invoking the Dockerfile:
+docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d --no-build app
+# 5. confirm the RUNNING container is on the verified image:
+docker inspect --format '{{.Config.Image}} {{.Image}}' "$(docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml ps -q app)"
+#    the second field (image ID) must match asr-app:maint-c13ee74 from step 3.
 ```
 
 - **Always restore the V1 flags** (`ASR_PIPELINE_VERSION=v1`, `ASR_V2_ENABLED=false`) in `deploy/.env` as part of rollback — the fail-closed startup guard only permits `(v1,false)` or `(v2,true)`, so a half-reverted env refuses to start rather than silently mis-run.
@@ -178,4 +192,4 @@ ASR_APP_IMAGE=asr-app:maint-c13ee74 \
 
 ## 6. Freeze
 
-Development is **frozen** at `d0f3532`. No further changes unless Box identifies a **measured release-blocking defect**; each such fix lands as an independent commit with a regression test and this document's ledger updated.
+Development is **frozen** at `e18708d`. No further changes unless Box identifies a **measured release-blocking defect**; each such fix lands as an independent commit with a regression test and this document's ledger updated.
