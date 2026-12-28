@@ -1,6 +1,6 @@
 # ASR V2 — Release Candidate
 
-**Branch:** `feat/asr-v2`   **RC HEAD:** `e18708d`   **Pipeline:** fully self-hosted (Indic-Transcribe Core + Whisper + Qwen via dedicated Ollama). **No Gemini / no paid fallback.**
+**Branch:** `feat/asr-v2`   **RC HEAD:** `845b15e`   **Pipeline:** fully self-hosted (Indic-Transcribe Core + Whisper + Qwen via dedicated Ollama). **No Gemini / no paid fallback.**
 
 V2 is **activation-gated and default-OFF**: the production image can be deployed with V2 code resident while the box keeps serving V1, and is flipped to V2 only via environment flags after the gates pass. Rollback is a one-line env change + redeploy.
 
@@ -21,8 +21,9 @@ V2 is **activation-gated and default-OFF**: the production image can be deployed
 | **RC hardening:** partial-reclaim prompt refusal, transient conn/5xx, bounded lock order | `cdfe00a` |
 | **P0.18:** silence vs unresolved-speech classification (VAD evidence); `_engine_from_label` recovery-suffix | `d0f3532` |
 | **P0.18 follow-up:** clean-execution primary signal (VAD secondary), material-vs-ambiguous completeness gate | `e18708d` |
+| **P0.18 blocker fix:** `not <fn>` → `not _incomplete`; 50% safeguard; completeness in public/webhook; integration tests | `845b15e` |
 
-**CPU test suite: 169 passing.** Real-PostgreSQL integration: 28 scenarios (run on the box; skip without `TEST_DATABASE_URL`).
+**CPU test suite: 184 passing** (incl. integration tests through the actual `transcribe_only_v2` result construction). Real-PostgreSQL integration: 28 scenarios (run on the box; skip without `TEST_DATABASE_URL`).
 
 ---
 
@@ -113,19 +114,17 @@ ORDER (weights first, readiness check last), with V2 still OFF:
 V2_DURABLE_INGEST=true ASR_V2_ENABLED=false \
   docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d --build app ollama-v2
 
-# Step 1a — SEED WEIGHTS FIRST (must exist before any readiness check):
-#   (i) Indic-Transcribe Core + Whisper snapshots present in the mounted model cache (gated HF snapshot);
-#   (ii) Qwen into the DEDICATED ollama-v2 volume:
-docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml \
-  exec ollama-v2 ollama pull qwen2.5:7b
+# Step 1a — SEED WEIGHTS FIRST (Qwen + Indic-Core + Whisper), CPU download, safe while V1 serves:
+bash deploy/seed_v2_models.sh
 
-# Step 1b — VERIFY all three are present BEFORE activating (run only after 1a completes):
+# Step 1b — GPU FULL-READINESS CHECK — run ONLY WHILE V1 IS SAFELY PAUSED (it loads Core weights onto the
+#   GPU and would contend with a serving V1). Pause transcription, verify, then resume if staying on V1:
+curl -fsS -X POST http://localhost:8000/admin/maintenance/pause     # pause V1 transcription (drain)
 docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml \
-  exec ollama-v2 ollama list                              # expect qwen2.5:7b
-docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml \
-  exec app python -c "from backend.engines.asr import indic_core as c; c._IndicTranscribeEngine('indic_core','bodhan-ai/indic-transcribe-core',False).assert_primary_ready(full=True); print('core weights OK')"
+  exec app python -c "from backend.engines.asr import indic_core as c; c.assert_primary_ready(full=True); print('core weights OK')"
+#   (if NOT activating now, resume V1: POST /admin/maintenance/resume)
 
-# Step 2 — ACTIVATE only after Step 1b passes: set the keys in deploy/.env, then redeploy `app`:
+# Step 2 — ACTIVATE only after 1a seeded + 1b passed: set the keys in deploy/.env, then redeploy `app`:
 docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d app
 ```
 
@@ -159,16 +158,19 @@ setting one does nothing. Roll back by pointing that tag at the verified image a
 rebuilding**, then verifying the effective image before it serves traffic:
 ```bash
 # 1. restore the V1 flags in deploy/.env first (see "Always restore the V1 flags" below).
-# 2. point the compose-referenced tag at the verified maintenance image:
+# 2. PRESERVE the current V2 image under a commit-specific tag BEFORE retagging (so the retag doesn't
+#    orphan it and you can roll forward again without a rebuild):
+docker tag asr-app-v2:latest asr-app-v2:845b15e
+# 3. point the compose-referenced tag at the verified maintenance image:
 docker tag asr-app:maint-c13ee74 asr-app-v2:latest
-# 3. VERIFY the retag BEFORE starting — the two image IDs must be identical:
+# 4. VERIFY the retag BEFORE starting — the two image IDs must be identical:
 docker image inspect --format '{{.Id}}' asr-app:maint-c13ee74
 docker image inspect --format '{{.Id}}' asr-app-v2:latest        # must equal the line above
-# 4. recreate app from the retagged image WITHOUT invoking the Dockerfile:
+# 5. recreate app from the retagged image WITHOUT invoking the Dockerfile:
 docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d --no-build app
-# 5. confirm the RUNNING container is on the verified image:
+# 6. confirm the RUNNING container is on the verified image:
 docker inspect --format '{{.Config.Image}} {{.Image}}' "$(docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml ps -q app)"
-#    the second field (image ID) must match asr-app:maint-c13ee74 from step 3.
+#    the second field (image ID) must match asr-app:maint-c13ee74 from step 4.
 ```
 
 - **Always restore the V1 flags** (`ASR_PIPELINE_VERSION=v1`, `ASR_V2_ENABLED=false`) in `deploy/.env` as part of rollback — the fail-closed startup guard only permits `(v1,false)` or `(v2,true)`, so a half-reverted env refuses to start rather than silently mis-run.
@@ -192,4 +194,4 @@ docker inspect --format '{{.Config.Image}} {{.Image}}' "$(docker compose -p asr 
 
 ## 6. Freeze
 
-Development is **frozen** at `e18708d`. No further changes unless Box identifies a **measured release-blocking defect**; each such fix lands as an independent commit with a regression test and this document's ledger updated.
+Development is **frozen** at `845b15e`. No further changes unless Box identifies a **measured release-blocking defect**; each such fix lands as an independent commit with a regression test and this document's ledger updated.
