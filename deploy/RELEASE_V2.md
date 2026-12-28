@@ -1,6 +1,6 @@
 # ASR V2 — Release Candidate
 
-**Branch:** `feat/asr-v2`   **RC HEAD:** `cdfe00a`   **Pipeline:** fully self-hosted (Indic-Transcribe Core + Whisper + Qwen via dedicated Ollama). **No Gemini / no paid fallback.**
+**Branch:** `feat/asr-v2`   **RC HEAD:** `d0f3532`   **Pipeline:** fully self-hosted (Indic-Transcribe Core + Whisper + Qwen via dedicated Ollama). **No Gemini / no paid fallback.**
 
 V2 is **activation-gated and default-OFF**: the production image can be deployed with V2 code resident while the box keeps serving V1, and is flipped to V2 only via environment flags after the gates pass. Rollback is a one-line env change + redeploy.
 
@@ -19,6 +19,7 @@ V2 is **activation-gated and default-OFF**: the production image can be deployed
 | GPU admission: idle-eviction + prompt refusal + delayed retry (P0.14 Priority 2) | `0a0ec7d` |
 | Alternate-engine ASR recovery + completeness gate (P0.16) | `0043a98` |
 | **RC hardening:** partial-reclaim prompt refusal, transient conn/5xx, bounded lock order | `cdfe00a` |
+| **P0.18:** silence vs unresolved-speech classification (VAD evidence); `_engine_from_label` recovery-suffix | `d0f3532` |
 
 **CPU test suite: 169 passing.** Real-PostgreSQL integration: 28 scenarios (run on the box; skip without `TEST_DATABASE_URL`).
 
@@ -85,37 +86,78 @@ V2 is **activation-gated and default-OFF**: the production image can be deployed
 
 Merge the base + V2-prod override so the existing `pgdata`/`appdata` (queue backlog + model caches) carry over unchanged. DB schema is **idempotent** (`db.init_db()` runs `CREATE TABLE/ADD COLUMN IF NOT EXISTS` — 33 statements; no destructive migration, no manual SQL). The retry columns (`next_attempt_at`, `request_params` jsonb) already exist.
 
+**Production invariants (use these exactly):**
+- **Compose project name:** always `-p asr` (so the stack maps onto the existing `asr_*` volumes/containers — a different/implicit project name forks a new empty stack and strips the queue + caches).
+- **Production env file:** `deploy/.env` in the compose project directory on the box — auto-loaded by `docker compose`. **Persist activation + batch configuration there** (not just inline shell), so a restart/redeploy keeps V2 active with the validated settings. Minimum keys once activated:
+  ```ini
+  # deploy/.env  (production)
+  ASR_PIPELINE_VERSION=v2
+  ASR_V2_ENABLED=true
+  V2_DURABLE_INGEST=true
+  V2_REQUIRE_PRIMARY=true
+  V2_PRIMARY_FULL_READINESS=true
+  V2_INDIC_BATCH_SIZE=1            # raise to 16 ONLY after Box validates on GPU
+  V2_INDIC_BATCH_VRAM_MB_PER_CHUNK_SECOND=2
+  OLLAMA_HOST=ollama-v2:11434
+  OLLAMA_MODEL=qwen2.5:7b
+  ```
+
+**MANDATORY model seeding BEFORE activation** — V2 refuses to start / will stall admission if the weights aren't present. Seed and verify all three, then activate:
+```bash
+# Qwen into the DEDICATED ollama-v2 volume (translation/summary/analytics):
+docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml \
+  exec ollama-v2 ollama pull qwen2.5:7b
+docker compose -p asr ... exec ollama-v2 ollama list     # verify qwen2.5:7b present
+
+# Indic-Transcribe Core + Whisper weights must be present in the mounted model cache (gated HF snapshot).
+# Verify Core is fully ready (weights load) — V2_PRIMARY_FULL_READINESS makes this a startup gate:
+docker compose -p asr ... exec app python -c "from backend.engines.asr import indic_core as c; c._IndicTranscribeEngine('indic_core','bodhan-ai/indic-transcribe-core',False).assert_primary_ready(full=True); print('core OK')"
+```
+
 ```bash
 # Step 0 — build the V2 image + dedicated Ollama, V2 still OFF (durable ingest begins preserving audio):
 V2_DURABLE_INGEST=true ASR_V2_ENABLED=false \
-  docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d --build app ollama-v2
+  docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d --build app ollama-v2
 
-# Step 1 — pull the primary + LLM models into the dedicated Ollama volume (one-time):
-docker exec -it <ollama-v2> ollama pull qwen2.5:7b
-#   (Indic Core / Whisper weights load from their gated snapshot caches at first use / startup readiness)
+# Step 1 — seed + verify models (see "MANDATORY model seeding" above). Do NOT proceed until all three verify.
 
-# Step 2 — ACTIVATE V2 after the gates pass (batching stays at size 1):
-ASR_PIPELINE_VERSION=v2 ASR_V2_ENABLED=true V2_DURABLE_INGEST=true \
-  docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d app
+# Step 2 — ACTIVATE V2 after the gates pass (set the keys in deploy/.env, then redeploy `app`):
+docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d app
 ```
 
 **Verify after activation:** `/health` (uptime reset), a known recording transcribes end-to-end with native + English, `speaker_roles` present, `result.transcription.complete == true` and `result.translation.complete == true`, and no recording stuck in `running`.
 
-**Enabling optimized batching (only after Box validates size 16 on GPU):**
+**Enabling optimized batching (only after Box validates size 16 on GPU):** set `V2_INDIC_BATCH_SIZE=16` in `deploy/.env`, then
 ```bash
-V2_INDIC_BATCH_SIZE=16 docker compose -f ... -f ... up -d app   # no rebuild needed
+docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d app   # no rebuild needed
 ```
 
 ---
 
-## 4. Rollback (one line + redeploy)
+## 4. Rollback
 
+Two options, both leave the queue + volumes intact:
+
+**A. Flag rollback (same image, fastest).** Restore the V1 environment in `deploy/.env` and redeploy:
+```ini
+# deploy/.env — restore V1 flags (edit in place; don't just override inline, or a later restart re-activates V2)
+ASR_PIPELINE_VERSION=v1
+ASR_V2_ENABLED=false
+# V2_DURABLE_INGEST may stay true (harmless under V1); all other V2_* keys are ignored by V1.
+```
 ```bash
-ASR_V2_ENABLED=false ASR_PIPELINE_VERSION=v1 \
-  docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d app
+docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d app
 ```
 
-- Durable ingest can stay on during rollback (harmless; keeps preserving audio).
+**B. Image rollback (last known-good maintenance image).** Pin `app` to the verified image and redeploy with V1 flags:
+```bash
+# verified-good rollback image:
+ASR_APP_IMAGE=asr-app:maint-c13ee74 \
+  docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d app
+# (or set `image: asr-app:maint-c13ee74` for the app service, then `up -d app`)
+```
+
+- **Always restore the V1 flags** (`ASR_PIPELINE_VERSION=v1`, `ASR_V2_ENABLED=false`) in `deploy/.env` as part of rollback — the fail-closed startup guard only permits `(v1,false)` or `(v2,true)`, so a half-reverted env refuses to start rather than silently mis-run.
 - No schema down-migration is needed — the additive columns are ignored by V1.
 - In-flight V2 requeues (`next_attempt_at`) are inert under V1; `requeue_running()` on restart returns any interrupted `running` row to `queued`.
 - Recordings already captured to `data/recordings/<tenant>/` are preserved regardless of pipeline.
@@ -136,4 +178,4 @@ ASR_V2_ENABLED=false ASR_PIPELINE_VERSION=v1 \
 
 ## 6. Freeze
 
-Development is **frozen** at `cdfe00a`. No further changes unless Box identifies a **measured release-blocking defect**; each such fix lands as an independent commit with a regression test and this document's ledger updated.
+Development is **frozen** at `d0f3532`. No further changes unless Box identifies a **measured release-blocking defect**; each such fix lands as an independent commit with a regression test and this document's ledger updated.
