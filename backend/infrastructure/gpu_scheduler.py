@@ -174,25 +174,28 @@ def gpu_slot(est_vram_mb=0, label: str = "", fail_open: bool | None = None):
                     break
                 # Short on VRAM: FIRST try to reclaim idle, unpinned V2 engines + the allocator cache
                 # (the stall was admission waiting for memory that only frees once the idle model is
-                # evicted). Recheck immediately if that freed anything.
+                # evicted). Try reclaim exactly once, then recheck IN PLACE.
                 if _reclaimer is not None and not tried_reclaim:
                     tried_reclaim = True
                     freed = _safe_reclaim(label)
                     est, reason = _resolve_est(est_vram_mb)   # refresh (model may now be the only resident)
-                    if freed > 0:
-                        log.info("gpu_slot[%s]: reclaimed ~%dMB from idle engines — rechecking", label, int(freed))
-                        continue
-                    # We hold the ONLY GPU slot, so no other V2 work will release memory, and reclaim
-                    # freed nothing more. The shortfall is structural (pinned Core / external V1). Refuse
-                    # PROMPTLY instead of blocking the worker for the full deadline (P0.14 Priority 2 / #5).
+                    need = est + GPU_RESERVE_MB
+                    free = free_vram_mb()
+                    if free is not None and free >= need:
+                        log.info("gpu_slot[%s]: reclaimed ~%dMB — admitting", label, int(freed))
+                        break
+                    # Reclaim ran but we're STILL short — whether it freed nothing OR freed some but not
+                    # enough (PARTIAL). We hold the ONLY GPU slot, so no other V2 work will release more,
+                    # and the remainder is structural (pinned Core / external V1). Refuse PROMPTLY rather
+                    # than block the worker for the full deadline (Box review of 0a0ec7d; Priority 2 #5).
                     if fo:
-                        log.warning("gpu_slot[%s]: low VRAM (free=%s need=%s) reclaim exhausted — "
-                                    "proceeding (FAIL_OPEN)", label, free, need)
+                        log.warning("gpu_slot[%s]: low VRAM (free=%s need=%s) reclaim freed ~%dMB but still "
+                                    "insufficient — proceeding (FAIL_OPEN)", label, free, need, int(freed))
                         break
                     raise GpuAdmissionError(
                         f"gpu_slot[{label}]: insufficient VRAM (free={free}MB need={need}MB est={est}MB "
-                        f"reason={reason}); reclaim freed nothing — rejected promptly (no idle V2 memory "
-                        f"to free; held by pinned/V1)")
+                        f"reason={reason}); reclaim freed ~{int(freed)}MB, still short — rejected promptly "
+                        f"(no further idle V2 memory to free; held by pinned/V1)")
                 if time.time() > deadline:
                     if fo:
                         log.warning("gpu_slot[%s]: low VRAM (free=%s need=%s est=%s:%s) — proceeding "

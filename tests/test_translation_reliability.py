@@ -188,6 +188,14 @@ class _FakeReadTimeout(Exception):            # name contains "Timeout" → _is_
     pass
 
 
+class _FakeConnError(Exception):              # name contains "Conn" → _is_transient_conn() True
+    pass
+
+
+class _Fake5xx(Exception):
+    status_code = 503
+
+
 class _FakeClient:
     """Stands in for ollama.Client: records its per-call timeout + whether it was closed."""
     created: list = []
@@ -201,6 +209,8 @@ class _FakeClient:
     def chat(self, **kw):
         if self.behavior == "timeout":
             raise _FakeReadTimeout("read operation timed out")
+        if self.behavior == "conn":
+            raise _FakeConnError("[Errno 111] Connection refused")
         return {"done_reason": "stop", "message": {"content": '{"items":[{"i":0,"text":"T0"}]}'}}
 
     def close(self):
@@ -277,8 +287,27 @@ def test_budgets_scale_with_recording_length():
        "50-batch recording fully translated (budget scaled, not capped at the 40-call floor)")
 
 
+def test_transient_conn_classifier():
+    # Box 0a0ec7d review #2: connection-refused/reset and HTTP 5xx are RETRYABLE, not hard parse failures.
+    cls = OllamaTranslator._is_transient_conn
+    ck(cls(_FakeConnError("Connection refused")) is True, "connection error → transient")
+    ck(cls(_Fake5xx("bad gateway")) is True, "HTTP 5xx → transient")
+    ck(cls(ValueError("bad json")) is False, "genuine parse/content error → NOT transient")
+
+
+def test_conn_error_tagged_transient_not_hard():
+    # a connection failure must leave the window unresolved+flagged, tagged :transient so the lifecycle
+    # retries (not :hard, which would never retry).
+    out = {o.i: o for o in _timeout_translator("conn").translate(_items(1))}
+    w = out[10].warnings
+    ck(out[10].text == "" and w, f"unresolved + flagged on connection failure: {w}")
+    ck(any(x.endswith(":transient") for x in w), f"connection failure tagged :transient (retryable): {w}")
+    ck(not any(x.endswith(":hard") for x in w), "connection failure must NOT be tagged :hard")
+
+
 if __name__ == "__main__":
-    for fn in (test_truncation_retries_down_to_singletons, test_total_failure_no_fabrication,
+    for fn in (test_transient_conn_classifier, test_conn_error_tagged_transient_not_hard,
+               test_truncation_retries_down_to_singletons, test_total_failure_no_fabrication,
                test_missing_ids_retried, test_duplicate_ids_ignored,
                test_partial_batch_preserved_and_completed, test_output_token_budget_splits_batches,
                test_unicode_safe_oversized_splitting, test_truncation_done_reason_detected,

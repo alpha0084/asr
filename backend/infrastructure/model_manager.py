@@ -96,14 +96,26 @@ def _engine_from_label(label: str) -> str | None:
     return None
 
 
+RECLAIM_LOCK_WAIT_S = float(os.getenv("V2_RECLAIM_LOCK_WAIT_S", "5"))
+
+
 def reclaim_idle(label: str = "") -> float:
     """gpu_scheduler reclaim hook: evict idle, UNPINNED V2 engines (NEVER pinned Core, NEVER the engine
     we're admitting, NEVER production V1 — which isn't managed here) and release the allocator cache.
-    Called while the caller HOLDS the GPU lock, so no engine is mid-inference → every resident unpinned
-    engine is genuinely idle. Returns MB freed (best-effort)."""
+    Called while the caller HOLDS the gpu_scheduler lock, so no engine is mid-inference → every resident
+    unpinned engine is genuinely idle. Returns MB freed (best-effort).
+
+    Lock-ordering safety: the normal load path is get_asr (holds this _lock) → registry.get → load() →
+    gpu_slot (wants the gpu lock), i.e. mm→gpu; this reclaim path is gpu_slot (holds gpu) → reclaim
+    (wants mm), i.e. gpu→mm. To avoid an AB-BA deadlock we acquire _lock with a BOUNDED timeout here and
+    simply skip reclaim (return 0 → admission refuses promptly) if it can't be taken in time."""
     from .gpu_scheduler import free_vram_mb
     protect = _engine_from_label(label)
-    with _lock:
+    if not _lock.acquire(timeout=RECLAIM_LOCK_WAIT_S):
+        log.warning("reclaim: model_manager lock busy >%.0fs — skipping reclaim (avoids lock inversion)",
+                    RECLAIM_LOCK_WAIT_S)
+        return 0.0
+    try:
         before = free_vram_mb() or 0
         victims = [n for n in list(_last_used) if n not in PINNED and n != protect]
         for n in victims:
@@ -112,6 +124,8 @@ def reclaim_idle(label: str = "") -> float:
             _last_used.pop(n, None)
         release_cache()
         after = free_vram_mb() or 0
+    finally:
+        _lock.release()
     return max(0.0, after - before)
 
 

@@ -146,6 +146,21 @@ class OllamaTranslator(BaseTranslator):
     def _is_timeout(e: Exception) -> bool:
         return isinstance(e, TimeoutError) or "timeout" in type(e).__name__.lower()
 
+    @staticmethod
+    def _is_transient_conn(e: Exception) -> bool:
+        """A server-side/transport failure worth a retry (connection refused/reset, protocol error, or an
+        HTTP 5xx from ollama) — as opposed to a genuine parse error. (Box review of 0a0ec7d.)"""
+        name = type(e).__name__.lower()
+        if any(k in name for k in ("connect", "connection", "remoteprotocol", "readerror", "pooltimeout")):
+            return True
+        if "refused" in str(e).lower() or "reset by peer" in str(e).lower():
+            return True
+        code = getattr(e, "status_code", None) or getattr(getattr(e, "response", None), "status_code", None)
+        try:
+            return code is not None and 500 <= int(code) < 600
+        except (TypeError, ValueError):
+            return False
+
     def _chat_json(self, prompt: str) -> dict:
         """One model call whose HTTP timeout == the REMAINING translation deadline (min REQUEST_TIMEOUT).
         The per-request timeout bounds AND closes the connection synchronously — no worker thread, so
@@ -211,8 +226,11 @@ class OllamaTranslator(BaseTranslator):
         except TranslationTimeout:
             stats["timeouts"] += 1                       # hung endpoint, bounded by remaining deadline
             return {}, list(subs)
-        except Exception:
-            stats["parse_failures"] += 1
+        except Exception as e:
+            if self._is_transient_conn(e):               # connection refused / reset / 5xx → RETRYABLE
+                stats["conn_errors"] += 1
+            else:
+                stats["parse_failures"] += 1             # genuine parse/content error → hard
             return {}, list(subs)
         allowed = {s[0] for s in subs}
         got: dict[int, str] = {}
@@ -292,7 +310,7 @@ class OllamaTranslator(BaseTranslator):
         deadline_s = max(TRANSLATION_DEADLINE_FLOOR_S, n * TRANSLATION_DEADLINE_PER_BATCH_S)
         resolved: dict[int, str] = {}
         stats = {"calls": 0, "retries": 0, "parse_failures": 0, "truncations": 0, "timeouts": 0,
-                 "repetition_rejects": 0, "unresolved": 0, "budget_exhausted": 0,
+                 "repetition_rejects": 0, "unresolved": 0, "budget_exhausted": 0, "conn_errors": 0,
                  "max_calls": max_calls, "deadline": time.monotonic() + deadline_s}
         for batch in batches:
             self._resolve(batch, tgt_lang, resolved, stats)
@@ -301,7 +319,7 @@ class OllamaTranslator(BaseTranslator):
         # as :transient when the shortfall came from the server being slow/unreachable (timeouts or the
         # deadline/budget being exhausted) vs :hard for content causes (parse/truncation/repetition), so
         # the caller can decide whether a retry is worthwhile (P0.14 gap 1).
-        transient_call = bool(stats["timeouts"] or stats["budget_exhausted"])
+        transient_call = bool(stats["timeouts"] or stats["budget_exhausted"] or stats["conn_errors"])
         cause = "transient" if transient_call else "hard"
         sub_meta = {s[0]: (s[1], s[2]) for s in subs}
         warn: dict[int, list[str]] = {it.i: [] for it in items}
@@ -313,11 +331,12 @@ class OllamaTranslator(BaseTranslator):
                 warn[orig_i].append(f"translation_unresolved:window_{order}:{cause}")
 
         if any(stats[k] for k in ("parse_failures", "truncations", "timeouts", "repetition_rejects",
-                                  "unresolved", "budget_exhausted")):
+                                  "unresolved", "budget_exhausted", "conn_errors")):
             log.warning("translate: %d items, %d/%d calls (retries=%d truncations=%d timeouts=%d "
-                        "repetition=%d unresolved=%d budget_exhausted=%d)", len(items), stats["calls"],
-                        stats["max_calls"], stats["retries"], stats["truncations"], stats["timeouts"],
-                        stats["repetition_rejects"], stats["unresolved"], stats["budget_exhausted"])
+                        "repetition=%d unresolved=%d budget_exhausted=%d conn_errors=%d)", len(items),
+                        stats["calls"], stats["max_calls"], stats["retries"], stats["truncations"],
+                        stats["timeouts"], stats["repetition_rejects"], stats["unresolved"],
+                        stats["budget_exhausted"], stats["conn_errors"])
         out = []
         for it in items:
             ordered = [pieces[it.i].get(k, "") for k in range(counts[it.i])]
