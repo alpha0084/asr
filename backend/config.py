@@ -127,6 +127,9 @@ V2_INDIC_BATCH_SIZE = int(os.getenv("V2_INDIC_BATCH_SIZE", "1"))
 # reserve = 4000MB free needed), vs the old 4000+16×350 = 9600MB that made batching un-admittable.
 V2_INDIC_BATCH_BASE_VRAM_MB = int(os.getenv("V2_INDIC_BATCH_BASE_VRAM_MB", "1200"))
 V2_INDIC_BATCH_VRAM_MB_PER_CHUNK = int(os.getenv("V2_INDIC_BATCH_VRAM_MB_PER_CHUNK", "50"))
+# Per-row cost also scales with the PADDED duration (longest piece in the batch) — Box's increments grow
+# super-linearly with batch size on longer audio, so account for seconds-per-row, not just row count.
+V2_INDIC_BATCH_VRAM_MB_PER_CHUNK_SECOND = int(os.getenv("V2_INDIC_BATCH_VRAM_MB_PER_CHUNK_SECOND", "10"))
 
 # Autoscaling: when a backlog of recordings builds, temporarily raise the live worker count above
 # the admin-set resting baseline toward the backlog size — bounded by AUTOSCALE_MAX and the

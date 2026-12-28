@@ -53,6 +53,11 @@ services:
       # with an unusable primary that would silently fall back to Whisper for Malayalam.
       V2_REQUIRE_PRIMARY: "${V2_REQUIRE_PRIMARY:-true}"
       V2_PRIMARY_FULL_READINESS: "${V2_PRIMARY_FULL_READINESS:-true}"
+      # Bounded Indic-Core batch inference (P0.13 defect 10). Default size 1 = the EXISTING sequential
+      # path (zero behavior change); raise ONLY after Box validates accuracy + memory at a higher value.
+      # The VRAM-per-chunk estimate tunes GPU admission; both are initial candidates pending validation.
+      V2_INDIC_BATCH_SIZE: "${V2_INDIC_BATCH_SIZE:-1}"
+      V2_INDIC_BATCH_VRAM_MB_PER_CHUNK: "${V2_INDIC_BATCH_VRAM_MB_PER_CHUNK:-50}"
       # V2_GPU_FAIL_OPEN intentionally unset → GPU admission stays fail-closed.
 
 volumes:

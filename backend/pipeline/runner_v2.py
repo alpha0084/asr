@@ -201,12 +201,17 @@ def _batch_prepass(chunks, seg_langs, waveform, batch_size):
     from ..infrastructure import model_manager
 
     cache = {}
-    groups: dict = {}                                         # language -> [chunk indices], SAME language only
+    groups: dict = {}                                         # engine-language -> [chunk indices], SAME language
     for i, (ch, lang) in enumerate(zip(chunks, seg_langs)):
         primary = (route(lang) or [None])[0]
         if primary != "indic_core" or not is_available("indic_core"):
-            continue                                          # non-indic / unresolved → sequential path
-        groups.setdefault(lang, []).append(i)
+            continue                                          # non-indic → sequential path
+        # P0.13 defect 8: an unknown/None language can't be batched (encode_prompt(None) raises); keep it
+        # on the existing sequential identification path, never a forced guess.
+        eng_lang = _engine_language(lang)
+        if eng_lang is None:
+            continue
+        groups.setdefault(eng_lang, []).append(i)
     if not groups:
         return cache
     try:
@@ -361,6 +366,15 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         except Exception as e:
             log.warning("V2 batch pre-pass failed (%s) — full sequential transcription", e)
             batch_cache = {}
+    # P0.13 defect 9: surface the adapter's batch statistics in the result (not just logs) for the
+    # throughput/accuracy benchmark. Results within a language group share one stats dict; dedupe by id.
+    batch_stats = []
+    _seen_stats = set()
+    for res, _eng in batch_cache.values():
+        st = (res.quality or {}).get("batch_stats") if res else None
+        if st and id(st) not in _seen_stats:
+            _seen_stats.add(id(st))
+            batch_stats.append(st)
     for i, ch in enumerate(chunks):
         seg_lang = seg_langs[i]
         if i in batch_cache:                         # batched + quality-validated already
@@ -447,6 +461,7 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         "model_attempts": model_attempts,
         "warnings": warnings_v2,
         "performance": performance,
+        "batch_stats": batch_stats,                   # P0.13 defect 9: per-batch sizes/padding/retries/loops
         "params": {"pipeline": "v2", "audio_cleanup": ASR_V2_AUDIO_CLEANUP,
                    "audio_cleanup_filters": _effective_filters(), "stage_timings": timings,
                    "target_language": target_language},
