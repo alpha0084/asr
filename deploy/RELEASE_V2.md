@@ -1,6 +1,6 @@
 # ASR V2 — Release Candidate
 
-**Branch:** `feat/asr-v2`   **RC HEAD:** `845b15e`   **Pipeline:** fully self-hosted (Indic-Transcribe Core + Whisper + Qwen via dedicated Ollama). **No Gemini / no paid fallback.**
+**Branch:** `feat/asr-v2`   **RC HEAD:** `11db7b7`   **Pipeline:** fully self-hosted (Indic-Transcribe Core + Whisper + Qwen via dedicated Ollama). **No Gemini / no paid fallback.**
 
 V2 is **activation-gated and default-OFF**: the production image can be deployed with V2 code resident while the box keeps serving V1, and is flipped to V2 only via environment flags after the gates pass. Rollback is a one-line env change + redeploy.
 
@@ -22,8 +22,9 @@ V2 is **activation-gated and default-OFF**: the production image can be deployed
 | **P0.18:** silence vs unresolved-speech classification (VAD evidence); `_engine_from_label` recovery-suffix | `d0f3532` |
 | **P0.18 follow-up:** clean-execution primary signal (VAD secondary), material-vs-ambiguous completeness gate | `e18708d` |
 | **P0.18 blocker fix:** `not <fn>` → `not _incomplete`; 50% safeguard; completeness in public/webhook; integration tests | `845b15e` |
+| **P0.18 final:** admission retry on clean-empty+speech+refused fallback; ratio rounding removed; LID seeding + maintenance-PUT docs | `11db7b7` |
 
-**CPU test suite: 184 passing** (incl. integration tests through the actual `transcribe_only_v2` result construction). Real-PostgreSQL integration: 28 scenarios (run on the box; skip without `TEST_DATABASE_URL`).
+**CPU test suite: 188 passing** (incl. integration tests through the actual `transcribe_only_v2` result construction). Real-PostgreSQL integration: 28 scenarios (run on the box; skip without `TEST_DATABASE_URL`).
 
 ---
 
@@ -104,27 +105,33 @@ Merge the base + V2-prod override so the existing `pgdata`/`appdata` (queue back
   OLLAMA_MODEL=qwen2.5:7b
   ```
 
-**MANDATORY model seeding BEFORE activation.** The `V2_PRIMARY_FULL_READINESS` startup gate loads the
-Indic-Core WEIGHTS when V2 is enabled, and translation needs Qwen resident — so **all weights must exist
-before the readiness check / activation**, or the app refuses to start / stalls admission. Seed in this
-ORDER (weights first, readiness check last), with V2 still OFF:
+**MANDATORY model seeding BEFORE activation.** All required weights (see the inventory in
+`deploy/seed_v2_models.sh`: Indic-Core, Whisper large-v3 + large-v3-turbo, **speechbrain/
+lang-id-voxlingua107-ecapa**, Qwen) must exist in the shared cache BEFORE the readiness check / the flip,
+or the app refuses to start / stalls admission. Seeding does **NOT** require starting or replacing the
+production application — the current V1 app keeps serving while models land in the `appdata` volume.
 
 ```bash
-# Step 0 — build the V2 image + dedicated Ollama, V2 OFF (durable ingest begins preserving audio):
+# Step 1 — SEED FIRST, without touching the running prod app. seed_v2_models.sh BUILDS the V2 image (no
+#   `up` of app), seeds the shared appdata volume via a THROWAWAY container, and pulls Qwen into ollama-v2.
+#   OFFLINE (Box's validated procedure): LOCAL_MODELS=/path/to/copies MODELS_SHA256=/path/to/SHA256SUMS
+#   bash deploy/seed_v2_models.sh   (copies + checksum-verifies; no network / no gated token)
+#   ONLINE fallback: HF_TOKEN=<gated-core-token> bash deploy/seed_v2_models.sh
+bash deploy/seed_v2_models.sh
+
+# Step 2 — deploy the V2 IMAGE with V2 still OFF (durable ingest begins; V1 pipeline still serves):
 V2_DURABLE_INGEST=true ASR_V2_ENABLED=false \
   docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d --build app ollama-v2
 
-# Step 1a — SEED WEIGHTS FIRST (Qwen + Indic-Core + Whisper), CPU download, safe while V1 serves:
-bash deploy/seed_v2_models.sh
-
-# Step 1b — GPU FULL-READINESS CHECK — run ONLY WHILE V1 IS SAFELY PAUSED (it loads Core weights onto the
-#   GPU and would contend with a serving V1). Pause transcription, verify, then resume if staying on V1:
-curl -fsS -X POST http://localhost:8000/admin/maintenance/pause     # pause V1 transcription (drain)
+# Step 3 — GPU FULL-READINESS CHECKS — run ONLY WHILE TRANSCRIPTION IS PAUSED (they load Core/LID onto the
+#   GPU and would contend with the serving pipeline). Maintenance toggle is an AUTHENTICATED admin PUT on
+#   port 5530: PUT /admin/api/maintenance?paused=true|false  ($ADMIN = your admin auth header).
+curl -fsS -X PUT 'http://localhost:5530/admin/api/maintenance?paused=true' -H "$ADMIN"   # pause + drain
 docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml \
   exec app python -c "from backend.engines.asr import indic_core as c; c.assert_primary_ready(full=True); print('core weights OK')"
-#   (if NOT activating now, resume V1: POST /admin/maintenance/resume)
+curl -fsS -X PUT 'http://localhost:5530/admin/api/maintenance?paused=false' -H "$ADMIN"  # resume (if not flipping yet)
 
-# Step 2 — ACTIVATE only after 1a seeded + 1b passed: set the keys in deploy/.env, then redeploy `app`:
+# Step 4 — ACTIVATE only after Steps 1-3 pass: set the keys in deploy/.env, then redeploy `app`:
 docker compose -p asr -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d app
 ```
 
@@ -194,4 +201,4 @@ docker inspect --format '{{.Config.Image}} {{.Image}}' "$(docker compose -p asr 
 
 ## 6. Freeze
 
-Development is **frozen** at `845b15e`. No further changes unless Box identifies a **measured release-blocking defect**; each such fix lands as an independent commit with a regression test and this document's ledger updated.
+Development is **frozen** at `11db7b7`. No further changes unless Box identifies a **measured release-blocking defect**; each such fix lands as an independent commit with a regression test and this document's ledger updated.

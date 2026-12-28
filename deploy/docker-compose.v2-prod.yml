@@ -39,6 +39,9 @@ services:
       OLLAMA_HOST: "ollama-v2:11434"            # dedicated — NOT production Ollama
       OLLAMA_MODEL: "qwen2.5:7b"
       ASR_BACKEND: "cuda"
+      # persist the SpeechBrain VoxLingua107 LID weights in the shared cache (else re-downloaded each
+      # start / lost from /tmp). Seeded by deploy/seed_v2_models.sh into this exact path.
+      LID_CACHE_DIR: "/app/data/hf/sb_lid"
       # --- activation flags, default-OFF; set in the environment to activate (see header) ---
       ASR_PIPELINE_VERSION: "${ASR_PIPELINE_VERSION:-v1}"
       ASR_V2_ENABLED: "${ASR_V2_ENABLED:-false}"

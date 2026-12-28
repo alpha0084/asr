@@ -1,36 +1,68 @@
 #!/usr/bin/env bash
-# Seed the V2 models into the running stack's caches/volumes BEFORE activating V2.
-# Must complete (and verify) before the V2 full-readiness check / activation — V2 refuses to start
-# without the Indic-Core weights, and translation needs Qwen resident.
+# Seed the V2 models into the shared model-cache volume BEFORE activating V2.
 #
-# Usage (on the box, stack already up with V2 OFF):
-#   bash deploy/seed_v2_models.sh
+# Required offline model inventory (all must be present + readiness-checked before activation):
+#   - bodhan-ai/indic-transcribe-core           (gated HF snapshot; primary Indic ASR)
+#   - faster-whisper  large-v3  +  large-v3-turbo   (whisper_large_v3 / whisper_turbo)
+#   - speechbrain/lang-id-voxlingua107-ecapa    (VoxLingua107 spoken-LID; drives routing)
+#   - qwen2.5:7b                                (translation / summary / analytics, via ollama-v2)
 #
-# Idempotent: re-running only fills what's missing. Downloads happen on CPU (no GPU load here) so this
-# is safe to run while V1 is serving; the GPU full-readiness check is a SEPARATE step (run it only while
-# V1 is safely paused — see deploy/RELEASE_V2.md).
+# This does NOT start or replace the production application: it BUILDS the V2 image (no `up` of `app`),
+# seeds the shared `appdata` volume via a THROWAWAY container, and seeds Qwen via the dedicated ollama-v2
+# (not the prod app). The current V1 app keeps serving untouched.
+#
+# Two modes:
+#   OFFLINE (preferred — Box's validated procedure): set LOCAL_MODELS=/path/to/validated/copies and
+#     (optionally) MODELS_SHA256=/path/to/SHA256SUMS. The copies are rsync'd into the cache and verified
+#     against the checksum manifest — no network, no gated-repo token needed.
+#   ONLINE (fallback): no LOCAL_MODELS → download into the cache from HF (needs HF_TOKEN for the gated
+#     Core repo) + ollama pull.
+#
+# Usage:  bash deploy/seed_v2_models.sh
 set -euo pipefail
 
 PROJECT="${COMPOSE_PROJECT:-asr}"
-COMPOSE=(docker compose -p "$PROJECT"
-         -f deploy/docker-compose.yml
-         -f deploy/docker-compose.v2-prod.yml)
+COMPOSE=(docker compose -p "$PROJECT" -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml)
+VOLUME="${MODELS_VOLUME:-${PROJECT}_appdata}"          # appdata → mounted at /app/data in the app image
+IMAGE="${V2_IMAGE:-asr-app-v2:latest}"
 QWEN="${OLLAMA_MODEL:-qwen2.5:7b}"
+LID_DIR="${LID_CACHE_DIR:-/app/data/hf/sb_lid}"
 
-echo "== 1/3  Qwen → dedicated ollama-v2 volume =="
+echo "== 0/4  build the V2 image (NO app start/replace) + bring up the dedicated ollama-v2 =="
+"${COMPOSE[@]}" build app
+"${COMPOSE[@]}" up -d ollama-v2
+
+echo "== 1/4  Qwen → ollama-v2 volume =="
 "${COMPOSE[@]}" exec ollama-v2 ollama pull "$QWEN"
 "${COMPOSE[@]}" exec ollama-v2 ollama list
 
-echo "== 2/3  Indic-Transcribe Core + Whisper weights → mounted model cache (CPU download, no GPU load) =="
-"${COMPOSE[@]}" exec app python - <<'PY'
+if [[ -n "${LOCAL_MODELS:-}" ]]; then
+  echo "== 2/4  OFFLINE: copy Box's validated local model copies into $VOLUME (+checksum) =="
+  docker run --rm -v "$VOLUME":/app/data -v "$LOCAL_MODELS":/src:ro \
+    ${MODELS_SHA256:+-v "$MODELS_SHA256":/src.sha256:ro} alpine sh -euc '
+      cp -a /src/. /app/data/
+      if [ -f /src.sha256 ]; then
+        cd /app/data && sha256sum -c /src.sha256   # verify every seeded file against Box'\''s manifest
+      else
+        echo "WARN: no MODELS_SHA256 manifest provided — skipping checksum verification"
+      fi'
+else
+  echo "== 2/4  ONLINE: download Indic-Core + Whisper + VoxLingua107-LID into $VOLUME (throwaway container) =="
+  docker run --rm -v "$VOLUME":/app/data \
+    -e HF_HOME=/app/data/hf -e XDG_CACHE_HOME=/app/data/cache -e LID_CACHE_DIR="$LID_DIR" \
+    ${HF_TOKEN:+-e HF_TOKEN="$HF_TOKEN"} "$IMAGE" python - <<'PY'
 from backend.engines.asr.indic_core import _IndicTranscribeEngine, _CORE_REPO, _CORE_REV
-eng = _IndicTranscribeEngine("indic_core", _CORE_REPO, supports_modes=False, default_revision=_CORE_REV)
-print("indic_core snapshot:", eng._resolve_snapshot())          # provisions the gated snapshot on miss
+print("indic_core snapshot:", _IndicTranscribeEngine("indic_core", _CORE_REPO, False, _CORE_REV)._resolve_snapshot())
 from faster_whisper import WhisperModel
-for mid in ("large-v3", "large-v3-turbo"):                      # whisper_large_v3 / whisper_turbo
-    WhisperModel(mid, device="cpu", compute_type="int8")        # downloads to the shared HF cache
-    print("whisper cached:", mid)
+for mid in ("large-v3", "large-v3-turbo"):
+    WhisperModel(mid, device="cpu", compute_type="int8"); print("whisper cached:", mid)
+import os
+from speechbrain.inference.classifiers import EncoderClassifier
+EncoderClassifier.from_hparams(source="speechbrain/lang-id-voxlingua107-ecapa",
+                               savedir=os.environ["LID_CACHE_DIR"])
+print("voxlingua107 LID cached:", os.environ["LID_CACHE_DIR"])
 PY
+fi
 
-echo "== 3/3  seeding done. Verify, then run the GPU full-readiness check WHILE V1 IS PAUSED, then activate =="
-echo "   (full-readiness: see deploy/RELEASE_V2.md Step 1b)"
+echo "== 3/4  seeding done (no prod app touched). NEXT: run the GPU full-readiness checks (Core + LID + "
+echo "        Whisper + Qwen) WHILE V1 IS PAUSED, then activate — see deploy/RELEASE_V2.md Step 1b. =="
