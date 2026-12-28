@@ -401,7 +401,7 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         # pass the estimator CALLABLE so admission re-evaluates it after the lock / each poll — a stale
         # pre-lock 5600 can't reject a call once Qwen is resident (400).
         with gpu_slot(est_vram_mb=_env.ollama_incremental_est_mb, label="translate"):
-            tr_info = _translate_turns(turns)
+            tr_info = _translate_turns(turns) or tr_info
     except GpuAdmissionError as e:
         log.warning("V2 translation GPU admission REJECTED: %s", e, exc_info=True)   # full exception
         warnings_v2.append("translation_skipped:gpu_admission")
@@ -409,6 +409,9 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
             tn["quality_warnings"].append("translation_skipped:gpu_admission")
         tr_info = {"required": _tr_required, "translated": 0, "transient": True}
     timings["translate"] = round(time.time() - _t, 1)
+    # recompute translated from the turns if the translator didn't report it (e.g. stubbed/legacy)
+    if not tr_info.get("translated"):
+        tr_info["translated"] = sum(1 for t in turns if t.get("text_translated", "").strip())
     # P0.14: call-level English completeness. Native text is preserved regardless; the job lifecycle uses
     # this to refuse a false "transcribed" success when required English is missing.
     english_required = (tr_info["required"] > 0
