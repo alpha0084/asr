@@ -297,7 +297,12 @@ class OllamaTranslator(BaseTranslator):
         for batch in batches:
             self._resolve(batch, tgt_lang, resolved, stats)
 
-        # map resolved sub texts back to (orig_i, order); flag any window still unresolved
+        # map resolved sub texts back to (orig_i, order); flag any window still unresolved. Tag the cause
+        # as :transient when the shortfall came from the server being slow/unreachable (timeouts or the
+        # deadline/budget being exhausted) vs :hard for content causes (parse/truncation/repetition), so
+        # the caller can decide whether a retry is worthwhile (P0.14 gap 1).
+        transient_call = bool(stats["timeouts"] or stats["budget_exhausted"])
+        cause = "transient" if transient_call else "hard"
         sub_meta = {s[0]: (s[1], s[2]) for s in subs}
         warn: dict[int, list[str]] = {it.i: [] for it in items}
         for sidx, (orig_i, order) in sub_meta.items():
@@ -305,7 +310,7 @@ class OllamaTranslator(BaseTranslator):
                 pieces[orig_i][order] = resolved[sidx]
             else:
                 pieces[orig_i][order] = ""
-                warn[orig_i].append(f"translation_unresolved:window_{order}")
+                warn[orig_i].append(f"translation_unresolved:window_{order}:{cause}")
 
         if any(stats[k] for k in ("parse_failures", "truncations", "timeouts", "repetition_rejects",
                                   "unresolved", "budget_exhausted")):

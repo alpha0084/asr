@@ -525,30 +525,30 @@ def _translate_turns(turns) -> dict:
     if not items:
         return {"required": 0, "translated": 0, "transient": False}
     required = len(items)
-    # turns that genuinely need the translation server (non-English source). English passthrough must NOT
-    # mask a server outage affecting the real work (P0.14 review gap 1 — mixed-language retry).
-    server_required = sum(1 for it in items if (it.src_lang or "").lower() != "en")
     try:
         out = {o.i: o for o in translate_items(items, tgt_lang="en")}
     except Exception as e:
+        # the whole call raised (server unreachable before any per-window handling) — transient by type.
         for ti in idx:
             turns[ti]["quality_warnings"].append(f"translation_failed:{type(e).__name__}")
         return {"required": required, "translated": 0, "transient": type(e).__name__ in _TRANSIENT_TR_ERRORS}
     translated = 0
-    server_translated = 0
-    for j, (ti, it) in enumerate(zip(idx, items)):
+    transient = False                                     # P0.14 gap 1: decide from timeout/connection evidence
+    for j, ti in enumerate(idx):
         o = out.get(j)
         txt = (o.text if o else "") or ""
+        warns = list(o.warnings) if (o and o.warnings) else []
         turns[ti]["text_translated"] = txt
-        if o and o.warnings:
+        unresolved = [w for w in warns if "translation_unresolved" in w]
+        if warns:
             turns[ti]["quality_warnings"].append("translation_partial")
-        if txt.strip():
+        # P0.14 gap 2: a turn counts as translated ONLY if it has text AND no unresolved window — a
+        # half-translated long turn is incomplete, not complete.
+        if txt.strip() and not unresolved:
             translated += 1
-            if (it.src_lang or "").lower() != "en":
-                server_translated += 1
-    # transient when the SERVER-dependent turns produced nothing — covers the mixed-language case where
-    # English passthrough already filled some `translated` slots, which would otherwise look non-transient.
-    transient = server_required > 0 and server_translated == 0
+        # evidence of a server-side (retry-worthy) shortfall: a :transient-tagged unresolved window.
+        if any(w.endswith(":transient") for w in unresolved):
+            transient = True
     return {"required": required, "translated": translated, "transient": transient}
 
 

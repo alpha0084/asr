@@ -88,15 +88,36 @@ def test_translate_turns_partial_is_not_transient():
 
 
 def test_translate_turns_mixed_language_server_outage_is_transient():
-    # gap 1: an English passthrough succeeds but every server-dependent (ml) turn is empty → the server
-    # is effectively down for the real work → transient, so it retries (not a false non-transient error).
+    # gap 1: English passthrough succeeds, but the ml turn carries a :transient unresolved window (server
+    # timeout/budget) → transient, so it retries — the passthrough no longer masks the outage.
     turns = [{"speaker": "S1", "text": "hello", "language": "en", "quality_warnings": []},
              {"speaker": "S2", "text": "vanakkam", "language": "ml", "quality_warnings": []}]
-    out = [types.SimpleNamespace(i=0, text="hello", warnings=[]), types.SimpleNamespace(i=1, text="", warnings=[])]
+    out = [types.SimpleNamespace(i=0, text="hello", warnings=[]),
+           types.SimpleNamespace(i=1, text="", warnings=["translation_unresolved:window_0:transient"])]
     with mock.patch("backend.engines.translation.router.translate_items", return_value=out):
         info = runner_v2._translate_turns(turns)
     assert info["transient"] is True, f"mixed-language ml-outage must be transient: {info}"
     assert info["translated"] == 1, info
+
+
+def test_translate_turns_half_translated_long_turn_is_incomplete():
+    # gap 2: a long turn with SOME text but an unresolved window must NOT count as fully translated.
+    turns = [{"speaker": "S1", "text": "a very long turn", "language": "ml", "quality_warnings": []}]
+    out = [types.SimpleNamespace(i=0, text="partial english",
+                                 warnings=["translation_unresolved:window_2:transient"])]
+    with mock.patch("backend.engines.translation.router.translate_items", return_value=out):
+        info = runner_v2._translate_turns(turns)
+    assert info["translated"] == 0, f"half-translated turn is incomplete: {info}"
+    assert info["transient"] is True, info
+
+
+def test_translate_turns_hard_unresolved_is_not_transient():
+    # a content-cause (:hard) unresolved window is incomplete but NOT retry-worthy (won't spin forever).
+    turns = [{"speaker": "S1", "text": "x", "language": "ml", "quality_warnings": []}]
+    out = [types.SimpleNamespace(i=0, text="", warnings=["translation_unresolved:window_0:hard"])]
+    with mock.patch("backend.engines.translation.router.translate_items", return_value=out):
+        info = runner_v2._translate_turns(turns)
+    assert info["translated"] == 0 and info["transient"] is False, info
 
 
 # ---------------- lifecycle gate ----------------
