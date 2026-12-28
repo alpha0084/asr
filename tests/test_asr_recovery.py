@@ -142,34 +142,51 @@ def test_complete_transcription_marks_done():
     assert emit == ["transcribed"]
 
 
-# ---- P0.18: silence vs unresolved-speech classification ----
+# ---- P0.18 (follow-up): clean-execution primary signal; VAD only secondary ----
 def _ok(): return {"engine": "indic_core", "status": "retry_recommended"}       # engine ran, empty
 def _crash(): return {"engine": "whisper_large_v3", "status": "error:IndexError"}
 def _refused(): return {"engine": "whisper_large_v3", "status": "gpu_admission_rejected"}
 
 
-def test_silent_chunk_not_failed_even_if_fallback_crashes():
-    # the exact Box repro: Core returns empty on a SILENT turn, Whisper then crashes/refused → the chunk
-    # is confirmed silence (VAD < threshold) and must NOT fail the recording.
-    assert r._classify_empty_chunk(0.0, [_ok(), _crash()]) == "silence"
-    assert r._classify_empty_chunk(0.1, [_ok(), _refused()]) == "silence"
+def test_clean_empty_never_hard_fails_regardless_of_fallback():
+    # the Box repro: Core runs clean-empty, Whisper then crashes/refused. Because an engine executed
+    # cleanly, the chunk is NEVER a hard crash — VAD only chooses the warning class.
+    assert r._classify_empty_chunk(0.0, [_ok(), _crash()]) == "empty_no_speech"   # low VAD
+    assert r._classify_empty_chunk(5.0, [_ok(), _crash()]) == "unresolved"        # VAD speech >=0.3
+    assert r._classify_empty_chunk(5.0, [_ok(), _refused()]) == "unresolved"      # clean read wins
 
 
-def test_speech_chunk_admission_refusal_defers_to_retry():
-    # chunk HAS speech, unresolved because a fallback engine was GPU-admission-refused → bounded retry.
-    assert r._classify_empty_chunk(5.0, [_ok(), _refused()]) == "admission"
+def test_low_vad_clean_empty_is_empty_no_speech_not_confirmed_silence():
+    # #1/#3: low VAD on a clean empty → empty_no_speech (ambiguous), NOT a confirmed-silence hard pass.
+    assert r._classify_empty_chunk(0.1, [_ok()]) == "empty_no_speech"
 
 
-def test_speech_chunk_crash_is_explicit_failure():
-    # chunk HAS speech, engines crashed/empty with no admission issue → explicit failure.
-    assert r._classify_empty_chunk(5.0, [_ok(), _crash()]) == "failed"
-    assert r._classify_empty_chunk(5.0, [_crash()]) == "failed"
+def test_vad_unavailable_clean_empty_is_unresolved():
+    # #4: VAD unavailable (speech_stats fail-opens to inf) → treated as speech → unresolved, not silence.
+    assert r._classify_empty_chunk(float("inf"), [_ok()]) == "unresolved"
 
 
-def test_empty_speech_result_is_unresolved_not_silence():
-    # P0.18 #1: an engine returning empty on a chunk that VAD says contains speech is UNRESOLVED, not
-    # assumed-silence (no admission issue → explicit failure).
-    assert r._classify_empty_chunk(4.0, [_ok()]) == "failed"
+def test_admission_without_clean_execution_defers_to_retry():
+    # #5/#8: no clean engine execution + a GPU admission refusal → bounded delayed retry.
+    assert r._classify_empty_chunk(5.0, [_refused()]) == "admission"
+    assert r._classify_empty_chunk(0.0, [_refused()]) == "admission"
+
+
+def test_all_engines_crash_is_explicit_failure():
+    # #9: no clean execution, all crashed → hard failure (material).
+    assert r._classify_empty_chunk(5.0, [_crash()]) == "crashed"
+    assert r._classify_empty_chunk(0.0, [_crash(), _crash()]) == "crashed"
+
+
+def test_material_incompleteness_decision():
+    # #6: isolated ambiguous empties among transcribed turns → NOT material (delivered with warnings).
+    assert r._material_incomplete(crashed=0, unresolved=2, transcribed=22) is False   # the 2/24 repro
+    assert r._material_incomplete(crashed=0, unresolved=0, transcribed=24) is False
+    # speech lost to crashes → material; no usable transcript at all while speech present → material.
+    assert r._material_incomplete(crashed=1, unresolved=0, transcribed=23) is True
+    assert r._material_incomplete(crashed=0, unresolved=5, transcribed=0) is True
+    # all-silence recording (no crashes, nothing unresolved) → not material.
+    assert r._material_incomplete(crashed=0, unresolved=0, transcribed=0) is False
 
 
 def test_engine_from_label_strips_recovery_suffix():

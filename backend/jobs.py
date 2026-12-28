@@ -733,13 +733,15 @@ def _run_transcribe(claim):
     # auto-requeued (an engine crash is usually deterministic; retranscribe re-runs on demand).
     txs = (result or {}).get("transcription") or {}
     if _use_v2() and txs and not txs.get("complete", True):
-        failed = txs.get("failed_chunks")
+        crashed = txs.get("failed_chunks", 0)
+        unresolved = txs.get("unresolved_chunks", 0)
         db.set_recording(jid, status="error", stage="Done", result=result,
-                         error=f"transcription_incomplete: {failed} speech chunk(s) failed ASR "
-                               f"(engine crash/rejection) after recovery")
+                         error=f"transcription_incomplete: {crashed} chunk(s) lost to engine crashes, "
+                               f"{unresolved} unresolved; recording is materially incomplete")
         _clear_live(jid)
         _record_run(jid, "transcribe", result.get("params"), result)
-        log.warning("transcription incomplete for %s — %s speech chunk(s) failed ASR", jid, failed)
+        log.warning("transcription materially incomplete for %s — crashed=%s unresolved=%s",
+                    jid, crashed, unresolved)
         webhooks.emit(get_job(jid), "error")
         return
 

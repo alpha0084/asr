@@ -98,18 +98,39 @@ MAX_ASR_RECOVERY_ATTEMPTS = int(os.getenv("V2_MAX_ASR_RECOVERY_ATTEMPTS", "2"))
 MIN_CHUNK_SPEECH_S = float(os.getenv("V2_MIN_CHUNK_SPEECH_S", "0.3"))
 
 
+def _is_clean_attempt(a) -> bool:
+    """True if an engine actually EXECUTED to a validation verdict (not a crash / admission refusal /
+    unavailable). A clean execution that returns empty is the primary silence signal; VAD is secondary."""
+    s = str(a.get("status", ""))
+    return not (s.startswith("error:") or "gpu_admission" in s or s == "unavailable")
+
+
 def _classify_empty_chunk(chunk_speech_s, attempts) -> str:
-    """P0.18: classify an empty transcript from VAD evidence + attempt outcomes.
-      'silence'   — VAD found <MIN_CHUNK_SPEECH_S of speech: a clean empty is legitimate silence and must
-                    NOT fail the recording, even if a later fallback engine crashed/was-refused.
-      'admission' — the chunk HAS speech and a capable engine couldn't run because GPU admission was
-                    refused → caller raises GpuAdmissionError for the bounded delayed retry.
-      'failed'    — the chunk HAS speech and stayed unresolved after valid recovery → explicit failure."""
-    if chunk_speech_s < MIN_CHUNK_SPEECH_S:
-        return "silence"
-    if any("gpu_admission" in str(a.get("status", "")) for a in attempts):
-        return "admission"
-    return "failed"
+    """P0.18 (follow-up): classify an empty transcript. VAD alone can NEVER confirm silence — the primary
+    signal is whether an engine executed cleanly; VAD is only secondary evidence on a clean empty.
+      'crashed'   — no engine executed cleanly and it wasn't an admission refusal (all crashed) → HARD
+                    failure (material; speech lost to engine crashes).
+      'admission' — no clean execution and a GPU admission refusal was involved → caller raises
+                    GpuAdmissionError for the bounded delayed retry.
+      'unresolved'— a clean execution returned empty with VAD speech present OR with VAD unavailable:
+                    ambiguous — alternate-engine recovery already ran; flag + count, don't hard-fail.
+      'empty_no_speech' — a clean execution returned empty with LOW VAD evidence: likely silence, but not
+                    CONFIRMED; flag + count, never fails the recording on its own."""
+    clean = any(_is_clean_attempt(a) for a in attempts)
+    if not clean:
+        if any("gpu_admission" in str(a.get("status", "")) for a in attempts):
+            return "admission"
+        return "crashed"
+    # an engine ran and produced empty — ambiguous, never a hard crash. VAD only splits the warning.
+    return "empty_no_speech" if chunk_speech_s < MIN_CHUNK_SPEECH_S else "unresolved"
+
+
+def _material_incomplete(crashed: int, unresolved: int, transcribed: int) -> bool:
+    """P0.18 (follow-up) #6: a recording is MATERIALLY incomplete — and must not be a clean success —
+    only when speech was LOST to engine crashes, OR it produced NO usable transcript at all while speech
+    was present. An isolated ambiguous empty among transcribed turns is delivered WITH warnings (not a
+    failure) and is never silently dropped. Reuses existing signals; no arbitrary fraction threshold."""
+    return (crashed > 0) or (transcribed == 0 and unresolved > 0)
 
 
 def _fallback_warning(primary, chosen, attempts):
@@ -483,28 +504,35 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         #   - A chunk WITH speech but no transcript is UNRESOLVED: if a capable engine couldn't run because
         #     GPU admission was refused, raise GpuAdmissionError → existing bounded delayed retry (#4);
         #     otherwise it's an explicit transcription failure after valid recovery (#5).
-        asr_failed = False
+        asr_status = "ok"
         if not text.strip():
-            kind = _classify_empty_chunk(vad.speech_stats(chunk_audio, sr)[0], attempts)
-            if kind == "admission":
+            asr_status = _classify_empty_chunk(vad.speech_stats(chunk_audio, sr)[0], attempts)
+            if asr_status == "admission":
                 raise GpuAdmissionError(
                     f"chunk {ch.chunk_id}: required speech unresolved — a fallback engine was "
                     f"GPU-admission-refused; defer to bounded retry")
-            elif kind == "failed":
-                asr_failed = True
-                warns.append("asr_unresolved_speech")
-            else:
-                warns.append("confirmed_silence")             # engine empty + VAD silence → legitimate
+            # P0.18: expose the right per-turn warning; recovery already ran inside _transcribe_chunk.
+            warns.append("empty_no_speech_detected" if asr_status == "empty_no_speech"
+                         else "asr_unresolved_speech")
         turns.append({"speaker": ch.speaker, "start": ch.start, "end": ch.end,
                       "text": text, "text_translated": "",
                       "language": (res.language if res else seg_lang),
                       "asr_engine": engine, "timestamp_source": "audio_chunk",
                       "has_overlap": ch.has_overlap, "quality_warnings": warns,
-                      "asr_failed": asr_failed})
+                      "asr_status": asr_status})
     timings["transcribe"] = round(time.time() - _t, 1)
-    _asr_failed_chunks = sum(1 for t in turns if t.get("asr_failed"))
-    if _asr_failed_chunks:
-        warnings_v2.append("transcription_incomplete")
+    # P0.18 (follow-up): count turn classes in the transcription metadata and decide MATERIAL
+    # incompleteness from existing signals (no arbitrary fraction threshold): a recording is incomplete
+    # iff speech was LOST to engine crashes, OR it produced NO usable transcript at all while speech was
+    # present. Isolated ambiguous empties among transcribed turns are delivered WITH warnings, not failed.
+    _crashed = sum(1 for t in turns if t.get("asr_status") == "crashed")
+    _unresolved = sum(1 for t in turns if t.get("asr_status") == "unresolved")
+    _empty_no_speech = sum(1 for t in turns if t.get("asr_status") == "empty_no_speech")
+    _transcribed = sum(1 for t in turns if t["text"].strip())
+    _incomplete = _material_incomplete(_crashed, _unresolved, _transcribed)
+    if _crashed or _unresolved:
+        warnings_v2.append("transcription_incomplete" if _incomplete
+                           else "transcription_ambiguous_empty")
 
     stage("Translating")
     _t = time.time()
@@ -596,9 +624,12 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         "performance": performance,
         "batch_stats": batch_stats,                   # P0.13 defect 9: per-batch sizes/padding/retries/loops
         "translation": translation_status,           # P0.14: English completeness (gates job success)
-        "transcription": {                            # P0.16: native-ASR completeness (gates job success)
-            "complete": _asr_failed_chunks == 0,
-            "failed_chunks": _asr_failed_chunks,
+        "transcription": {                            # P0.16/P0.18: native-ASR completeness (gates success)
+            "complete": not _material_incomplete,
+            "failed_chunks": _crashed,                # speech lost to engine crashes (material)
+            "unresolved_chunks": _unresolved,         # clean-empty with speech/unavailable VAD (ambiguous)
+            "empty_no_speech_chunks": _empty_no_speech,   # clean-empty with low VAD (likely silence)
+            "transcribed_chunks": _transcribed,
             "speech_chunks": len(turns),
         },
         "params": {"pipeline": "v2", "audio_cleanup": ASR_V2_AUDIO_CLEANUP,
@@ -674,7 +705,8 @@ def _no_speech_result(audio_path, duration, speech_sec, t0) -> dict:
         "roles": {}, "turns": [], "full_text": "", "full_text_translated": "",
         "translation": {"required": False, "complete": True, "turns_requiring": 0,
                         "turns_translated": 0, "missing": 0, "transient_failure": False},
-        "transcription": {"complete": True, "failed_chunks": 0, "speech_chunks": 0},
+        "transcription": {"complete": True, "failed_chunks": 0, "unresolved_chunks": 0,
+                          "empty_no_speech_chunks": 0, "transcribed_chunks": 0, "speech_chunks": 0},
         "summary": {}, "analytics": {}, "no_speech": True, "speech_seconds": round(speech_sec, 2),
         "elapsed_seconds": round(time.time() - t0, 1),
         "pipeline_version": "v2", "params": {"pipeline": "v2", "vad_gate": True},
