@@ -1,0 +1,135 @@
+"""P0.14: a V2 recording with incomplete REQUIRED English is never a false "transcribed" success.
+
+Covers timeout / unavailable server (transient → bounded requeue → exhausted → error), partial
+translation (non-transient → explicit error), and successful recovery (→ done + transcribed). Native
+text is preserved in every branch.
+"""
+import os
+import sys
+import types
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+os.environ.setdefault("OLLAMA_HOST", "ollama-v2:11434")
+
+
+def _stub(name, **attrs):
+    if name not in sys.modules:
+        m = types.ModuleType(name)
+        for k, v in attrs.items():
+            setattr(m, k, v)
+        sys.modules[name] = m
+
+
+_stub("dotenv", load_dotenv=lambda *a, **k: None)
+_stub("numpy")
+_stub("soundfile")
+_stub("faster_whisper")
+_stub("faster_whisper.vad", VadOptions=object, get_speech_timestamps=lambda *a, **k: [])
+_stub("psycopg", connect=lambda *a, **k: None)
+_stub("psycopg.rows", dict_row=object)
+_stub("psycopg.types")
+_stub("psycopg.types.json", Json=lambda x: x)
+
+from backend import jobs  # noqa: E402
+from backend.pipeline import runner_v2  # noqa: E402
+
+_V2ENV = {"ASR_PIPELINE_VERSION": "v2", "ASR_V2_ENABLED": "true"}
+
+
+def _result(translation, native="vанakkam"):
+    # a result carrying native text (always preserved) + the translation completeness block
+    return {"params": {"pipeline": "v2"}, "pipeline_version": "v2",
+            "turns": [{"speaker": "S1", "text": native, "text_translated": ""}],
+            "full_text": native, "translation": translation}
+
+
+def _run(result, params):
+    claim = {"id": "j1", "source": "http://rec.invalid/a.wav", "local_path": None, "request_params": params}
+    calls = {"set": [], "emit": []}
+    with mock.patch.dict(os.environ, _V2ENV), \
+         mock.patch("backend.pipeline.runner_v2.transcribe_only_v2", return_value=result), \
+         mock.patch.object(jobs.db, "set_recording", side_effect=lambda jid, **kw: calls["set"].append(kw)), \
+         mock.patch.object(jobs, "_record_run"), \
+         mock.patch.object(jobs, "get_job", return_value={}), \
+         mock.patch.object(jobs, "_clear_live"), \
+         mock.patch.object(jobs.webhooks, "emit", side_effect=lambda job, ev: calls["emit"].append(ev)), \
+         mock.patch.object(jobs, "_wake", types.SimpleNamespace(set=lambda: None)):
+        jobs._run_transcribe(claim)
+    return calls
+
+
+def _last_status(calls):
+    sets = [c for c in calls["set"] if "status" in c]
+    return sets[-1] if sets else {}
+
+
+# ---------------- runner-level completeness summary ----------------
+def test_translate_turns_timeout_is_transient():
+    turns = [{"speaker": "S1", "text": "x", "language": "ml", "quality_warnings": []}]
+    class ReadTimeout(Exception):
+        pass
+    with mock.patch("backend.engines.translation.router.translate_items", side_effect=ReadTimeout("frozen")):
+        info = runner_v2._translate_turns(turns)
+    assert info == {"required": 1, "translated": 0, "transient": True}, info
+    assert turns[0]["text"] == "x", "native text preserved on failure"
+
+
+def test_translate_turns_partial_is_not_transient():
+    turns = [{"speaker": "S1", "text": "a", "language": "ml", "quality_warnings": []},
+             {"speaker": "S2", "text": "b", "language": "ml", "quality_warnings": []}]
+    out = [types.SimpleNamespace(i=0, text="A", warnings=[]), types.SimpleNamespace(i=1, text="", warnings=[])]
+    with mock.patch("backend.engines.translation.router.translate_items", return_value=out):
+        info = runner_v2._translate_turns(turns)
+    assert info == {"required": 2, "translated": 1, "transient": False}, info
+
+
+# ---------------- lifecycle gate ----------------
+def test_complete_translation_marks_done_and_emits_transcribed():
+    tr = {"required": True, "complete": True, "missing": 0, "transient_failure": False}
+    calls = _run(_result(tr), {"target_language": "English"})
+    assert _last_status(calls)["status"] == "done"
+    assert calls["emit"] == ["transcribed"]
+
+
+def test_incomplete_transient_requeues_without_success_event():
+    tr = {"required": True, "complete": False, "missing": 1, "transient_failure": True}
+    calls = _run(_result(tr), {"target_language": "English"})
+    last = _last_status(calls)
+    assert last["status"] == "queued", last
+    assert last["request_params"]["_translate_attempts"] == 1
+    assert last["result"]["full_text"], "native text preserved in the requeued result"
+    assert calls["emit"] == [], "NO transcribed/error event on a bounded requeue"
+
+
+def test_exhausted_retries_becomes_explicit_error():
+    tr = {"required": True, "complete": False, "missing": 1, "transient_failure": True}
+    calls = _run(_result(tr), {"target_language": "English", "_translate_attempts": 2})  # 3rd == max
+    last = _last_status(calls)
+    assert last["status"] == "error" and "translation_incomplete" in last["error"], last
+    assert last["result"]["full_text"], "native text preserved on final error"
+    assert calls["emit"] == ["error"], "explicit error event, never transcribed"
+
+
+def test_partial_nontransient_errors_immediately():
+    tr = {"required": True, "complete": False, "missing": 1, "transient_failure": False}
+    calls = _run(_result(tr), {"target_language": "English"})
+    last = _last_status(calls)
+    assert last["status"] == "error", last
+    assert calls["emit"] == ["error"]
+
+
+def test_not_required_passes_through():
+    tr = {"required": False, "complete": True, "missing": 0, "transient_failure": False}
+    calls = _run(_result(tr), {"target_language": "English"})
+    assert _last_status(calls)["status"] == "done"
+    assert calls["emit"] == ["transcribed"]
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print("ok", name)
+    print("translation completeness tests OK")

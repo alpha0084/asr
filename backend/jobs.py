@@ -699,6 +699,34 @@ def _run_transcribe(claim):
                 webhooks.emit(get_job(jid), "error")
                 return
 
+    # P0.14: a V2 recording whose REQUIRED English translation is incomplete must NOT be marked done or
+    # emit a successful "transcribed" event. Native text is already in `result` and is preserved whatever
+    # we do next. Transient (server-unreachable) failures are bounded-retried via requeue; otherwise it
+    # becomes an explicit error through the existing contract. Repeatable on request (retranscribe).
+    tr = (result or {}).get("translation") or {}
+    if _use_v2() and tr.get("required") and not tr.get("complete"):
+        attempts = int(p.get("_translate_attempts") or 0) + 1
+        maxa = config.V2_TRANSLATE_MAX_ATTEMPTS
+        missing = tr.get("missing")
+        if tr.get("transient_failure") and attempts < maxa:
+            # bounded requeue: keep the native-bearing result visible, no success event emitted.
+            p2 = dict(p); p2["_translate_attempts"] = attempts
+            db.set_recording(jid, status="queued", stage="Queued (translation retry)",
+                             request_params=p2, result=result,
+                             error=f"translation_incomplete: {missing} turn(s) missing English — "
+                                   f"retry {attempts}/{maxa}")
+            _clear_live(jid)
+            log.warning("translation incomplete for %s (%s missing) — requeue %d/%d", jid, missing, attempts, maxa)
+            _wake.set()
+            return
+        db.set_recording(jid, status="error", stage="Done", result=result,
+                         error=f"translation_incomplete: {missing} turn(s) missing required English "
+                               f"after {attempts} attempt(s)")
+        _clear_live(jid)
+        _record_run(jid, "transcribe", result.get("params"), result)
+        webhooks.emit(get_job(jid), "error")
+        return
+
     db.set_recording(jid, status="done", stage="Done", result=result)
     _clear_live(jid)
     _record_run(jid, "transcribe", result.get("params"), result)

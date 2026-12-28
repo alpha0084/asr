@@ -395,17 +395,34 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
 
     stage("Translating")
     _t = time.time()
+    _tr_required = sum(1 for t in turns if t["text"].strip())
+    tr_info = {"required": _tr_required, "translated": 0, "transient": False}
     try:
         # pass the estimator CALLABLE so admission re-evaluates it after the lock / each poll — a stale
         # pre-lock 5600 can't reject a call once Qwen is resident (400).
         with gpu_slot(est_vram_mb=_env.ollama_incremental_est_mb, label="translate"):
-            _translate_turns(turns)
+            tr_info = _translate_turns(turns)
     except GpuAdmissionError as e:
         log.warning("V2 translation GPU admission REJECTED: %s", e, exc_info=True)   # full exception
         warnings_v2.append("translation_skipped:gpu_admission")
         for tn in turns:                                      # native text preserved; degradation flagged
             tn["quality_warnings"].append("translation_skipped:gpu_admission")
+        tr_info = {"required": _tr_required, "translated": 0, "transient": True}
     timings["translate"] = round(time.time() - _t, 1)
+    # P0.14: call-level English completeness. Native text is preserved regardless; the job lifecycle uses
+    # this to refuse a false "transcribed" success when required English is missing.
+    english_required = (tr_info["required"] > 0
+                        and str(target_language or "English").strip().lower().startswith("en"))
+    translation_status = {
+        "required": english_required,
+        "turns_requiring": tr_info["required"],
+        "turns_translated": tr_info["translated"],
+        "missing": max(0, tr_info["required"] - tr_info["translated"]),
+        "complete": (not english_required) or tr_info["translated"] >= tr_info["required"],
+        "transient_failure": bool(tr_info["transient"]),
+    }
+    if not translation_status["complete"]:
+        warnings_v2.append("translation_incomplete")
 
     stage("Assembling")
     from ..engines.speaker.role_resolver import resolve_roles
@@ -462,6 +479,7 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         "warnings": warnings_v2,
         "performance": performance,
         "batch_stats": batch_stats,                   # P0.13 defect 9: per-batch sizes/padding/retries/loops
+        "translation": translation_status,           # P0.14: English completeness (gates job success)
         "params": {"pipeline": "v2", "audio_cleanup": ASR_V2_AUDIO_CLEANUP,
                    "audio_cleanup_filters": _effective_filters(), "stage_timings": timings,
                    "target_language": target_language},
@@ -474,9 +492,18 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     return result
 
 
-def _translate_turns(turns):
-    """Attach text_translated via the translation router (held-constant Qwen). English
-    turns pass through. Failures leave text_translated empty with a turn warning."""
+# Translation failures that are worth a bounded retry (server frozen / unreachable / admission), vs
+# content-specific partials that re-running won't fix. (P0.14)
+_TRANSIENT_TR_ERRORS = {"ReadTimeout", "ConnectTimeout", "ConnectError", "ConnectionError",
+                        "TimeoutException", "TimeoutError", "RemoteProtocolError", "PoolTimeout",
+                        "GpuAdmissionError"}
+
+
+def _translate_turns(turns) -> dict:
+    """Attach text_translated via the translation router (held-constant Qwen). English turns pass
+    through. Failures leave text_translated empty with a turn warning. Returns a completeness summary
+    {required, translated, transient} so the caller can gate successful completion (P0.14): native text
+    is ALWAYS preserved; only the English side can be incomplete."""
     from ..engines.translation.base import TranslationItem
     from ..engines.translation.router import translate_items
     items, idx = [], []
@@ -486,17 +513,26 @@ def _translate_turns(turns):
                                          src_lang=(t.get("language") or "ml"), speaker=t["speaker"]))
             idx.append(i)
     if not items:
-        return
+        return {"required": 0, "translated": 0, "transient": False}
+    required = len(items)
     try:
         out = {o.i: o for o in translate_items(items, tgt_lang="en")}
-        for j, ti in enumerate(idx):
-            o = out.get(j)
-            turns[ti]["text_translated"] = o.text if o else ""
-            if o and o.warnings:
-                turns[ti]["quality_warnings"].append("translation_partial")
     except Exception as e:
         for ti in idx:
             turns[ti]["quality_warnings"].append(f"translation_failed:{type(e).__name__}")
+        return {"required": required, "translated": 0, "transient": type(e).__name__ in _TRANSIENT_TR_ERRORS}
+    translated = 0
+    for j, ti in enumerate(idx):
+        o = out.get(j)
+        txt = (o.text if o else "") or ""
+        turns[ti]["text_translated"] = txt
+        if o and o.warnings:
+            turns[ti]["quality_warnings"].append("translation_partial")
+        if txt.strip():
+            translated += 1
+    # a transient (server-side) failure typically zeroes the whole batch; a content-specific partial
+    # leaves some turns translated — don't spin the full pipeline on the latter.
+    return {"required": required, "translated": translated, "transient": translated == 0}
 
 
 def _no_speech_result(audio_path, duration, speech_sec, t0) -> dict:
@@ -508,6 +544,8 @@ def _no_speech_result(audio_path, duration, speech_sec, t0) -> dict:
                   "silence_seconds": round(max(0.0, duration - speech_sec), 1),
                   "num_speakers": 0, "per_speaker": {}},
         "roles": {}, "turns": [], "full_text": "", "full_text_translated": "",
+        "translation": {"required": False, "complete": True, "turns_requiring": 0,
+                        "turns_translated": 0, "missing": 0, "transient_failure": False},
         "summary": {}, "analytics": {}, "no_speech": True, "speech_seconds": round(speech_sec, 2),
         "elapsed_seconds": round(time.time() - t0, 1),
         "pipeline_version": "v2", "params": {"pipeline": "v2", "vad_gate": True},
