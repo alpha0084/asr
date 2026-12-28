@@ -213,8 +213,10 @@ def _transcribe_chunk(chunk_audio, seg_lang, duration_s, alt_langs=None):
         if not is_available(name):               # known-unavailable: skip, don't spend budget
             attempts.append({"engine": name, "status": "unavailable"})
             continue
-        newly = name not in model_manager.resident()
-        est = (_VRAM_EST.get(name, 4000) if newly else 400)
+        # C4: a CALLABLE estimate, re-read UNDER the lock (and on each admission poll). A numeric pre-lock
+        # estimate could under-book — with 2+ workers sharing models another worker may evict `name`
+        # between here and admission, turning a ~4000 MB load into an admitted "400 MB".
+        est = (lambda n=name: 400 if n in model_manager.resident() else _VRAM_EST.get(n, 4000))
         try:
             with gpu_slot(est_vram_mb=est, label=f"asr:{name}"):
                 eng = model_manager.get_asr(name)
@@ -262,8 +264,7 @@ def _transcribe_chunk(chunk_audio, seg_lang, duration_s, alt_langs=None):
                 if name in tried or not is_available(name):
                     continue
                 tried.add(name)
-                newly = name not in model_manager.resident()
-                est = (_VRAM_EST.get(name, 4000) if newly else 400)
+                est = (lambda n=name: 400 if n in model_manager.resident() else _VRAM_EST.get(n, 4000))
                 try:
                     with gpu_slot(est_vram_mb=est, label=f"asr:{name}:recovery"):
                         eng = model_manager.get_asr(name)
