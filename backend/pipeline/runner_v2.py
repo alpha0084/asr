@@ -603,9 +603,17 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
             with gpu_slot(est_vram_mb=_env.ollama_incremental_est_mb, label="roles"):
                 role_info = resolve_roles(turns, speakers=diar.speakers)
         except GpuAdmissionError as e:
-            log.warning("V2 role-inference GPU admission REJECTED: %s", e, exc_info=True)  # full exception
-            role_info = {"speakerRoles": {}, "assignmentSource": "gpu_admission_skipped", "confidence": None}
-        except Exception as e:   # role resolution is non-critical -> never fail the job over it
+            # C1: a role-slot admission timeout must NOT be silently delivered as finished with blank
+            # (UNKNOWN) roles — that is indistinguishable from genuine role ambiguity. While retry budget
+            # remains, raise → bounded delayed requeue (roles resolve once GPU memory frees). Only after
+            # retries are exhausted do we deliver, and then with a DISTINCT source + warning that marks
+            # this as a RESOURCE-admission failure (not a genuine inability to determine roles).
+            log.warning("V2 role-inference GPU admission REJECTED: %s", e, exc_info=True)
+            if allow_admission_retry:
+                raise
+            warnings_v2.append("roles_unavailable:gpu_admission_exhausted")
+            role_info = {"speakerRoles": {}, "assignmentSource": "gpu_admission_exhausted", "confidence": None}
+        except Exception as e:   # genuine resolver failure (model/LLM error) -> distinct source; never fail the job
             log.warning("V2 role-inference failed: %s", e, exc_info=True)
             warnings_v2.append(f"role_resolution_failed:{type(e).__name__}")
             role_info = {"speakerRoles": {}, "assignmentSource": "unavailable", "confidence": None}
