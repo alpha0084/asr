@@ -483,9 +483,9 @@ def reset_for_retranscribe(tid: str) -> bool:
             UPDATE recordings SET
               status='queued', stage=NULL, error=NULL, result_json=NULL,
               summary_status=NULL, analytics_status=NULL,
-              -- P0.14 gap 4: a manual retranscribe starts fresh — drop the bounded-retry counters so
+              -- P0.14 gap 4 + C3: a manual retranscribe starts fresh — drop the bounded-retry counters so
               -- prior transient failures don't instantly exhaust the new run's budget.
-              request_params = request_params - '_translate_attempts' - '_admission_attempts',
+              request_params = request_params - '_translate_attempts' - '_admission_attempts' - '_busy_attempts',
               ingest_status = CASE
                   WHEN ingest_status IS NULL     THEN NULL
                   WHEN local_path IS NOT NULL    THEN 'done'

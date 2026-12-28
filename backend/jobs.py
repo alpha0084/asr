@@ -673,7 +673,7 @@ def _run_transcribe(claim):
         # V2 pipeline (diarize→LID→Indic-Core/Whisper→Qwen translate→roles). Self-hosted, no Gemini.
         # Imported lazily so a V1-only deploy never loads the V2 engine stack. A V2 failure is a
         # visible error (no silent fall-through to V1 — never mix pipelines on one recording).
-        from .infrastructure.gpu_scheduler import GpuAdmissionError
+        from .infrastructure.gpu_scheduler import GpuAdmissionError, GpuBusyError
         # Allow a bounded GPU-admission retry only while budget remains; on the LAST allowed attempt the
         # runner stops raising and completes, so the completeness safeguard decides deliver-vs-error
         # (P0.18 defect 1: don't deliver immediately, but don't loop forever either).
@@ -686,6 +686,26 @@ def _run_transcribe(claim):
                 target_language=(p.get("target_language") or "English"),
                 on_stage=on_stage, on_progress=on_progress, work_id=jid,
                 allow_admission_retry=_allow_adm_retry)
+        except GpuBusyError as e:
+            # C3: pure CONTENTION, NOT OOM. Requeue under a SEPARATE bounded budget (does not spend the
+            # OOM admission budget), with backoff, and a hard cap so contention can never requeue forever.
+            battempts = int(p.get("_busy_attempts") or 0) + 1
+            bmax = config.V2_BUSY_MAX_REQUEUES
+            if battempts < bmax:
+                p2 = dict(p); p2["_busy_attempts"] = battempts
+                db.set_recording(jid, status="queued", stage="Queued (GPU contention)", request_params=p2,
+                                 next_attempt_at=_retry_at(battempts),
+                                 error=f"gpu_busy (contention): {e} — requeue {battempts}/{bmax}")
+                _clear_live(jid)
+                log.warning("V2 GPU contention for %s — busy-requeue %d/%d (OOM budget untouched)",
+                            jid, battempts, bmax)
+                _wake.set()
+                return
+            db.set_recording(jid, status="error",
+                             error=f"gpu_busy contention unresolved after {battempts} attempts: {e}")
+            _clear_live(jid)
+            webhooks.emit(get_job(jid), "error")
+            return
         except GpuAdmissionError as e:
             # Transient GPU shortage (e.g. the required primary engine couldn't be admitted). Bounded-
             # requeue and wait for memory to free — NEVER a permanent error and NEVER a secondary-engine

@@ -76,6 +76,13 @@ class GpuAdmissionError(RuntimeError):
     the stage/engine and degrades per policy — it must NOT bypass admission to run anyway."""
 
 
+class GpuBusyError(GpuAdmissionError):
+    """C3: admission was refused purely by CONTENTION — the serialization lock couldn't be acquired in
+    time, NOT a genuine VRAM shortfall. Subclasses GpuAdmissionError so every existing `except
+    GpuAdmissionError` still catches it; callers that want to treat 'busy' differently (bounded
+    contention requeue, separate from the OOM retry budget) catch GpuBusyError first."""
+
+
 # --- free-VRAM query: in-process NVML (init once) with a nvidia-smi subprocess fallback. The old
 # per-chunk subprocess cost ~240ms INSIDE the GPU lock (2x the ~120ms inference) → the pipeline was
 # lock/subprocess-bound at 15-17% GPU util. NVML (nvmlDeviceGetMemoryInfo) is sub-millisecond and
@@ -155,7 +162,9 @@ def gpu_slot(est_vram_mb=0, label: str = "", fail_open: bool | None = None):
     unchanged; an estimator timeout/failure is conservative and never extends the deadline."""
     fo = FAIL_OPEN if fail_open is None else fail_open
     if not _lock.acquire(timeout=MAX_WAIT_S):
-        raise GpuAdmissionError(f"gpu_slot[{label}]: lock wait exceeded {MAX_WAIT_S}s")
+        # C3: pure CONTENTION (couldn't get the serialization lock in time) — a distinct GpuBusyError, so
+        # the caller requeues under a bounded contention policy WITHOUT spending the OOM retry budget.
+        raise GpuBusyError(f"gpu_slot[{label}]: lock wait exceeded {MAX_WAIT_S}s (busy, not OOM)")
     try:
         est, reason = _resolve_est(est_vram_mb)       # resolved AFTER acquiring the lock
         if est:

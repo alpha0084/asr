@@ -138,6 +138,9 @@ V2_TRANSLATE_MAX_ATTEMPTS = int(os.getenv("V2_TRANSLATE_MAX_ATTEMPTS", "3"))
 # requeued this many times before becoming an explicit error — prevents an infinite requeue loop while
 # letting it wait for memory to free (never substitutes a secondary engine for the primary).
 V2_ADMISSION_MAX_REQUEUES = int(os.getenv("V2_ADMISSION_MAX_REQUEUES", "10"))
+# C3: a recording refused purely by GPU-lock CONTENTION (busy, not OOM) is requeued under a SEPARATE
+# bounded budget so contention never spends the OOM retry budget and never requeues indefinitely.
+V2_BUSY_MAX_REQUEUES = int(os.getenv("V2_BUSY_MAX_REQUEUES", "20"))
 # Bounded delayed-retry backoff for transient transcribe requeues (translation/admission). Spacing the
 # retries (next_attempt_at) stops a short outage from burning the whole attempt budget in seconds and
 # stops the oldest failing recording from continuously re-claiming the worker (P0.14 gap 3 / Priority 2 #6).
