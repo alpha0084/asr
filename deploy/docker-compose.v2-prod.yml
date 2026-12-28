@@ -57,7 +57,11 @@ services:
       # path (zero behavior change); raise ONLY after Box validates accuracy + memory at a higher value.
       # The VRAM-per-chunk estimate tunes GPU admission; both are initial candidates pending validation.
       V2_INDIC_BATCH_SIZE: "${V2_INDIC_BATCH_SIZE:-1}"
+      # GPU-admission estimate: BASE (resident headroom) + rows × (PER_CHUNK + PER_CHUNK_SECOND × padded
+      # seconds). Box-recommended PER_CHUNK_SECOND=2 from measured memory; 2000 MB reserve + fail-closed.
+      V2_INDIC_BATCH_BASE_VRAM_MB: "${V2_INDIC_BATCH_BASE_VRAM_MB:-1200}"
       V2_INDIC_BATCH_VRAM_MB_PER_CHUNK: "${V2_INDIC_BATCH_VRAM_MB_PER_CHUNK:-50}"
+      V2_INDIC_BATCH_VRAM_MB_PER_CHUNK_SECOND: "${V2_INDIC_BATCH_VRAM_MB_PER_CHUNK_SECOND:-2}"
       # V2_GPU_FAIL_OPEN intentionally unset → GPU admission stays fail-closed.
 
 volumes:

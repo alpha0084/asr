@@ -46,11 +46,19 @@ def get(name: str) -> BaseASREngine | None:
     if factory is None:
         log.warning("ASR engine %r is not registered", name)
         return None
+    from ...infrastructure.gpu_scheduler import GpuAdmissionError
     try:
         eng = factory()
         eng.load()
         _instances[name] = eng
         return eng
+    except GpuAdmissionError:
+        # TRANSIENT: a temporary GPU-memory shortage must NOT permanently disable the engine. Do not
+        # record it in _failed (is_available stays True so the next attempt — once memory frees — can
+        # load it without a process restart). Re-raise so the caller can requeue, instead of silently
+        # substituting another engine for a required primary.
+        log.warning("ASR engine %r load deferred by GPU admission (transient) — not marking failed", name)
+        raise
     except Exception as e:
         _failed[name] = f"{type(e).__name__}: {e}"
         log.warning("ASR engine %r failed to load (%s) — marking unavailable", name, _failed[name])

@@ -48,6 +48,7 @@ class _IndicTranscribeEngine(BaseASREngine):
         self._split_on_silence = None
         self._repetition = None
         self._loop_repetition = None
+        self._loop_min_words = None
         self._decode_guarded = None
         self._revision = None
 
@@ -104,6 +105,7 @@ class _IndicTranscribeEngine(BaseASREngine):
         # them verbatim (not a bespoke heuristic). _decode_guarded is a FUNCTION, not a method on _asr.
         self._repetition = getattr(_lf, "_repetition", None)
         self._loop_repetition = getattr(_lf, "LOOP_REPETITION", None)
+        self._loop_min_words = getattr(_lf, "LOOP_MIN_WORDS", None)
         self._decode_guarded = getattr(_lf, "_decode_guarded", None)
         self._loaded = True
 
@@ -150,19 +152,23 @@ class _IndicTranscribeEngine(BaseASREngine):
         )
 
     def _is_looping(self, txt: str) -> bool:
-        """P0.13 defect 7: the EXISTING long_form repetition rule (4-gram repetition >= LOOP_REPETITION),
-        used verbatim — not a bespoke distinct-token heuristic. Falls back to a conservative heuristic
-        only if the snapshot didn't expose the primitives."""
+        """P0.13 defect 7: the EXISTING long_form repetition rule, verbatim — _repetition(words) is given
+        the TOKEN LIST (txt.split()), requires at least LOOP_MIN_WORDS, and trips on strictly GREATER than
+        LOOP_REPETITION. Falls back to a conservative distinct-token heuristic only if the snapshot didn't
+        expose the primitives."""
         if not txt:
+            return False
+        w = txt.split()
+        minw = self._loop_min_words if self._loop_min_words is not None else 20
+        if len(w) < minw:
             return False
         rep, thr = self._repetition, self._loop_repetition
         if callable(rep) and thr is not None:
             try:
-                return rep(txt) >= thr
+                return rep(w) > thr
             except Exception:
                 pass
-        w = txt.split()
-        return len(w) >= 20 and (1.0 - len(set(w)) / len(w)) > 0.5
+        return (1.0 - len(set(w)) / len(w)) > 0.5
 
     def _recover_piece(self, wav, lang, mode) -> str:
         """Sequential recovery for a looping/failed row. P0.13 defect 7: _decode_guarded is a FUNCTION in

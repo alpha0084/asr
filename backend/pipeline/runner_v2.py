@@ -157,7 +157,12 @@ def _transcribe_chunk(chunk_audio, seg_lang, duration_s):
                 res = eng.transcribe(chunk_audio, TranscribeOptions(language=lang_param, task="transcribe"))
         except GpuAdmissionError as e:
             attempts.append({"engine": name, "status": "gpu_admission_rejected", "detail": str(e)[:120]})
-            continue                              # admission rejection doesn't count as an attempt
+            if candidates and name == candidates[0]:
+                # the PRIMARY engine is temporarily unavailable (load/inference admission). Do NOT
+                # silently substitute a secondary engine (e.g. Whisper for Malayalam) — propagate so the
+                # recording is bounded-requeued when GPU memory frees (transient, never permanent).
+                raise
+            continue                              # a secondary admission rejection doesn't count as an attempt
         except Exception as e:
             used += 1
             attempts.append({"engine": name, "status": f"error:{type(e).__name__}"})
@@ -363,6 +368,8 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     if config.V2_INDIC_BATCH_SIZE > 1:
         try:
             batch_cache = _batch_prepass(chunks, seg_langs, waveform, config.V2_INDIC_BATCH_SIZE)
+        except GpuAdmissionError:
+            raise                                    # transient primary unavailability → propagate (requeue)
         except Exception as e:
             log.warning("V2 batch pre-pass failed (%s) — full sequential transcription", e)
             batch_cache = {}

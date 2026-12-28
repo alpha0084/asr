@@ -129,11 +129,15 @@ V2_INDIC_BATCH_BASE_VRAM_MB = int(os.getenv("V2_INDIC_BATCH_BASE_VRAM_MB", "1200
 V2_INDIC_BATCH_VRAM_MB_PER_CHUNK = int(os.getenv("V2_INDIC_BATCH_VRAM_MB_PER_CHUNK", "50"))
 # Per-row cost also scales with the PADDED duration (longest piece in the batch) — Box's increments grow
 # super-linearly with batch size on longer audio, so account for seconds-per-row, not just row count.
-V2_INDIC_BATCH_VRAM_MB_PER_CHUNK_SECOND = int(os.getenv("V2_INDIC_BATCH_VRAM_MB_PER_CHUNK_SECOND", "10"))
+V2_INDIC_BATCH_VRAM_MB_PER_CHUNK_SECOND = int(os.getenv("V2_INDIC_BATCH_VRAM_MB_PER_CHUNK_SECOND", "2"))
 # P0.14: a recording whose required English translation came back incomplete because the translation
 # server was unreachable is bounded-retried this many TOTAL transcribe attempts before it becomes an
 # explicit error (never a false "transcribed" success). Only transient (server-side) failures retry.
 V2_TRANSLATE_MAX_ATTEMPTS = int(os.getenv("V2_TRANSLATE_MAX_ATTEMPTS", "3"))
+# A recording whose REQUIRED primary engine couldn't be GPU-admitted (transient shortage) is bounded-
+# requeued this many times before becoming an explicit error — prevents an infinite requeue loop while
+# letting it wait for memory to free (never substitutes a secondary engine for the primary).
+V2_ADMISSION_MAX_REQUEUES = int(os.getenv("V2_ADMISSION_MAX_REQUEUES", "10"))
 
 # Autoscaling: when a backlog of recordings builds, temporarily raise the live worker count above
 # the admin-set resting baseline toward the backlog size — bounded by AUTOSCALE_MAX and the

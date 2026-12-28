@@ -666,12 +666,32 @@ def _run_transcribe(claim):
         # V2 pipeline (diarize→LID→Indic-Core/Whisper→Qwen translate→roles). Self-hosted, no Gemini.
         # Imported lazily so a V1-only deploy never loads the V2 engine stack. A V2 failure is a
         # visible error (no silent fall-through to V1 — never mix pipelines on one recording).
+        from .infrastructure.gpu_scheduler import GpuAdmissionError
         try:
             from .pipeline import runner_v2
             result = runner_v2.transcribe_only_v2(
                 src, language=p.get("language"), speakers=p.get("speakers"),
                 target_language=(p.get("target_language") or "English"),
                 on_stage=on_stage, on_progress=on_progress, work_id=jid)
+        except GpuAdmissionError as e:
+            # Transient GPU shortage (e.g. the required primary engine couldn't be admitted). Bounded-
+            # requeue and wait for memory to free — NEVER a permanent error and NEVER a secondary-engine
+            # substitution. Bounded to avoid an infinite loop if the shortage is structural.
+            attempts = int(p.get("_admission_attempts") or 0) + 1
+            maxa = config.V2_ADMISSION_MAX_REQUEUES
+            if attempts < maxa:
+                p2 = dict(p); p2["_admission_attempts"] = attempts
+                db.set_recording(jid, status="queued", stage="Queued (GPU busy)", request_params=p2,
+                                 error=f"gpu_admission (transient): {e} — requeue {attempts}/{maxa}")
+                _clear_live(jid)
+                log.warning("V2 primary GPU admission deferred for %s — requeue %d/%d", jid, attempts, maxa)
+                _wake.set()
+                return
+            db.set_recording(jid, status="error",
+                             error=f"gpu_admission exhausted after {attempts} attempts: {e}")
+            _clear_live(jid)
+            webhooks.emit(get_job(jid), "error")
+            return
         except Exception as e:
             db.set_recording(jid, status="error", error=f"v2: {type(e).__name__}: {e}")
             _clear_live(jid)

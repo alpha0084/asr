@@ -83,9 +83,8 @@ def _fake_split(wav, sr=16000, target=25.0, hard_max=30.0):
     return segs
 
 
-def _rep(text):                                           # distinct-token repetition score (stand-in for long_form._repetition)
-    w = text.split()
-    return (1.0 - len(set(w)) / len(w)) if w else 0.0
+def _rep(words):                                          # stand-in for long_form._repetition(words); takes the TOKEN LIST
+    return (1.0 - len(set(words)) / len(words)) if words else 0.0
 
 
 def _engine(fail_ids=()):
@@ -96,6 +95,7 @@ def _engine(fail_ids=()):
     e._revision = "rev"
     e._repetition = _rep                                  # defect 7: real looping primitives (doubled here)
     e._loop_repetition = 0.5
+    e._loop_min_words = 20
     e._decode_guarded = lambda asr, wav, lang, mode, kw: "recovered"   # long_form FUNCTION signature
     return e
 

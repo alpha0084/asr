@@ -34,6 +34,7 @@ _stub("psycopg.types.json", Json=lambda x: x)
 
 from backend import jobs  # noqa: E402
 from backend.pipeline import runner_v2  # noqa: E402
+from backend.infrastructure.gpu_scheduler import GpuAdmissionError  # noqa: E402
 
 _V2ENV = {"ASR_PIPELINE_VERSION": "v2", "ASR_V2_ENABLED": "true"}
 
@@ -125,6 +126,36 @@ def test_not_required_passes_through():
     calls = _run(_result(tr), {"target_language": "English"})
     assert _last_status(calls)["status"] == "done"
     assert calls["emit"] == ["transcribed"]
+
+
+def _run_raises(exc, params):
+    claim = {"id": "j1", "source": "http://rec.invalid/a.wav", "local_path": None, "request_params": params}
+    calls = {"set": [], "emit": []}
+    with mock.patch.dict(os.environ, _V2ENV), \
+         mock.patch("backend.pipeline.runner_v2.transcribe_only_v2", side_effect=exc), \
+         mock.patch.object(jobs.db, "set_recording", side_effect=lambda jid, **kw: calls["set"].append(kw)), \
+         mock.patch.object(jobs, "_record_run"), \
+         mock.patch.object(jobs, "get_job", return_value={}), \
+         mock.patch.object(jobs, "_clear_live"), \
+         mock.patch.object(jobs.webhooks, "emit", side_effect=lambda job, ev: calls["emit"].append(ev)), \
+         mock.patch.object(jobs, "_wake", types.SimpleNamespace(set=lambda: None)):
+        jobs._run_transcribe(claim)
+    return calls
+
+
+def test_primary_admission_transient_requeues_bounded():
+    # a transient primary GPU-admission failure must requeue (no error event, no Whisper substitution)
+    calls = _run_raises(GpuAdmissionError("no vram"), {"target_language": "English"})
+    last = _last_status(calls)
+    assert last["status"] == "queued" and last["request_params"]["_admission_attempts"] == 1, last
+    assert calls["emit"] == [], "no success/error event while waiting for GPU memory"
+
+
+def test_primary_admission_exhausted_errors():
+    calls = _run_raises(GpuAdmissionError("no vram"), {"target_language": "English", "_admission_attempts": 9})
+    last = _last_status(calls)
+    assert last["status"] == "error" and "gpu_admission" in last["error"], last
+    assert calls["emit"] == ["error"], "explicit error only after the bounded requeues are exhausted"
 
 
 if __name__ == "__main__":
