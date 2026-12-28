@@ -614,17 +614,25 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     _t = time.time()
     _tr_required = sum(1 for t in turns if t["text"].strip())
     tr_info = {"required": _tr_required, "translated": 0, "transient": False}
+    _translation_admission_deferred = False
     try:
         # pass the estimator CALLABLE so admission re-evaluates it after the lock / each poll — a stale
         # pre-lock 5600 can't reject a call once Qwen is resident (400).
         with gpu_slot(est_vram_mb=_env.ollama_incremental_est_mb, label="translate"):
             tr_info = _translate_turns(turns) or tr_info
     except GpuAdmissionError as e:
+        # C2: a translation-slot admission/contention failure (incl. GpuBusyError) must NOT lose the
+        # NATIVE transcript — speech already succeeded. We preserve every turn's native text (only the
+        # English side is deferred), flag it distinctly as a RESOURCE deferral (not a content failure),
+        # and mark it transient so the completeness gate bounded-retries it.
+        # NOTE: within the current architecture a retry re-runs the whole call; true translation-ONLY
+        # retry (no speech re-run) is deferred to the Phase-8 pipeline split.
         log.warning("V2 translation GPU admission REJECTED: %s", e, exc_info=True)   # full exception
-        warnings_v2.append("translation_skipped:gpu_admission")
-        for tn in turns:                                      # native text preserved; degradation flagged
-            tn["quality_warnings"].append("translation_skipped:gpu_admission")
+        warnings_v2.append("translation_deferred:gpu_admission")
+        for tn in turns:                                      # native text preserved; English deferred
+            tn["quality_warnings"].append("translation_deferred:gpu_admission")
         tr_info = {"required": _tr_required, "translated": 0, "transient": True}
+        _translation_admission_deferred = True
     timings["translate"] = round(time.time() - _t, 1)
     # recompute translated from the turns if the translator didn't report it (e.g. stubbed/legacy)
     if not tr_info.get("translated"):
@@ -640,6 +648,7 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         "missing": max(0, tr_info["required"] - tr_info["translated"]),
         "complete": (not english_required) or tr_info["translated"] >= tr_info["required"],
         "transient_failure": bool(tr_info["transient"]),
+        "admission_deferred": _translation_admission_deferred,   # C2: resource deferral, native preserved
     }
     if not translation_status["complete"]:
         warnings_v2.append("translation_incomplete")
@@ -788,7 +797,8 @@ def _no_speech_result(audio_path, duration, speech_sec, t0) -> dict:
                   "num_speakers": 0, "per_speaker": {}},
         "roles": {}, "turns": [], "full_text": "", "full_text_translated": "",
         "translation": {"required": False, "complete": True, "turns_requiring": 0,
-                        "turns_translated": 0, "missing": 0, "transient_failure": False},
+                        "turns_translated": 0, "missing": 0, "transient_failure": False,
+                        "admission_deferred": False},
         "transcription": {"complete": True, "failed_chunks": 0, "unresolved_chunks": 0,
                           "empty_no_speech_chunks": 0, "transcribed_chunks": 0, "speech_chunks": 0},
         "summary": {}, "analytics": {}, "no_speech": True, "speech_seconds": round(speech_sec, 2),
