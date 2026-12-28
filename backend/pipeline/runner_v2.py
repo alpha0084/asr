@@ -184,12 +184,16 @@ def _transcribe_chunk(chunk_audio, seg_lang, duration_s):
 
 
 def _batch_prepass(chunks, seg_langs, waveform, batch_size):
-    """Pre-transcribe Indic-Core-routed chunks in bounded batches grouped by (language, length-bucket).
-    Returns {chunk_index: (ASRResult, "indic_core")} for chunks that batched AND passed quality. A failed
-    batch, or a chunk that fails validation, is simply NOT cached → the sequential loop handles it
-    (quality retry + whisper fallback) — never dropped. GPU admission is sized for the padded batch.
-    Preserves chunk identity: results are keyed by the chunk's index (order/id/timestamps/speaker stay
-    with the chunk in the caller's loop)."""
+    """Pre-transcribe Indic-Core-routed chunks in bounded batches grouped by language (the adapter sorts
+    pieces by length internally). Returns {chunk_index: (ASRResult, "indic_core")} for chunks that batched
+    AND passed quality. A failed batch, or a chunk that fails validation, is simply NOT cached → the
+    sequential loop handles it (quality retry + whisper fallback) — never dropped. GPU admission is sized
+    for the padded batch. Preserves chunk identity: results are keyed by the chunk's index
+    (order/id/timestamps/speaker stay with the chunk in the caller's loop).
+
+    P0.13: a PROGRAMMING error (bad import, undefined name, wrong signature) is logged LOUDLY with a full
+    traceback — batching is never *silently* disabled by a bug (that masked the whole feature being dead
+    in 35c1f5a). Runtime admission/VRAM failures are an expected, quieter sequential fallback."""
     from ..engines.asr.base import TranscribeOptions
     from ..engines.asr.quality_validator import validate
     from ..engines.asr.registry import is_available
@@ -210,7 +214,11 @@ def _batch_prepass(chunks, seg_langs, waveform, batch_size):
     except Exception:
         eng = None
     if eng is None or not hasattr(eng, "transcribe_batch"):
+        log.info("indic_core batch pre-pass skipped: engine unavailable or no transcribe_batch")
         return cache
+    total = sum(len(v) for v in groups.values())
+    log.info("indic_core batch pre-pass: %d chunk(s) across %d language group(s), bs=%d",
+             total, len(groups), batch_size)
     for lang, idxs in groups.items():                         # one same-language group at a time
         opts = TranscribeOptions(language=_engine_language(lang), task="transcribe")
         audios = [_slice(waveform, chunks[j].start, chunks[j].end) for j in idxs]
@@ -218,11 +226,19 @@ def _batch_prepass(chunks, seg_langs, waveform, batch_size):
             # the adapter does piece-level batching (V2_INDIC_BATCH_SIZE) + per-batch GPU admission;
             # returns one result per input chunk, order-aligned.
             results = eng.transcribe_batch(audios, opts)
-        except Exception as e:                                # whole group failed → sequential recovery
+        except (ImportError, NameError, AttributeError, TypeError) as e:
+            # P0.13: a bug in the batch path — surface it LOUDLY (never a silent sequential fallback).
+            log.error("indic_core batch pre-pass has a PROGRAMMING error (%s) — batching is broken, not "
+                      "just unavailable; falling back to sequential for %d %s chunks",
+                      type(e).__name__, len(idxs), lang, exc_info=True)
+            continue
+        except Exception as e:                                # runtime (OOM/admission) → sequential recovery
             log.warning("indic_core batch failed for %d %s chunks (%s) — sequential fallback",
                         len(idxs), lang, e)
             continue
         if not results or len(results) != len(idxs):
+            log.warning("indic_core batch returned %s results for %d %s chunks — sequential fallback",
+                        (len(results) if results else 0), len(idxs), lang)
             continue
         for j, r in zip(idxs, results):                       # map 1:1 back to chunk indices (order preserved)
             dur = chunks[j].end - chunks[j].start
@@ -232,6 +248,8 @@ def _batch_prepass(chunks, seg_langs, waveform, batch_size):
                 r.warnings = list(r.warnings or []) + list(v.warnings)
                 cache[j] = (r, "indic_core")
             # else: leave uncached → sequential path redoes it (quality retry + fallback metadata)
+    log.info("indic_core batch pre-pass: %d/%d chunk(s) batched+validated, %d → sequential",
+             len(cache), total, total - len(cache))
     return cache
 
 

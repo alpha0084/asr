@@ -14,6 +14,7 @@ mode (its flag is a no-op, confirmed earlier).
 """
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import tempfile
@@ -21,6 +22,8 @@ from pathlib import Path
 
 from .base import ASRResult, ASRSegment, BaseASREngine, EngineCapabilities, TranscribeOptions
 from .registry import register
+
+_log = logging.getLogger("asr.indic_core")
 
 # 25 (Core) / 27 (Flex) languages; the subset the router actually sends here.
 _INDIC_LANGS = {"ml", "hi", "ta", "te", "kn", "bn", "mr", "gu", "pa", "or", "as", "ur", "ne", "sa", "en"}
@@ -46,6 +49,7 @@ class _IndicTranscribeEngine(BaseASREngine):
         self._asr = None
         self._transcribe_long = None
         self._identify_long = None
+        self._split_on_silence = None
         self._revision = None
 
     def _resolve_snapshot(self) -> str:
@@ -83,13 +87,14 @@ class _IndicTranscribeEngine(BaseASREngine):
         sys.path.insert(0, model_dir)
         try:
             from indic_transcribe import IndicTranscribe   # custom package shipped inside the snapshot
-            from long_form import transcribe_long, identify_long
+            from long_form import transcribe_long, identify_long, split_on_silence
         except Exception as e:
             raise RuntimeError(f"{self.name}: local snapshot at {model_dir} is missing/invalid "
                                f"({type(e).__name__}: {e}) — reprovision it; not degrading silently.")
         self._asr = IndicTranscribe.from_pretrained(model_dir)
         self._transcribe_long = transcribe_long
         self._identify_long = identify_long
+        self._split_on_silence = split_on_silence   # captured at load → no late re-import in the hot path
         self._loaded = True
 
     def transcribe(self, audio, options: TranscribeOptions) -> ASRResult:
@@ -137,7 +142,9 @@ class _IndicTranscribeEngine(BaseASREngine):
     def _recover_piece(self, wav, lang, mode) -> str:
         """Sequential recovery for a single piece whose batched output looped (or a failed row). Uses
         the model's own guarded decode if present, else the sequential transcribe_long — never drops
-        the row (req 9/10)."""
+        the row (req 9/10). PURE INFERENCE: the CALLER must already hold a gpu_slot (P0.13 defect 5 —
+        recovery never bypasses GPU admission, and runs under its OWN slot after the batch slot is
+        released, so two Core slots are never held at once)."""
         import soundfile as sf
         guarded = getattr(self._asr, "_decode_guarded", None)
         if callable(guarded):
@@ -162,25 +169,37 @@ class _IndicTranscribeEngine(BaseASREngine):
         sized for the padded length × batch. Same-language only (caller enforces); mixed-lang not batched."""
         import numpy as np
         import torch
-        import long_form as _lf
-        from ..infrastructure.gpu_scheduler import gpu_slot
-        from .. import config
+        from ...infrastructure.gpu_scheduler import gpu_slot   # P0.13 defect 1: backend.infrastructure (3 dots)
+        from ... import config                                 # P0.13 defect 1: backend.config (3 dots)
         if not self._loaded:
             self.load()
+        split_on_silence = self._split_on_silence             # captured at load (no late import in hot path)
         lang = options.language if options.language in _INDIC_LANGS else None
         mode = (options.mode or "native") if self._supports_modes else "native"
         dev = self._asr.device
         prompt = self._asr.tokenizer.encode_prompt(lang, itn=False, romanized=False)  # exactly 10 tokens
 
+        def _vram_est(n_rows: int) -> int:
+            # P0.13 defect 4: the Core weights are already RESIDENT (pinned) so the slot only covers the
+            # batch's incremental activation/workspace — a small BASE + measured PER_CHUNK × rows — not
+            # the whole 4GB model. (The gpu_slot still enforces the 2000MB reserve + fail-closed.)
+            return config.V2_INDIC_BATCH_BASE_VRAM_MB + int(config.V2_INDIC_BATCH_VRAM_MB_PER_CHUNK * n_rows)
+
         # 1) split each turn into pieces; keep (turn_idx, piece_idx) so we can reassemble in order.
+        #    P0.13 defect 3: split_on_silence returns (start,end) SAMPLE POSITIONS, not audio — slice
+        #    the waveform to get the actual samples before padding/feature extraction.
         pieces = []                                   # (turn_idx, piece_idx, wav_tensor)
         n_pieces = [0] * len(audios)
         for ti, a in enumerate(audios):
             wav = torch.as_tensor(np.asarray(a), dtype=torch.float32)
-            segs = _lf.split_on_silence(wav, sr=16000, target=25.0, hard_max=30.0)
+            segs = split_on_silence(wav, sr=16000, target=25.0, hard_max=30.0)
             n_pieces[ti] = len(segs)
-            for pi, w in enumerate(segs):
-                w = torch.as_tensor(w, dtype=torch.float32)
+            for pi, seg in enumerate(segs):
+                if isinstance(seg, (tuple, list)) and len(seg) == 2 and np.isscalar(seg[0]):
+                    st, en = int(seg[0]), int(seg[1])
+                    w = wav[st:en]                    # ← actual audio samples for this piece
+                else:
+                    w = torch.as_tensor(np.asarray(seg), dtype=torch.float32)   # already an audio array
                 if w.numel() < 16000:                 # centre-pad short clips EXACTLY as the model does
                     padded = torch.zeros(16000)
                     off = round((16000 - w.numel()) / 2)
@@ -190,8 +209,12 @@ class _IndicTranscribeEngine(BaseASREngine):
 
         # 2) sort by length + batch through the model (one admission slot per batch).
         text_of: dict = {}
+        recover: list = []                            # pieces whose batched row looped → recover AFTER slot release
         order = sorted(range(len(pieces)), key=lambda k: pieces[k][2].numel())
         bs = max(1, config.V2_INDIC_BATCH_SIZE)
+        n_batches = (len(order) + bs - 1) // bs
+        _log.info("indic_core batch: %d turns → %d pieces, bs=%d, %d batch(es)",
+                  len(audios), len(pieces), bs, n_batches)
         for s in range(0, len(order), bs):
             idxs = order[s:s + bs]
             ws = [pieces[k][2] for k in idxs]
@@ -199,7 +222,7 @@ class _IndicTranscribeEngine(BaseASREngine):
             X = torch.zeros(len(ws), int(lens.max()))
             for r, w in enumerate(ws):
                 X[r, :w.numel()] = w
-            est = _VRAM_EST.get("indic_core", 4000) + int(config.V2_INDIC_BATCH_VRAM_MB_PER_CHUNK * len(ws))
+            est = _vram_est(len(ws))                  # resident-aware, padded length × batch
             with gpu_slot(est_vram_mb=est, label=f"indic_core:gen{len(ws)}"):   # fail-closed, 2000MB reserve
                 with torch.inference_mode():
                     feats, fl = self._asr.fe(X.to(dev), lens.to(dev))
@@ -208,13 +231,26 @@ class _IndicTranscribeEngine(BaseASREngine):
                         input_features=feats, attention_mask=mask,
                         decoder_input_ids=torch.tensor([prompt] * len(ws), device=dev),
                         max_new_tokens=512)
+                decoded = [
+                    (self._asr.tokenizer.decode(
+                        self._asr.tokenizer.strip_prompt_and_trim(out[r].tolist(), prompt)) or "").strip()
+                    for r in range(len(idxs))]
+            # decode is done inside the slot (cheap); re-inference for looping rows happens OUTSIDE it.
             for r, k in enumerate(idxs):
-                txt = self._asr.tokenizer.decode(
-                    self._asr.tokenizer.strip_prompt_and_trim(out[r].tolist(), prompt))
-                txt = (txt or "").strip()
-                if _looks_looping(txt):               # repetition guard → sequential recovery for that row
-                    txt = self._recover_piece(pieces[k][2], lang, mode)
+                txt = decoded[r]
+                if _looks_looping(txt):               # repetition guard → defer to post-batch recovery
+                    recover.append(k)
+                    continue
                 text_of[(pieces[k][0], pieces[k][1])] = txt
+
+        # 2b) P0.13 defect 5: recover looping rows now that every batch slot is released. Each recovery
+        #     acquires its OWN single-piece gpu_slot (never bypasses admission, never nests Core slots).
+        if recover:
+            _log.info("indic_core batch: %d looping row(s) → sequential recovery (own gpu_slot each)", len(recover))
+        for k in recover:
+            with gpu_slot(est_vram_mb=_vram_est(1), label="indic_core:recover"):
+                txt = self._recover_piece(pieces[k][2], lang, mode)
+            text_of[(pieces[k][0], pieces[k][1])] = txt
 
         # 3) reassemble each turn's pieces in original order → one ASRResult per input turn.
         outs = []

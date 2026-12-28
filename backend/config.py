@@ -119,9 +119,14 @@ V2_PRIMARY_FULL_READINESS = os.getenv("V2_PRIMARY_FULL_READINESS", "false").stri
 # Bounded Indic-Core batch inference. Default 1 = the EXISTING sequential path (zero behavior change);
 # production stays at 1 until the Box validates accuracy + memory. 16 is the initial candidate.
 V2_INDIC_BATCH_SIZE = int(os.getenv("V2_INDIC_BATCH_SIZE", "1"))
-# Per-piece VRAM estimate added per batch row for GPU admission (padded length × batch size). Box
-# measured peak-allocated ~2.4-3.4 GB across batch 1-32; this sizes the slot conservatively.
-V2_INDIC_BATCH_VRAM_MB_PER_CHUNK = int(os.getenv("V2_INDIC_BATCH_VRAM_MB_PER_CHUNK", "350"))
+# GPU-admission estimate for one generate batch. The Indic-Core weights are already RESIDENT (pinned),
+# so the slot only needs to cover the batch's *incremental* activation/workspace, NOT the whole model.
+# Box measured peak-allocated 2382MB (batch 1) → 3386MB (batch 32): ~32 MB per added row over a small
+# fixed working set. BASE is a conservative activation/workspace headroom above the resident model;
+# PER_CHUNK is the measured per-row increment (rounded up). batch16 ⇒ 1200 + 16×50 = 2000MB (+2000MB
+# reserve = 4000MB free needed), vs the old 4000+16×350 = 9600MB that made batching un-admittable.
+V2_INDIC_BATCH_BASE_VRAM_MB = int(os.getenv("V2_INDIC_BATCH_BASE_VRAM_MB", "1200"))
+V2_INDIC_BATCH_VRAM_MB_PER_CHUNK = int(os.getenv("V2_INDIC_BATCH_VRAM_MB_PER_CHUNK", "50"))
 
 # Autoscaling: when a backlog of recordings builds, temporarily raise the live worker count above
 # the admin-set resting baseline toward the backlog size — bounded by AUTOSCALE_MAX and the
