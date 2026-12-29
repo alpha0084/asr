@@ -116,6 +116,34 @@ V2_WORKER_CEILING = int(os.getenv("V2_WORKER_CONCURRENCY", "1"))
 # V2_PRIMARY_FULL_READINESS=1 to also load the weights at startup (catches init failures up front).
 V2_REQUIRE_PRIMARY = os.getenv("V2_REQUIRE_PRIMARY", "true").strip().lower() in {"1", "true", "yes", "on"}
 V2_PRIMARY_FULL_READINESS = os.getenv("V2_PRIMARY_FULL_READINESS", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+# --- Playground-comparison candidate configs (PLAYGROUND_VS_V2_RCA, controlled eval). Three independent
+# dimensions, each default = the DEPLOYED behaviour so production is unchanged until real-audio validation.
+#   LID backend:  "speechbrain" (deployed) | "core" (Core's own identify, playground's detector)
+#   chunk mode:   "speaker_v2"  (deployed) | "playground" (playground-inspired merge rules)
+#   translator:   "qwen"        (deployed) | "indictrans2" (dedicated MT, loaded only if available)
+V2_LID_BACKEND = os.getenv("V2_LID_BACKEND", "speechbrain").strip().lower()
+V2_CHUNK_MODE = os.getenv("V2_CHUNK_MODE", "speaker_v2").strip().lower()
+V2_TRANSLATOR = os.getenv("V2_TRANSLATOR", "qwen").strip().lower()
+# A named candidate (A-E) OVERRIDES the three above for a benchmark arm; empty = use them as-is (deployed).
+V2_CANDIDATE = os.getenv("V2_CANDIDATE", "").strip().upper()
+_CANDIDATE_MAP = {
+    "A": ("speaker_v2", "speechbrain", "qwen"),         # deployed-equivalent
+    "B": ("speaker_v2", "core", "qwen"),
+    "C": ("playground", "speechbrain", "qwen"),
+    "D": ("playground", "core", "qwen"),
+    "E": ("playground", "core", "indictrans2"),
+}
+
+
+def candidate_config() -> dict:
+    """Resolve the effective (chunk_mode, lid_backend, translator). A named V2_CANDIDATE wins; otherwise
+    the three individual flags (default = deployed: speaker_v2 + speechbrain + qwen)."""
+    if V2_CANDIDATE in _CANDIDATE_MAP:
+        chunk, lid, tr = _CANDIDATE_MAP[V2_CANDIDATE]
+    else:
+        chunk, lid, tr = V2_CHUNK_MODE, V2_LID_BACKEND, V2_TRANSLATOR
+    return {"candidate": V2_CANDIDATE or "default", "chunk_mode": chunk, "lid_backend": lid, "translator": tr}
 # Bounded Indic-Core batch inference. Default 1 = the EXISTING sequential path (zero behavior change);
 # production stays at 1 until the Box validates accuracy + memory. 16 is the initial candidate.
 V2_INDIC_BATCH_SIZE = int(os.getenv("V2_INDIC_BATCH_SIZE", "1"))

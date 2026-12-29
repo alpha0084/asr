@@ -75,14 +75,24 @@ def _v1_roles(speaker_roles: dict, turns: list) -> dict:
     return out
 
 
-def _get_lid():
-    global _lid
-    if _lid is None:
-        from ..engines.language.speechbrain_lid import SpeechBrainLID
-        d = SpeechBrainLID()
+_lid_cache: dict = {}   # backend -> loaded detector (SpeechBrain stays the default + comparison option)
+
+
+def _get_lid(backend: str | None = None):
+    """Return the configured LID detector. Default 'speechbrain' (deployed); 'core' selects Core's own
+    identify (playground's detector) — see PLAYGROUND_VS_V2_RCA. Cached per backend so both stay available."""
+    backend = (backend or config.candidate_config()["lid_backend"]).strip().lower()
+    d = _lid_cache.get(backend)
+    if d is None:
+        if backend == "core":
+            from ..engines.language.core_lid import CoreLID
+            d = CoreLID()
+        else:
+            from ..engines.language.speechbrain_lid import SpeechBrainLID
+            d = SpeechBrainLID()
         d.load()
-        _lid = d
-    return _lid
+        _lid_cache[backend] = d
+    return d
 
 
 def _slice(waveform, start_s, end_s):
@@ -463,19 +473,37 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     model_attempts = []
     # routing language per chunk (explicit override > per-chunk LID > call primary), computed ONCE so
     # the batch pre-pass and the per-chunk loop agree.
+    from ..engines.asr.router import route as _route
+    _lid_backend = config.candidate_config()["lid_backend"]
     seg_langs = []
+    lang_decisions = []                              # internal per-chunk routing diagnostics (admin-only)
     for ch in chunks:
+        src, reason, conf = "lid", "chunk_lid", None
         if language:
-            sl = language
+            sl, src, reason = language, "override", "explicit_override"
         elif detector is not None:
             try:
-                sl = segment_language(detector, _slice(waveform, ch.start, ch.end),
-                                      profile=profile, speaker=ch.speaker).code
+                lr = segment_language(detector, _slice(waveform, ch.start, ch.end),
+                                      profile=profile, speaker=ch.speaker)
+                sl, src = lr.code, lr.source
+                # genuine confidence only (SpeechBrain exposes scores; Core does not → stays None)
+                conf = (round(lr.scores[0].score, 3) if getattr(lr, "scores", None) else None)
+                if src != "lid":
+                    reason = "context_fallback"      # short/low-confidence → dominant language
             except Exception:
-                sl = (profile.primary if profile else UNKNOWN)
+                sl, src, reason = (profile.primary if profile else UNKNOWN), "context", "lid_error_fallback"
         else:
             sl = (profile.primary if (profile and profile.primary != UNKNOWN) else UNKNOWN)
+            src, reason = "context", "no_detector"
         seg_langs.append(sl)
+        try:
+            _eng = (_route(sl) or [None])[0]
+        except Exception:
+            _eng = None
+        lang_decisions.append({"chunk": getattr(ch, "chunk_id", None), "code": sl,
+                               "detection_source": src, "confidence": conf, "routing_reason": reason,
+                               "engine": _eng, "lid_backend": _lid_backend,
+                               "duration_s": round((ch.end - ch.start), 2)})
     # bounded Indic-Core batching (default size 1 = no batching → identical sequential behavior)
     batch_cache = {}
     if config.V2_INDIC_BATCH_SIZE > 1:
@@ -651,6 +679,8 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         "stats": stats, "roles": _v1_roles(roles_map, turns), "turns": turns,
         "full_text": full_text, "full_text_translated": full_text_tr,
         "full_text_native": full_text_native,   # internal: native join (admin/diagnostics); public.py ignores it
+        "language_decisions": lang_decisions,    # internal: per-chunk LID code/source/confidence/routing reason
+        "v2_config": config.candidate_config(),  # internal: effective chunk/lid/translator arm for this run
         "summary": {}, "analytics": {},
         "elapsed_seconds": round(time.time() - t0, 1),
         # --- additive V2 fields (ignored by V1 consumers) ---
