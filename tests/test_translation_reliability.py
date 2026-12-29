@@ -21,7 +21,8 @@ def ck(cond, msg):
 
 
 def _ids(prompt):
-    return [int(m) for m in re.findall(r"'i':\s*(\d+)", prompt)]
+    # E5: the payload is now JSON ("i": k); accept the old repr form too for robustness.
+    return [int(m) for m in re.findall(r"['\"]i['\"]:\s*(\d+)", prompt)]
 
 
 def _translator(policy):

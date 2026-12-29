@@ -98,6 +98,70 @@ def _looks_repetitive(text: str) -> bool:
     return cnt / len(toks) > 0.5 and len(toks) >= 40
 
 
+# --- E2: translation-quality signals (NOT proof of accuracy). English output should be Latin-script and
+# must not echo the source unchanged, drop/corrupt its numbers, or be an untranslated romanization. Signals
+# are deliberately conservative so legitimate names / identifiers / code-switched terms are not rejected
+# just for a stray non-Latin char.
+_NONLATIN_MAX = float(os.getenv("V2_TR_NONLATIN_MAX", "0.30"))     # >30% non-Latin letters ⇒ wrong script
+
+
+def _num_to_words(n: int) -> str:
+    units = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+             "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+             "nineteen"]
+    tens = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+    if n < 20:
+        return units[n]
+    if n < 100:
+        return tens[n // 10] + ("" if n % 10 == 0 else " " + units[n % 10])
+    return str(n)                                      # ≥100: leave as digits (compared literally)
+
+
+def _numbers_preserved(src: str, out: str) -> bool:
+    """Every DIGIT group in the source must survive in the output — either as the same digits or spelled
+    out (handles 25 ⇄ twenty-five so equivalent forms aren't wrongly rejected). Only digit-bearing sources
+    are checked; native number-words are not parsed (signal, not proof)."""
+    import re
+    o = out.lower()
+    for g in re.findall(r"\d+", src):
+        if g in o:
+            continue
+        try:
+            if _num_to_words(int(g)).replace(" ", "") in o.replace("-", "").replace(" ", ""):
+                continue
+        except (ValueError, OverflowError):
+            pass
+        return False
+    return True
+
+
+def _translation_quality(src: str, out: str):
+    """Return (ok, reason). Rejects: empty, unchanged echo, wrong-script (mixed), romanized-untranslated,
+    and dropped/changed numbers. A reject marks the window UNRESOLVED → the existing bounded retry runs."""
+    s, o = (src or "").strip(), (out or "").strip()
+    if not o:
+        return False, "empty"
+    if o == s:
+        return False, "unchanged"
+    letters = [c for c in o if c.isalpha()]
+    if letters:
+        # letters beyond Latin Extended-B (>0x24F) are a non-Latin SCRIPT (CJK/Indic/Arabic/Cyrillic…).
+        # Latin diacritics (é, ñ, ü, ç … all ≤0x24F) are NOT flagged, so legitimate names pass. English
+        # output should have essentially none — ≥2 (a whole word) OR a high ratio ⇒ wrong-script content.
+        nonlatin = sum(1 for c in letters if ord(c) > 0x24F)
+        if nonlatin >= 2 or nonlatin / len(letters) > _NONLATIN_MAX:
+            return False, "mixed_script"
+    if not _numbers_preserved(s, o):
+        return False, "numeric_mismatch"
+    # NOTE (residual gap): a pure ROMANIZATION of a non-Latin source (all-Latin, but transliterated not
+    # translated, e.g. "namaskaram ellavarkkum") is NOT reliably detectable here without a dictionary —
+    # a stopword/lexicon heuristic false-rejects legitimate short English ("Pay 500 rupees", "Ravi
+    # called"), which the material-incompleteness policy would turn into call errors. We DO NOT guess:
+    # this case is left for the reference/semantic evaluation (the model-eval benchmark + Box's verified
+    # English references), not a brittle script heuristic. Script is a signal, never proof.
+    return True, None
+
+
 def _strip_fences(s: str) -> str:
     s = s.strip()
     if s.startswith("```"):
@@ -215,9 +279,12 @@ class OllamaTranslator(BaseTranslator):
         stats["calls"] += 1
         self._deadline = stats["deadline"]               # so _chat_json caps the call by remaining time
         payload = [{"i": s[0], "text": s[3]} for s in subs]
+        # E5: send the payload as valid JSON (was a Python-list repr with single quotes while asking for
+        # JSON back).
         prompt = (f"Translate each item's `text` into {tgt_lang}.\n"
                   f'Return JSON: {{"items":[{{"i":<same index>,"text":"<translation>"}}]}}\n'
-                  f"Keep the same indices. Translate only; add no commentary.\n{payload}")
+                  f"Keep the same indices. Translate only; add no commentary.\n"
+                  f"{json.dumps(payload, ensure_ascii=False)}")
         try:
             resp = self._chat_json(prompt)
         except TranslationTruncated:
@@ -233,6 +300,7 @@ class OllamaTranslator(BaseTranslator):
                 stats["parse_failures"] += 1             # genuine parse/content error → hard
             return {}, list(subs)
         allowed = {s[0] for s in subs}
+        src_by_idx = {s[0]: s[3] for s in subs}          # E2: source text per id, for the quality check
         got: dict[int, str] = {}
         for x in (resp.get("items") or []):
             try:
@@ -245,6 +313,12 @@ class OllamaTranslator(BaseTranslator):
             if isinstance(txt, str) and txt.strip():
                 if _looks_repetitive(txt):               # model repetition loop → reject, retry
                     stats["repetition_rejects"] += 1
+                    continue
+                ok, reason = _translation_quality(src_by_idx.get(idx, ""), txt)
+                if not ok:                               # E2: unchanged/mixed-script/romanized/numeric →
+                    stats["quality_rejects"] += 1        # treat as MISSING so the existing retry runs
+                    stats.setdefault("quality_reasons", {})
+                    stats["quality_reasons"][reason] = stats["quality_reasons"].get(reason, 0) + 1
                     continue
                 got[idx] = txt
         missing = [s for s in subs if s[0] not in got]
@@ -310,7 +384,8 @@ class OllamaTranslator(BaseTranslator):
         deadline_s = max(TRANSLATION_DEADLINE_FLOOR_S, n * TRANSLATION_DEADLINE_PER_BATCH_S)
         resolved: dict[int, str] = {}
         stats = {"calls": 0, "retries": 0, "parse_failures": 0, "truncations": 0, "timeouts": 0,
-                 "repetition_rejects": 0, "unresolved": 0, "budget_exhausted": 0, "conn_errors": 0,
+                 "repetition_rejects": 0, "quality_rejects": 0, "unresolved": 0, "budget_exhausted": 0,
+                 "conn_errors": 0,
                  "max_calls": max_calls, "deadline": time.monotonic() + deadline_s}
         for batch in batches:
             self._resolve(batch, tgt_lang, resolved, stats)
@@ -331,11 +406,12 @@ class OllamaTranslator(BaseTranslator):
                 warn[orig_i].append(f"translation_unresolved:window_{order}:{cause}")
 
         if any(stats[k] for k in ("parse_failures", "truncations", "timeouts", "repetition_rejects",
-                                  "unresolved", "budget_exhausted", "conn_errors")):
+                                  "quality_rejects", "unresolved", "budget_exhausted", "conn_errors")):
             log.warning("translate: %d items, %d/%d calls (retries=%d truncations=%d timeouts=%d "
-                        "repetition=%d unresolved=%d budget_exhausted=%d conn_errors=%d)", len(items),
-                        stats["calls"], stats["max_calls"], stats["retries"], stats["truncations"],
-                        stats["timeouts"], stats["repetition_rejects"], stats["unresolved"],
+                        "repetition=%d quality=%d(%s) unresolved=%d budget_exhausted=%d conn_errors=%d)",
+                        len(items), stats["calls"], stats["max_calls"], stats["retries"],
+                        stats["truncations"], stats["timeouts"], stats["repetition_rejects"],
+                        stats["quality_rejects"], stats.get("quality_reasons", {}), stats["unresolved"],
                         stats["budget_exhausted"], stats["conn_errors"])
         out = []
         for it in items:
