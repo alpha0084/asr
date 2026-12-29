@@ -58,6 +58,115 @@ def _presplit(segs, pref_max):
     return out
 
 
+# --- Playground-inspired variant (V2_CHUNK_MODE=playground / candidate C/D/E) ---
+# The playground joined across slightly larger pauses, cut overlong continuous speech at the QUIETEST
+# instant (not a fixed offset), clamped chunks to VAD-detected speech, and kept the Core limit at 28s.
+# Default stays the spec chunker above; this is a selectable comparison and must not regress it.
+PLAYGROUND_MERGE_GAP_S = 0.8
+PLAYGROUND_MAX_S = 28.0
+
+
+def _quietest_cut(waveform, sr, search_lo, search_hi, *, frame=0.02):
+    """Time in [search_lo, search_hi] with the lowest short-time energy — the least disruptive place to
+    split a long continuous-speech run. Falls back to search_hi (a fixed cut) when audio is unavailable."""
+    if waveform is None or sr is None:
+        return search_hi
+    try:
+        import numpy as np
+        w = np.asarray(waveform, dtype="float32").reshape(-1)
+    except Exception:
+        return search_hi
+    a, b = max(0, int(search_lo * sr)), min(len(w), int(search_hi * sr))
+    step = max(1, int(frame * sr))
+    if b - a < step:
+        return search_hi
+    best_t, best_e = search_hi, None
+    for i in range(a, b, step):
+        seg = w[i:i + step]
+        if seg.size == 0:
+            continue
+        e = float(np.mean(seg * seg))
+        if best_e is None or e < best_e:
+            best_e, best_t = e, round(i / sr, 3)
+    return best_t
+
+
+def _presplit_quiet(segs, hard_max, waveform, sr):
+    """Split any segment longer than hard_max at the quietest moment inside the last fifth of the allowed
+    window, so no piece exceeds the Core input limit while cuts avoid landing mid-word."""
+    out = []
+    for st, en, spk in segs:
+        cur = st
+        while en - cur > hard_max:
+            limit = cur + hard_max
+            cut = _quietest_cut(waveform, sr, cur + hard_max * 0.8, limit)
+            cut = min(max(cut, cur + hard_max * 0.5), limit)   # keep the piece within sane bounds
+            out.append((cur, round(cut, 3), spk))
+            cur = round(cut, 3)
+        out.append((cur, en, spk))
+    return out
+
+
+def _clamp_to_speech(lo, hi, speech):
+    """Pull chunk bounds in to the outermost VAD speech inside [lo,hi] so padding/gap-joining can't annex
+    silence. No-op when VAD speech is unavailable, or when the chunk holds no detected speech (keep it)."""
+    if not speech:
+        return lo, hi
+    inside = [(s, e) for s, e in speech if e > lo and s < hi]
+    if not inside:
+        return lo, hi
+    return max(lo, min(s for s, _ in inside)), min(hi, max(e for _, e in inside))
+
+
+def chunk_speakers_playground(diar_segments, duration, *, speech_segments=None, waveform=None, sr=None,
+                              merge_gap=PLAYGROUND_MERGE_GAP_S, pad=PAD_S,
+                              hard_max=PLAYGROUND_MAX_S) -> list[Chunk]:
+    """Playground-inspired speaker-aware chunking. Same guarantees as chunk_speakers (speaker-pure, never
+    merges across a different speaker, preserves timestamps + short utterances, flags overlap), but joins
+    across larger pauses, cuts long speech at the quietest instant, limits chunks to detected speech, and
+    caps at the 28s Core input limit. diar_segments: [{start,end,speaker}]."""
+    raw = sorted((s for s in diar_segments if s["end"] > s["start"]),
+                 key=lambda s: (s["start"], s["end"]))
+    if not raw:
+        return []
+    pieces = _presplit_quiet([(s["start"], s["end"], s["speaker"]) for s in raw], hard_max, waveform, sr)
+
+    groups: list[list[tuple[float, float, str]]] = []
+    for st, en, spk in pieces:
+        if groups:
+            g = groups[-1]
+            if spk == g[0][2] and (st - g[-1][1]) <= merge_gap and (en - g[0][0]) <= hard_max:
+                g.append((st, en, spk))
+                continue
+        groups.append([(st, en, spk)])
+
+    chunks: list[Chunk] = []
+    for idx, g in enumerate(groups):
+        spk = g[0][2]
+        g_start, g_end = g[0][0], g[-1][1]
+        lo = max(0.0, g_start - pad)
+        hi = min(duration or g_end, g_end + pad)
+        for s in raw:                                   # clamp padding away from other speakers
+            if s["speaker"] == spk:
+                continue
+            if s["end"] <= g_start:
+                lo = max(lo, min(s["end"], g_start))
+            if s["start"] >= g_end:
+                hi = min(hi, max(s["start"], g_end))
+        lo, hi = _clamp_to_speech(lo, hi, speech_segments)   # keep the chunk on detected speech
+        if hi - lo > hard_max:                          # padding must never push past the Core input limit
+            hi = lo + hard_max
+        if hi <= lo:                                    # never drop a short utterance — fall back to its span
+            lo, hi = g_start, g_end
+        has_ov = any(s["speaker"] != spk and _overlaps((g_start, g_end), (s["start"], s["end"]))
+                     for s in raw)
+        chunks.append(Chunk(chunk_id=f"chunk_{idx:03d}", speaker=spk,
+                            start=round(lo, 3), end=round(hi, 3),
+                            source_intervals=[(round(a, 3), round(b, 3)) for a, b, _ in g],
+                            has_overlap=has_ov))
+    return chunks
+
+
 def chunk_speakers(diar_segments, duration, *, merge_gap=MERGE_GAP_S, pad=PAD_S,
                    pref_max=PREF_MAX_S, hard_max=MAX_S) -> list[Chunk]:
     """diar_segments: [{start,end,speaker}] (pyannote). Returns chronological Chunks,

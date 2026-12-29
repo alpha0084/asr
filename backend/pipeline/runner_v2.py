@@ -413,6 +413,7 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     waveform, sr = preprocess.load_waveform(wav)
     duration = meta.get("duration", len(waveform) / _SR) or (len(waveform) / _SR)
 
+    speech_segs = None                 # VAD speech intervals, when the gate runs (used by playground chunking)
     if VAD_GATE_ENABLED:
         stage("Checking speech")
         speech_sec, speech_segs = vad.speech_stats(waveform, sr)
@@ -465,7 +466,12 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     timings["language_profile"] = round(time.time() - _t, 1)
 
     stage("Chunking")
-    chunks = chunk_speakers(diar.segments, duration)
+    if config.candidate_config()["chunk_mode"] == "playground":
+        from .speaker_chunker import chunk_speakers_playground
+        chunks = chunk_speakers_playground(diar.segments, duration, speech_segments=speech_segs,
+                                           waveform=waveform, sr=sr)
+    else:
+        chunks = chunk_speakers(diar.segments, duration)
 
     stage("Transcribing")
     _t = time.time()
