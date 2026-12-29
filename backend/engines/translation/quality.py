@@ -22,6 +22,37 @@ _SCALES = {"thousand": 1000, "lakh": 100000, "lakhs": 100000, "crore": 10000000,
 _NUMWORD = set(_ONES) | set(_TENS) | {"hundred"} | set(_SCALES) | {"and"}
 
 
+def looks_repetitive(text: str) -> bool:
+    """True only for PATHOLOGICAL model-loop output (N3) — applied to BOTH translators. Catches a short
+    TOKEN run repeated ('no no no …'), one token dominating a long output, AND a repeated PHRASE ('the bill
+    is ready' ×40). Conservative: needs a long output and a dominant share, so a few legitimate repeats
+    never trip it."""
+    toks = text.split()
+    n = len(toks)
+    if n < 12:
+        return False
+    longest = run = 1                                         # longest run of one repeated token
+    for a, b in zip(toks, toks[1:]):
+        run = run + 1 if a == b else 1
+        longest = max(longest, run)
+    if longest >= 12:
+        return True
+    from collections import Counter
+    top, cnt = Counter(toks).most_common(1)[0]
+    if n >= 40 and cnt / n > 0.5:                            # a single token >50% of a long output
+        return True
+    # repeated PHRASE: an n-gram covering most of a long output (e.g. a 3-word phrase ×many).
+    if n >= 12:
+        for size in (2, 3, 4, 5):
+            if n < size * 4:                                 # need enough room for several repeats
+                continue
+            grams = Counter(tuple(toks[i:i + size]) for i in range(n - size + 1))
+            g, c = grams.most_common(1)[0]
+            if c >= 4 and (c * size) / n > 0.6:
+                return True
+    return False
+
+
 def _nonlatin_letters(text: str) -> int:
     # letters beyond Latin Extended-B (>0x24F) are a non-Latin SCRIPT (CJK/Indic/Arabic/Cyrillic…).
     # Latin diacritics (é, ñ, ü, ç … all ≤0x24F) are NOT counted, so legitimate names pass.
@@ -72,26 +103,50 @@ def _spoken_values(text: str) -> set[int]:
     return out
 
 
-def _numbers_preserved(src: str, out: str) -> bool:
-    """Every DIGIT group in the source must survive in the output — as the same digits (ignoring thousands
-    separators so 9847 ⇄ 9,847 ⇄ 1,23,456 pass) OR spelled out ('fifty thousand' for 50000). Only
-    digit-bearing sources are checked; separators, currency symbols and date/phone punctuation don't count
-    as corruption. Genuine corruption (9847 → 9834, or a dropped number) still fails."""
-    # drop separators that sit BETWEEN digits on BOTH sides, so differing formatting of the same number
-    # matches: 9,847 ⇄ 9847, 1,23,456 ⇄ 123456, 98765 43210 ⇄ 9876543210, 12 05 2026 ⇄ 12/05/2026.
-    _sep = lambda s: re.sub(r"(?<=\d)[,\s/.\-](?=\d)", "", s)
-    src_digits, out_digits = _sep(src), _sep(out)
-    spoken = None
-    for g in re.findall(r"\d+", src_digits):
-        if g in out_digits:                                   # same digits survive (any surrounding punct)
-            continue
-        if spoken is None:
-            spoken = _spoken_values(out)
+def _digit_values(text: str):
+    """Numeric VALUES written as digits, TOKEN-aware. Only comma grouping INSIDE a number is normalised
+    (9,847→9847, 1,23,456→123456); every other separator ('.', ':', '-', '/', space) is a token boundary,
+    so 9.30 / 9:30 / 5-10 / 12 05 2026 each yield SEPARATE values. Unicode/script digits (Devanagari …)
+    are handled by int(). Returns a list (multiset)."""
+    t = re.sub(r"(?<=\d),(?=\d)", "", text)                   # drop thousands/lakh grouping only
+    vals = []
+    for g in re.findall(r"\d+", t):
         try:
-            if int(g) in spoken:                              # spelled-out equivalent present
-                continue
+            vals.append(int(g))                               # int() parses script digits too
         except (ValueError, OverflowError):
             pass
+    return vals
+
+
+# A bounded, closed month-number↔English-name equivalence (NOT a general language rule) — covers the
+# common 12/05/2026 → "12 May 2026" reformatting. Non-English month names are an unsupported case.
+_MONTHS = {1: ("january", "jan"), 2: ("february", "feb"), 3: ("march", "mar"), 4: ("april", "apr"),
+           5: ("may",), 6: ("june", "jun"), 7: ("july", "jul"), 8: ("august", "aug"),
+           9: ("september", "sep", "sept"), 10: ("october", "oct"), 11: ("november", "nov"),
+           12: ("december", "dec")}
+
+
+def _numbers_preserved(src: str, out: str) -> bool:
+    """TOKEN-aware (not substring): every numeric VALUE in the source must appear in the output as the same
+    value — written as digits, spelled out, or (for 1–12) an English month name. This distinguishes
+    equivalent FORMATTING (9.30⇄9:30, 5-10⇄'5 to 10', 9,847⇄9847, 50000⇄'fifty thousand', 12/05⇄12 May)
+    from actual numerical CHANGE (5→15, 50→500, 10.5→105 are now correctly rejected — a value is matched
+    as a whole token, never as a substring of another number).
+
+    Known unsupported cases (documented, not guessed): non-English month names; native-language spoken
+    numbers (Core often writes numbers as Malayalam/Hindi words — parsing those needs a per-language
+    lexicon we deliberately do NOT add). When the source carries no parseable digits the check is a no-op."""
+    src_vals = _digit_values(src)
+    if not src_vals:
+        return True
+    out_vals = set(_digit_values(out)) | _spoken_values(out)
+    out_lower = out.lower()
+    for v in src_vals:
+        if v in out_vals:
+            continue
+        months = _MONTHS.get(v)
+        if months and any(re.search(r"\b" + m + r"\b", out_lower) for m in months):
+            continue                                          # 05 ⇄ "May" in a date — bounded equivalence
         return False
     return True
 
@@ -113,6 +168,8 @@ def translation_quality(src: str, out: str):
         nonlatin = sum(1 for c in letters if ord(c) > 0x24F)
         if nonlatin >= 2 or nonlatin / len(letters) > NONLATIN_MAX:
             return False, "mixed_script"
+    if looks_repetitive(o):                 # N3: pathological model-loop output — applies to BOTH engines
+        return False, "repetition"
     if not _numbers_preserved(s, o):
         return False, "numeric_mismatch"
     # residual gap (unchanged from before): a pure romanization of a non-Latin source is not reliably

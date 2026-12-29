@@ -68,17 +68,22 @@ def test_english_on_core_when_enabled():
 
 
 # ---- translation-only harness ----
-def test_translate_only_assembly():
+def test_translate_only_assembly_reads_native():
+    # N5: a saved corrected-V2 turn has English in `text` and NATIVE in `text_native`; translate_only must
+    # translate the NATIVE, never re-translate the already-English `text`.
     from benchmarks.translate_only import _translate_call
-    from backend.engines.translation.base import TranslationOut
-    turns = [{"text": "നമസ്കാരം", "language": "ml"}, {"text": "", "language": "ml"},
-             {"text": "ഒന്ന്", "language": "ml"}]
-    with mock.patch("backend.engines.translation.router.translate_items",
-                    return_value=[TranslationOut(i=0, text="hello", engine="x"),
-                                  TranslationOut(i=1, text="one", engine="x")]):
+    from backend.engines.translation.base import TranslationItem, TranslationOut
+    turns = [{"text": "hello", "text_native": "നമസ്കാരം", "language": "ml"},
+             {"text": "", "text_native": "", "language": "ml"},
+             {"text": "one", "text_native": "ഒന്ന്", "language": "ml"}]
+    captured = {}
+    def _cap(items, tgt_lang="en", overrides=None):
+        captured["src"] = [it.text for it in items]
+        return [TranslationOut(i=i, text=t, engine="x") for i, t in enumerate(["hello", "one"])]
+    with mock.patch("backend.engines.translation.router.translate_items", side_effect=_cap):
         english, info = _translate_call(turns, "qwen")
-    ck(english == ["hello", "", "one"], f"index-aligned, blanks preserved: {english}")
-    ck(info == {"required": 2, "resolved": 2}, f"counts over non-empty turns: {info}")
+    ck(captured["src"] == ["നമസ്കാരം", "ഒന്ന്"], f"translated the NATIVE text, not English: {captured['src']}")
+    ck(english == ["hello", "", "one"] and info == {"required": 2, "resolved": 2}, f"{english} {info}")
 
 
 if __name__ == "__main__":

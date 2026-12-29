@@ -45,11 +45,14 @@ SPEECH = [(s["start"], s["end"]) for s in DIAR.segments]      # real VAD-style i
 WAVE = np.zeros(16000 * 40, dtype="float32")
 
 
-class _FakeCore:                       # stand-in Indic-Core engine for the Core-LID backend
-    def __init__(self):
-        self._asr = object()
-    def _identify(self, asr, tensor, allowed_langs=None):
+class _FakeCoreModel:                  # stand-in Core MODEL object: identify is a METHOD (Box-verified)
+    def identify(self, audio, topk=5, allowed_langs=None):
         return ("ml", 0.88)            # confident Malayalam, in-candidate
+
+
+class _FakeCore:                       # stand-in Indic-Core ENGINE wrapper (exposes the model as ._asr)
+    def __init__(self):
+        self._asr = _FakeCoreModel()
 
 
 @contextlib.contextmanager
@@ -86,8 +89,7 @@ def _patched(spy):
     real_get_lid = runner_v2._get_lid
     def _spy_get_lid(backend=None):
         from backend.engines.language import core_lid, speechbrain_lid
-        with mock.patch.object(core_lid.CoreLID, "load", lambda s: (setattr(s, "_asr", _FakeCore()._asr),
-                                                                    setattr(s, "_identify", _FakeCore()._identify))), \
+        with mock.patch.object(core_lid.CoreLID, "load", lambda s: setattr(s, "_asr", _FakeCoreModel())), \
              mock.patch.object(speechbrain_lid.SpeechBrainLID, "load", lambda s: None), \
              mock.patch.object(speechbrain_lid.SpeechBrainLID, "detect",
                                lambda s, a: __import__("backend.engines.language.base", fromlist=["LanguageResult"]).LanguageResult(code="ml", source="lid")):
@@ -165,6 +167,14 @@ def _check_arm(arm):
     ck(lid_cls in (spy.get("lid") or []), f"arm {arm}: LID backend not {lid_cls}: {spy.get('lid')}")
     ck(all(d["lid_backend"] == ("core" if lid_cls == "CoreLID" else "speechbrain")
            for d in r["language_decisions"]), f"arm {arm}: diagnostics backend mismatch")
+    # 3b. N1 regression — verify ACTUAL engine selection, not just the flag. For Core-LID arms the detector
+    # must actually ANSWER (source=core, real code) and route to Core — never silently fall through to
+    # Whisper (the N1 symptom was unknown→whisper_large_v3 on every chunk).
+    if lid_cls == "CoreLID":
+        core_ans = [d for d in r["language_decisions"] if d["detection_source"] == "core" and d["code"] != "unknown"]
+        ck(core_ans, f"arm {arm}: Core gave NO answers — would benchmark Whisper as Core (N1): {r['language_decisions'][:2]}")
+        ck(all(d["engine"] == "indic_core" for d in core_ans),
+           f"arm {arm}: Core-detected chunks did not route to Core: {[d['engine'] for d in core_ans][:3]}")
     # 4. the intended TRANSLATOR genuinely ran (real router + candidate-E override)
     ck(spy.get("translator") == translator, f"arm {arm}: translator was {spy.get('translator')}, want {translator}")
     return r, spy

@@ -774,8 +774,11 @@ def _translate_turns(turns) -> dict:
         # half-translated long turn is incomplete, not complete.
         if txt.strip() and not unresolved:
             translated += 1
-        # evidence of a server-side (retry-worthy) shortfall: a :transient-tagged unresolved window.
-        if any(w.endswith(":transient") for w in unresolved):
+        # evidence of a server-side (retry-worthy) shortfall: a :transient-tagged unresolved window. N2:
+        # match ':transient' as a colon-delimited TAG anywhere, not only at the end — IndicTrans2 emits
+        # 'translation_unresolved:transient:URLError' (transient in the middle), which the old endswith
+        # check missed, so an IndicTrans2 outage errored at once instead of bounded-retrying like Qwen.
+        if any("transient" in w.split(":") for w in unresolved):
             transient = True
     return {"required": required, "translated": translated, "transient": transient}
 

@@ -15,7 +15,6 @@ validate on real Hindi/Telugu audio before any default change.
 """
 from __future__ import annotations
 
-import inspect
 import os
 
 from .base import UNKNOWN, BaseLanguageDetector, LanguageResult, LanguageScore
@@ -63,61 +62,27 @@ class CoreLID(BaseLanguageDetector):
     name = "indic_core_identify"
 
     def __init__(self):
-        self._eng = None
-        self._identify = None       # restricted detector with allowed_langs (playground's call)
-        self._asr = None
+        self._asr = None            # the Core MODEL object — identify is a method on it (verified by Box)
 
     def load(self) -> None:
-        # share the resident Core engine — do NOT load a second model.
+        # share the resident Core engine's MODEL object — do NOT load a second model. Box verified the
+        # detector is `asr.identify(audio, topk=5, allowed_langs=None)` on the model, NOT on the engine
+        # wrapper and NOT in long_form (the previous lookup locations, which never resolved → N1 blocker).
         from ...infrastructure import model_manager
-        self._eng = model_manager.get_asr("indic_core")
-        self._asr = getattr(self._eng, "_asr", None)
-        # the playground's restricted `identify` lives in the snapshot's long_form module (already imported
-        # when the Core engine loaded). Prefer an attribute the engine may expose; else the module function.
-        self._identify = getattr(self._eng, "_identify", None) or getattr(self._eng, "identify", None)
-        if not callable(self._identify):
-            try:
-                import long_form
-                self._identify = getattr(long_form, "identify", None)
-            except Exception:
-                self._identify = None
-
-    def _invoke(self, tensor):
-        """Call Core's identify with the candidate restriction, adapting to its actual signature."""
-        fn = self._identify
-        allowed = list(_CANDIDATES)
-        try:
-            params = inspect.signature(fn).parameters
-            kw = {}
-            if "allowed_langs" in params:
-                kw["allowed_langs"] = allowed
-            elif "allowed_languages" in params:
-                kw["allowed_languages"] = allowed
-            elif "langs" in params:
-                kw["langs"] = allowed
-            # most long_form helpers are fn(asr, audio, …); a few are fn(audio, …)
-            takes_asr = len(params) >= 2 and "allowed" not in list(params)[0]
-            return fn(self._asr, tensor, **kw) if takes_asr else fn(tensor, **kw)
-        except (TypeError, ValueError):
-            # signature not introspectable (builtin) — try the common forms explicitly
-            for call in (lambda: fn(self._asr, tensor, allowed_langs=allowed),
-                         lambda: fn(tensor, allowed_langs=allowed),
-                         lambda: fn(self._asr, tensor), lambda: fn(tensor)):
-                try:
-                    return call()
-                except TypeError:
-                    continue
-            return None
+        eng = model_manager.get_asr("indic_core")
+        self._asr = getattr(eng, "_asr", None)
 
     def detect(self, audio) -> LanguageResult:
         if audio is None or len(audio) < _MIN_SAMPLE:
             return LanguageResult(code=UNKNOWN, source="unknown")   # too short to be a reliable sample
-        if self._asr is None or not callable(self._identify):
+        idfn = getattr(self._asr, "identify", None)
+        if self._asr is None or not callable(idfn):
             return LanguageResult(code=UNKNOWN, source="unknown")   # Core/identify not ready → defer to context
         try:
             import numpy as np
             import torch
-            res = self._invoke(torch.as_tensor(np.asarray(audio)).float())
+            # the playground's exact call: the model's own identify, restricted to the candidate list.
+            res = idfn(torch.as_tensor(np.asarray(audio)).float(), allowed_langs=list(_CANDIDATES))
         except Exception:
             return LanguageResult(code=UNKNOWN, source="core")      # detection failed → uncertain, no guess
         code, prob = _parse_identify(res)

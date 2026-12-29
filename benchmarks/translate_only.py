@@ -28,7 +28,9 @@ def _translate_call(turns, engine):
     from backend.engines.translation.router import translate_items
     items, idx = [], []
     for i, t in enumerate(turns):
-        txt = (t.get("text") or "").strip()
+        # N5: a saved (corrected-V2) result keeps NATIVE in text_native and English in text — translate the
+        # NATIVE, never the already-English `text`. Fall back to text only when no native field exists.
+        txt = (t.get("text_native") or t.get("text") or "").strip()
         if txt:
             items.append(TranslationItem(i=len(items), text=txt,
                                          src_lang=(t.get("language") or "ml")))
@@ -77,11 +79,13 @@ def main():
     corpus["calls"] = len(rows)
     result = {"engine": args.engine, "note": "translation-only — NOT integrated-readiness proof",
               "corpus": corpus, "per_call": rows}
-    (OUT / "translate_only.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
-    (OUT / "translate_only.md").write_text(
+    # N5: per-engine output files so a qwen run and an indictrans2 run don't overwrite each other.
+    stem = f"translate_only_{args.engine}"
+    (OUT / f"{stem}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
+    (OUT / f"{stem}.md").write_text(
         f"# Translation-only ({args.engine})\n\ncorpus: {corpus}\n\n"
         f"Native input frozen from a prior arm; translation quality ONLY. Not production-readiness.\n")
-    print(f"\nreports -> {OUT}/translate_only.{{json,md}}", flush=True)
+    print(f"\nreports -> {OUT}/{stem}.{{json,md}}", flush=True)
 
 
 if __name__ == "__main__":

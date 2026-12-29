@@ -120,6 +120,16 @@ def test_translate_turns_hard_unresolved_is_not_transient():
     assert info["translated"] == 0 and info["transient"] is False, info
 
 
+def test_indictrans2_outage_is_transient_retry_worthy():
+    # N2: IndicTrans2 emits 'translation_unresolved:transient:URLError' (transient as a MIDDLE tag). The
+    # runner must recognise it as transient so an IndicTrans2 outage bounded-retries like a Qwen outage.
+    turns = [{"speaker": "S1", "text": "x", "language": "ml", "quality_warnings": []}]
+    out = [types.SimpleNamespace(i=0, text="", warnings=["translation_unresolved:transient:URLError"])]
+    with mock.patch("backend.engines.translation.router.translate_items", return_value=out):
+        info = runner_v2._translate_turns(turns)
+    assert info["transient"] is True, f"IndicTrans2 outage must be retry-worthy: {info}"
+
+
 # ---------------- lifecycle gate ----------------
 def test_complete_translation_marks_done_and_emits_transcribed():
     tr = {"required": True, "complete": True, "missing": 0, "transient_failure": False}

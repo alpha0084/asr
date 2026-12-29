@@ -9,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("OLLAMA_HOST", "ollama-v2:11434")
+from unittest import mock  # noqa: E402
 import numpy as _np  # noqa: E402  (real numpy — CoreLID.detect uses it)
 from backend.engines.language.base import UNKNOWN, LanguageProfile  # noqa: E402
 from backend.engines.language import core_lid  # noqa: E402
@@ -20,10 +21,21 @@ def ck(c, m):
         raise AssertionError(m)
 
 
-def _det(identify_fn):
+class _Model:
+    """Stand-in for the pinned Core MODEL object: identify is a METHOD here, matching Box's verified
+    signature asr.identify(audio, topk=5, allowed_langs=None) — NOT on the engine wrapper / long_form."""
+    def __init__(self, fn):
+        self._fn = fn
+        self.seen = {}
+
+    def identify(self, audio, topk=5, allowed_langs=None):
+        self.seen = {"topk": topk, "allowed_langs": allowed_langs}
+        return self._fn(allowed_langs)
+
+
+def _det(fn):
     d = CoreLID()
-    d._asr = object()
-    d._identify = identify_fn
+    d._asr = _Model(fn)                 # as load() binds it: the model object with .identify
     return d
 
 
@@ -32,42 +44,59 @@ AUDIO = [0.1] * 16000          # 1.0s — above the 0.5s floor
 
 # ---- detector behaviour ----
 def test_in_candidate_above_threshold_accepted():
-    r = _det(lambda asr, t, allowed_langs=None: ("ml", 0.82)).detect(AUDIO)
+    r = _det(lambda allowed: ("ml", 0.82)).detect(AUDIO)
     ck(r.code == "ml" and r.source == "core", f"accepted: {r}")
     ck(r.scores and abs(r.scores[0].score - 0.82) < 1e-6, "genuine Core probability recorded")
 
 
 def test_in_candidate_below_threshold_rejected():
-    r = _det(lambda asr, t, allowed_langs=None: ("ml", 0.41)).detect(AUDIO)
+    r = _det(lambda allowed: ("ml", 0.41)).detect(AUDIO)
     ck(r.code == UNKNOWN, f"prob<0.6 → unknown: {r}")
     ck(r.scores and abs(r.scores[0].score - 0.41) < 1e-6, "rejected score still recorded for diagnostics")
 
 
 def test_out_of_candidate_rejected_even_if_confident():
-    r = _det(lambda asr, t, allowed_langs=None: ("sw", 0.99)).detect(AUDIO)   # Swahili, off-list
+    r = _det(lambda allowed: ("sw", 0.99)).detect(AUDIO)   # Swahili, off-list
     ck(r.code == UNKNOWN and r.source == "core", f"off-list → unknown regardless of prob: {r}")
 
 
 def test_bare_code_without_probability_is_unknown():
     # Core gave a code but NO probability — we cannot confirm 0.6, so we do NOT fabricate one.
-    r = _det(lambda asr, t, allowed_langs=None: "ml").detect(AUDIO)
+    r = _det(lambda allowed: "ml").detect(AUDIO)
     ck(r.code == UNKNOWN and not r.scores, f"no-probability → honest unknown, no fabrication: {r}")
 
 
 def test_short_and_not_ready():
-    ck(_det(lambda *a, **k: ("ml", 0.9)).detect([0.1] * 100).code == UNKNOWN, "sub-0.5s → unknown")
-    d = CoreLID()                       # never loaded: no _asr / _identify
+    ck(_det(lambda allowed: ("ml", 0.9)).detect([0.1] * 100).code == UNKNOWN, "sub-0.5s → unknown")
+    d = CoreLID()                       # never loaded: no _asr
     ck(d.detect(AUDIO).code == UNKNOWN, "Core not ready → unknown (defer to context)")
 
 
 def test_allowed_langs_actually_passed_to_core():
-    seen = {}
-    def ident(asr, t, allowed_langs=None):
-        seen["allowed"] = allowed_langs
-        return ("ml", 0.9)
-    _det(ident).detect(AUDIO)
-    ck(seen.get("allowed") and "ml" in seen["allowed"] and "sw" not in seen["allowed"],
+    d = _det(lambda allowed: ("ml", 0.9))
+    d.detect(AUDIO)
+    seen = d._asr.seen
+    ck(seen.get("allowed_langs") and "ml" in seen["allowed_langs"] and "sw" not in seen["allowed_langs"],
        f"restriction applied INSIDE Core via allowed_langs: {seen}")
+
+
+def test_real_load_binds_model_identify():
+    # N1 regression: the REAL load() must find identify ON THE MODEL OBJECT (engine._asr.identify), the
+    # location the previous code missed. Uses model_manager through the real load path.
+    captured = {}
+
+    class Model:
+        def identify(self, audio, topk=5, allowed_langs=None):
+            captured["allowed_langs"] = allowed_langs
+            return ("ml", 0.9)
+
+    eng = type("Eng", (), {"_asr": Model()})()
+    with mock.patch("backend.infrastructure.model_manager.get_asr", return_value=eng):
+        d = CoreLID()
+        d.load()
+        r = d.detect(AUDIO)
+    ck(r.code == "ml" and r.source == "core", f"real load()+detect routes to a real code: {r}")
+    ck(captured.get("allowed_langs") and "ml" in captured["allowed_langs"], "identify called with the candidate list")
 
 
 def test_parse_shapes():
@@ -97,18 +126,18 @@ def test_confidence_and_restriction_change_routing():
     audio = _np.zeros(16000 * 3, dtype="float32")        # 3s ≥ the segment minimum
 
     # confident, in-candidate, in-profile Tamil → wins → routes to Tamil
-    hi = segment_language(_det(lambda asr, t, allowed_langs=None: ("ta", 0.9)), audio, profile=prof, speaker="S0")
+    hi = segment_language(_det(lambda allowed: ("ta", 0.9)), audio, profile=prof, speaker="S0")
     ck(hi.code == "ta" and hi.source == "core", f"confident Tamil accepted: {hi}")
 
     # same chunk, LOW confidence → Core returns unknown → falls back to the speaker's context (ml)
-    lo = segment_language(_det(lambda asr, t, allowed_langs=None: ("ta", 0.3)), audio, profile=prof, speaker="S0")
+    lo = segment_language(_det(lambda allowed: ("ta", 0.3)), audio, profile=prof, speaker="S0")
     ck(lo.code == "ml" and lo.source == "context", f"low-confidence → context (ml), not Tamil: {lo}")
     # the routing LANGUAGE changed (ta→ml): Core decodes the chunk differently, which is the effect that
     # matters even when both map to the same Indic engine.
     ck(hi.code != lo.code and _route_for(hi.code) is not None, "confidence rejection changes the routing language")
 
     # off-list language even at high prob → unknown → context, never routed as Swahili
-    off = segment_language(_det(lambda asr, t, allowed_langs=None: ("sw", 0.99)), audio, profile=prof, speaker="S0")
+    off = segment_language(_det(lambda allowed: ("sw", 0.99)), audio, profile=prof, speaker="S0")
     ck(off.code != "sw", f"off-list never routes as its language: {off}")
 
 

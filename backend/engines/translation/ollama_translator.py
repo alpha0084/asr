@@ -79,28 +79,11 @@ def _windows(text: str):
     return out
 
 
-def _looks_repetitive(text: str) -> bool:
-    """True only for PATHOLOGICAL output (a model repetition loop): one short token-run repeated so
-    many times it dominates the text. Conservative — legitimate repeats (a few) never trip it."""
-    toks = text.split()
-    if len(toks) < 30:
-        return False
-    # longest run of a single repeated token
-    longest = run = 1
-    for a, b in zip(toks, toks[1:]):
-        run = run + 1 if a == b else 1
-        longest = max(longest, run)
-    if longest >= 12:
-        return True
-    # a single token taking an implausible share of a long output
-    from collections import Counter
-    top, cnt = Counter(toks).most_common(1)[0]
-    return cnt / len(toks) > 0.5 and len(toks) >= 40
-
-
-# Translation-quality signals are now SHARED (M6) so every translator — Qwen here and IndicTrans2 in its
-# adapter — is validated identically. See quality.translation_quality (incl. the M7 numeric fixes).
+# Translation-quality signals are now SHARED (M6/N3) so every translator — Qwen here and IndicTrans2 in its
+# adapter — is validated identically. Repetition detection is shared too (was Qwen-only). See
+# quality.translation_quality / quality.looks_repetitive (incl. the M7/N4 numeric fixes).
 from .quality import translation_quality as _translation_quality  # noqa: E402
+from .quality import looks_repetitive as _looks_repetitive  # noqa: E402
 
 
 def _strip_fences(s: str) -> str:
