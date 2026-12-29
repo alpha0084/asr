@@ -436,11 +436,52 @@ def get_task(tid: str):
     return public.public_result(job)
 
 
+# translation_validated reflects AUTOMATED checks ONLY — never human verification. UI copy per code:
+_VALIDATION_LABELS = {
+    "automated_checks_passed": "Automated checks passed",
+    "unvalidated_historical": "Unvalidated historical translation",
+    "validation_unavailable": "Validation unavailable",
+}
+
+
+def _v1_engine(r: dict) -> str:
+    """Which engine produced a V1 recording. V1 used Gemini AND Whisper, so NEVER assume whisper — read
+    the stored provenance; fall back to 'unknown' rather than guessing."""
+    if (r.get("engine") or "").strip().lower() == "gemini" or r.get("gemini_model"):
+        return "gemini"
+    p = r.get("params") or {}
+    if p.get("whisper_model") or p.get("asr_backend"):
+        return "whisper"
+    engines = {(t.get("asr_engine") or "").strip().lower() for t in (r.get("turns") or [])}
+    engines.discard("")
+    if engines and engines <= {"gemini"}:
+        return "gemini"
+    if any("whisper" in e for e in engines):
+        return "whisper"
+    return "unknown"                                       # provenance absent → honest unknown, not a guess
+
+
+def _translation_validation(r: dict, is_v2: bool, corrected: bool) -> dict:
+    """Resolve the validation code + UI label. 'Automated checks passed' is claimed ONLY for corrected V2
+    (the validated-assembly format); historical/legacy translations are 'unvalidated'; when no translation
+    was requested there is nothing to validate."""
+    tgt = str(r.get("target_language") or "").strip()
+    has_translation = bool(tgt) or bool(str(r.get("full_text_translated") or "").strip())
+    if corrected:
+        code = "automated_checks_passed"                  # validated-assembly format (B automated checks)
+    elif has_translation:
+        code = "unvalidated_historical"                   # V1 or legacy V2: no automated validation ran
+    else:
+        code = "validation_unavailable"                   # no translation requested → nothing to validate
+    return {"code": code, "label": _VALIDATION_LABELS[code], "automated_only": True}
+
+
 def _recording_detail(job: dict) -> dict:
     """ADMIN-ONLY rich detail for the dashboard. Reads the stored result_json directly (NOT the public
     serializer) so internal native + V2 diagnostic fields are visible to admins — these are never exposed
     through public_result/webhook_result. Handles all three stored formats defensively:
-      - V1 (no pipeline_version): `text` is already English; there is no separate native.
+      - V1 (no pipeline_version): `text` is already English; there is no separate native. Engine is Gemini
+        OR Whisper depending on how the call was routed — attributed from stored metadata, never assumed.
       - V2 legacy (pre-A): `text` is NATIVE, `text_translated` is English; English is NOT validated.
       - V2 corrected (post-A): `text` is English, `text_native` holds native; English is validated-assembled.
     Historical translations are NOT labelled 'validated' when that information is unavailable."""
@@ -485,7 +526,9 @@ def _recording_detail(job: dict) -> dict:
         # E1/A: only CORRECTED V2 has validated-assembly English; never claim 'validated' otherwise.
         "translation_validated": corrected,
         "translation_source": ("v2_validated_assembly" if corrected
-                               else ("v2_legacy_unvalidated" if is_v2 else "v1_whisper")),
+                               else ("v2_legacy_unvalidated" if is_v2 else f"v1_{_v1_engine(r)}")),
+        # controlled validation vocabulary (automated checks only) — single source of truth for UI copy.
+        "translation_validation": _translation_validation(r, is_v2, corrected),
         "completeness": ({"transcription": r.get("transcription") or {},
                           "translation": r.get("translation") or {}} if is_v2 else {}),
         "warnings": r.get("warnings", []) or [],

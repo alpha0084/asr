@@ -36,11 +36,13 @@ def ck(c, m):
         raise AssertionError(m)
 
 
-def _v1():
-    return {"id": "v1", "status": "done", "result": {
-        "filename": "a.wav", "language": "en", "roles": {"agent": "Agent"}, "stats": {"per_speaker": {}},
-        "turns": [{"speaker": "Agent", "start": 0, "end": 2, "text": EN}],
-        "full_text": EN}}
+def _v1(result_extra=None, turn_extra=None, target="English"):
+    r = {"filename": "a.wav", "language": "ml", "target_language": target,
+         "roles": {"agent": "Agent"}, "stats": {"per_speaker": {}},
+         "turns": [{"speaker": "Agent", "start": 0, "end": 2, "text": EN, **(turn_extra or {})}],
+         "full_text": EN}
+    r.update(result_extra or {})
+    return {"id": "v1", "status": "done", "result": r}
 
 
 def _v2_legacy():
@@ -66,10 +68,38 @@ def _v2_corrected():
 
 # ---- format handling ----
 def test_v1_detail():
-    d = admin_api._recording_detail(_v1())
+    # whisper provenance in params → attributed to whisper (NOT assumed — read from metadata)
+    d = admin_api._recording_detail(_v1(result_extra={"params": {"whisper_model": "large-v3"}}))
     ck(d["format"] == "v1", d["format"])
     ck(d["turns"][0]["english"] == EN and d["turns"][0]["native"] == "", "V1: English in text, no native")
-    ck(d["translation_validated"] is False and d["translation_source"] == "v1_whisper", "V1 not 'validated'")
+    ck(d["translation_validated"] is False and d["translation_source"] == "v1_whisper", "V1 whisper not 'validated'")
+
+
+def test_v1_engine_attribution_not_assumed():
+    # Gemini call → must be v1_gemini, never v1_whisper
+    dg = admin_api._recording_detail(_v1(result_extra={"engine": "gemini", "gemini_model": "gemini-2.0"}))
+    ck(dg["translation_source"] == "v1_gemini", f"gemini V1 attributed: {dg['translation_source']}")
+    # no provenance anywhere → honest unknown, not a whisper guess
+    du = admin_api._recording_detail(_v1())
+    ck(du["translation_source"] == "v1_unknown", f"absent provenance → unknown: {du['translation_source']}")
+    # per-turn engine evidence as a last resort
+    dt = admin_api._recording_detail(_v1(turn_extra={"asr_engine": "gemini"}))
+    ck(dt["translation_source"] == "v1_gemini", f"turn-level gemini evidence: {dt['translation_source']}")
+
+
+def test_validation_vocabulary():
+    # corrected V2 with a translation request → automated checks passed
+    v = admin_api._recording_detail(_v2_corrected())["translation_validation"]
+    ck(v["code"] == "automated_checks_passed" and v["label"] == "Automated checks passed", v)
+    ck(v["automated_only"] is True, "validation is automated-only, never human")
+    # V1/legacy with a translation → unvalidated historical
+    ck(admin_api._recording_detail(_v1(result_extra={"params": {"whisper_model": "x"}}))
+       ["translation_validation"]["code"] == "unvalidated_historical", "V1 historical")
+    ck(admin_api._recording_detail(_v2_legacy())["translation_validation"]["code"] == "unvalidated_historical",
+       "legacy V2 historical")
+    # no translation requested → nothing to validate
+    ck(admin_api._recording_detail(_v1(target=""))["translation_validation"]["code"] == "validation_unavailable",
+       "no target language → validation unavailable")
 
 
 def test_v2_legacy_detail():
