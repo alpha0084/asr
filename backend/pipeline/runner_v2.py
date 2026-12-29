@@ -746,8 +746,11 @@ def _translate_turns(turns) -> dict:
     if not items:
         return {"required": 0, "translated": 0, "transient": False}
     required = len(items)
+    # config selects the non-English translator (default Qwen); English stays passthrough either way.
+    _tr = config.candidate_config()["translator"]
+    _overrides = {"_default": "indictrans2"} if _tr == "indictrans2" else None
     try:
-        out = {o.i: o for o in translate_items(items, tgt_lang="en")}
+        out = {o.i: o for o in translate_items(items, tgt_lang="en", overrides=_overrides)}
     except Exception as e:
         # the whole call raised (server unreachable before any per-window handling) — transient by type.
         for ti in idx:

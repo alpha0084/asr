@@ -7,6 +7,7 @@ config for the Phase-5 benchmark but are NOT the default until results justify a
 from __future__ import annotations
 
 from .base import TranslationItem, TranslationOut
+from .indictrans2 import IndicTrans2Translator
 from .ollama_translator import OllamaTranslator
 
 # src language -> translator engine name. Overridable via config.
@@ -17,8 +18,9 @@ DEFAULT_TRANSLATION_ROUTES: dict[str, str] = {
 }
 
 # Lazy: translators load on first use (translate() self-loads), so importing this module
-# doesn't require the ollama client/package unless translation actually runs.
-_TRANSLATORS = {"ollama_qwen": OllamaTranslator()}
+# doesn't require the ollama client/package unless translation actually runs. IndicTrans2 is
+# registered as a SELECTABLE alternative (candidate E) but Qwen stays the default route.
+_TRANSLATORS = {"ollama_qwen": OllamaTranslator(), "indictrans2": IndicTrans2Translator()}
 
 
 def translate_items(items: list[TranslationItem], tgt_lang: str = "en",

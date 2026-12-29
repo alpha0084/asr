@@ -29,6 +29,7 @@ class IndicTrans2Translator(BaseTranslator):
 
     def __init__(self):
         self._endpoint = os.getenv("INDICTRANS2_SIDECAR_URL", "").strip()
+        self._timeout = float(os.getenv("INDICTRANS2_SIDECAR_TIMEOUT", "120"))
 
     def load(self) -> None:
         # The sidecar (tf 4.38.2) owns the model; this client only needs its URL.
@@ -37,7 +38,40 @@ class IndicTrans2Translator(BaseTranslator):
                                "(IndicTrans2 must run in an isolated tf-4.x sidecar)")
 
     def translate(self, items: list[TranslationItem], tgt_lang: str = "en") -> list[TranslationOut]:
-        # Phase-5 wiring: POST {items:[{i,text,src_lang}], tgt} to the sidecar, which runs
-        # IndicProcessor.preprocess_batch -> generate -> postprocess_batch and returns
-        # index-aligned translations. Stubbed until the sidecar is provisioned.
-        raise NotImplementedError("indictrans2 sidecar client is wired in Phase 5")
+        """Index-aligned thin client. POSTs {items:[{i,text,src_lang=FLORES}], tgt} to the sidecar,
+        which runs IndicProcessor.preprocess_batch -> generate -> postprocess_batch (tf 4.x, local
+        weights — no download here). Never drops/reorders: a missing/empty result carries a warning,
+        never a fabricated translation. The sidecar owns the model so this stays interchangeable with
+        OllamaTranslator; selected via config translator=indictrans2 (candidate E)."""
+        import json
+        import urllib.error
+        import urllib.request
+        if not items:
+            return []
+        self.load()                                       # explicit error if the sidecar URL is unset
+        tgt = FLORES.get((tgt_lang or "en").strip().lower(), "eng_Latn")
+        payload = {"tgt_lang": tgt, "items": [
+            {"i": it.i, "text": it.text, "src_lang": FLORES.get((it.src_lang or "").strip().lower(), "")}
+            for it in items]}
+        try:
+            req = urllib.request.Request(
+                self._endpoint.rstrip("/") + "/translate",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=self._timeout) as r:
+                body = json.loads(r.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            # whole-call failure → every item unresolved+transient (retry-worthy), native stays intact upstream
+            return [TranslationOut(i=it.i, text="", engine=self.name,
+                                   warnings=[f"translation_unresolved:transient:{type(e).__name__}"])
+                    for it in items]
+        except Exception as e:
+            return [TranslationOut(i=it.i, text="", engine=self.name,
+                                   warnings=[f"translation_unresolved:{type(e).__name__}"]) for it in items]
+        by_i = {o.get("i"): (o.get("text") or "") for o in body.get("items", []) if isinstance(o, dict)}
+        out = []
+        for it in items:
+            txt = by_i.get(it.i, "")
+            warns = [] if txt.strip() else ["translation_unresolved"]   # honest gap, no fake fallback
+            out.append(TranslationOut(i=it.i, text=txt, engine=self.name, warnings=warns))
+        return out
