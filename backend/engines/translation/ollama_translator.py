@@ -98,68 +98,9 @@ def _looks_repetitive(text: str) -> bool:
     return cnt / len(toks) > 0.5 and len(toks) >= 40
 
 
-# --- E2: translation-quality signals (NOT proof of accuracy). English output should be Latin-script and
-# must not echo the source unchanged, drop/corrupt its numbers, or be an untranslated romanization. Signals
-# are deliberately conservative so legitimate names / identifiers / code-switched terms are not rejected
-# just for a stray non-Latin char.
-_NONLATIN_MAX = float(os.getenv("V2_TR_NONLATIN_MAX", "0.30"))     # >30% non-Latin letters ⇒ wrong script
-
-
-def _num_to_words(n: int) -> str:
-    units = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-             "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
-             "nineteen"]
-    tens = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
-    if n < 20:
-        return units[n]
-    if n < 100:
-        return tens[n // 10] + ("" if n % 10 == 0 else " " + units[n % 10])
-    return str(n)                                      # ≥100: leave as digits (compared literally)
-
-
-def _numbers_preserved(src: str, out: str) -> bool:
-    """Every DIGIT group in the source must survive in the output — either as the same digits or spelled
-    out (handles 25 ⇄ twenty-five so equivalent forms aren't wrongly rejected). Only digit-bearing sources
-    are checked; native number-words are not parsed (signal, not proof)."""
-    import re
-    o = out.lower()
-    for g in re.findall(r"\d+", src):
-        if g in o:
-            continue
-        try:
-            if _num_to_words(int(g)).replace(" ", "") in o.replace("-", "").replace(" ", ""):
-                continue
-        except (ValueError, OverflowError):
-            pass
-        return False
-    return True
-
-
-def _translation_quality(src: str, out: str):
-    """Return (ok, reason). Rejects: empty, unchanged echo, wrong-script (mixed), romanized-untranslated,
-    and dropped/changed numbers. A reject marks the window UNRESOLVED → the existing bounded retry runs."""
-    s, o = (src or "").strip(), (out or "").strip()
-    if not o:
-        return False, "empty"
-    if o == s:
-        return False, "unchanged"
-    letters = [c for c in o if c.isalpha()]
-    if letters:
-        # letters beyond Latin Extended-B (>0x24F) are a non-Latin SCRIPT (CJK/Indic/Arabic/Cyrillic…).
-        # Latin diacritics (é, ñ, ü, ç … all ≤0x24F) are NOT flagged, so legitimate names pass. English
-        # output should have essentially none — ≥2 (a whole word) OR a high ratio ⇒ wrong-script content.
-        nonlatin = sum(1 for c in letters if ord(c) > 0x24F)
-        if nonlatin >= 2 or nonlatin / len(letters) > _NONLATIN_MAX:
-            return False, "mixed_script"
-    if not _numbers_preserved(s, o):
-        return False, "numeric_mismatch"
-    # NOTE (residual gap): a pure ROMANIZATION of a non-Latin source (all-Latin, but transliterated not
-    # translated, e.g. "namaskaram ellavarkkum") is NOT reliably detectable here without a dictionary —
-    # a stopword/lexicon heuristic false-rejects legitimate short English ("Pay 500 rupees", "Ravi
-    # called"), which the material-incompleteness policy would turn into call errors. We DO NOT guess:
-    # this case is left for the reference/semantic evaluation (the model-eval benchmark + Box's verified
-    # English references), not a brittle script heuristic. Script is a signal, never proof.
-    return True, None
+# Translation-quality signals are now SHARED (M6) so every translator — Qwen here and IndicTrans2 in its
+# adapter — is validated identically. See quality.translation_quality (incl. the M7 numeric fixes).
+from .quality import translation_quality as _translation_quality  # noqa: E402
 
 
 def _strip_fences(s: str) -> str:

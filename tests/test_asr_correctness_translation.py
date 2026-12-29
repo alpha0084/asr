@@ -8,8 +8,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("OLLAMA_HOST", "ollama-v2:11434")
 from backend.engines.translation.base import TranslationItem  # noqa: E402
-from backend.engines.translation.ollama_translator import (  # noqa: E402
-    OllamaTranslator, _numbers_preserved, _translation_quality)
+from backend.engines.translation.ollama_translator import OllamaTranslator  # noqa: E402
+# quality signals are now shared across translators (M6); import from the shared module.
+from backend.engines.translation.quality import (  # noqa: E402
+    _numbers_preserved, translation_quality as _translation_quality)
 
 NATIVE = "നമസ്കാരം"
 

@@ -16,11 +16,12 @@ import os
 
 from .base import BaseTranslator, TranslationItem, TranslationOut
 
-# internal code -> FLORES-200 (verified format; hin_Deva/eng_Latn confirmed on card)
+# internal code -> FLORES-200 (verified format; hin_Deva/eng_Latn confirmed on card). ne/sa added (M6):
+# the model supports Nepali and Sanskrit, so they must not be silently dropped from routing.
 FLORES = {"ml": "mal_Mlym", "hi": "hin_Deva", "ta": "tam_Taml", "te": "tel_Telu",
           "kn": "kan_Knda", "bn": "ben_Beng", "mr": "mar_Deva", "gu": "guj_Gujr",
           "pa": "pan_Guru", "or": "ory_Orya", "as": "asm_Beng", "ur": "urd_Arab",
-          "en": "eng_Latn"}
+          "ne": "npi_Deva", "sa": "san_Deva", "en": "eng_Latn"}
 
 
 class IndicTrans2Translator(BaseTranslator):
@@ -68,10 +69,22 @@ class IndicTrans2Translator(BaseTranslator):
         except Exception as e:
             return [TranslationOut(i=it.i, text="", engine=self.name,
                                    warnings=[f"translation_unresolved:{type(e).__name__}"]) for it in items]
+        from .quality import translation_quality
         by_i = {o.get("i"): (o.get("text") or "") for o in body.get("items", []) if isinstance(o, dict)}
         out = []
         for it in items:
             txt = by_i.get(it.i, "")
-            warns = [] if txt.strip() else ["translation_unresolved"]   # honest gap, no fake fallback
-            out.append(TranslationOut(i=it.i, text=txt, engine=self.name, warnings=warns))
+            if not txt.strip():
+                out.append(TranslationOut(i=it.i, text="", engine=self.name,
+                                          warnings=["translation_unresolved"]))   # honest gap, no fake
+                continue
+            # M6: run the SAME quality gate Qwen uses. A quality reject is deterministic (re-requesting the
+            # identical sidecar wouldn't change it), so we mark it unresolved rather than fabricate/accept —
+            # native text + completeness are handled identically for both engines upstream.
+            ok, reason = translation_quality(it.text, txt)
+            if ok:
+                out.append(TranslationOut(i=it.i, text=txt, engine=self.name))
+            else:
+                out.append(TranslationOut(i=it.i, text="", engine=self.name,
+                                          warnings=[f"translation_unresolved:quality:{reason}"]))
         return out

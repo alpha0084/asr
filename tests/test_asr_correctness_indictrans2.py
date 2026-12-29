@@ -106,6 +106,17 @@ def test_registered_and_selectable_without_displacing_default():
     ck(byi[1].engine == "indictrans2" and byi[1].text == "one", "non-English used the selected engine")
 
 
+def test_quality_gate_applied_to_indictrans2_output():
+    # M6: a quality-failing sidecar output (untranslated Malayalam echo) must become unresolved, NOT accepted
+    items = [TranslationItem(i=0, text="നമസ്കാരം", src_lang="ml"),
+             TranslationItem(i=1, text="ഒന്ന്", src_lang="ml")]
+    with _fake_http([{"i": 0, "text": "Hello everyone"}, {"i": 1, "text": "നമസ്കാരം"}]):
+        out = _tr().translate(items)
+    ck(out[0].text == "Hello everyone" and not out[0].warnings, "clean English accepted")
+    ck(out[1].text == "" and out[1].warnings[0].startswith("translation_unresolved:quality"),
+       f"non-English echo rejected by the shared gate: {out[1]}")
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
