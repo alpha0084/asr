@@ -31,6 +31,39 @@ def _native_ref(e):
     return e.get("ref_native") or e.get("native") or e.get("ref_ml")
 
 
+# M2: the A/English-assembly fix changed field semantics — turns[].text / full_text now hold the delivered
+# ENGLISH for corrected V2, with native moved to full_text_native. Scoring MUST pick the right field per
+# format, otherwise native WER is computed against English (what Box observed).
+def _english_hyp(res):
+    """Delivered ENGLISH across formats. Corrected V2 (full_text_native present): full_text IS English.
+    Legacy V2: English is full_text_translated. V1: full_text is already English."""
+    if res.get("full_text_native") is not None:                 # corrected V2
+        return res.get("full_text") or res.get("full_text_translated") or ""
+    if res.get("pipeline_version") == "v2":                     # legacy V2
+        return res.get("full_text_translated") or ""
+    return res.get("full_text") or ""                           # V1
+
+
+def _native_hyp(res):
+    """NATIVE (as-transcribed) across formats. Corrected V2: full_text_native. Legacy V2: full_text.
+    V1: None — V1 kept no separate native transcript, so native WER is not scoreable for it."""
+    if res.get("full_text_native") is not None:
+        return res.get("full_text_native") or ""
+    if res.get("pipeline_version") == "v2":
+        return res.get("full_text") or ""
+    return None
+
+
+def _unresolved_speech_seconds(res):
+    """Benchmark diagnostic (M8): total audio seconds of turns whose English stayed unresolved — how much
+    speech an arm left untranslated. Internal to the benchmark; not a public field."""
+    tot = 0.0
+    for t in res.get("turns", []) or []:
+        if any("unresolved" in w for w in (t.get("quality_warnings") or [])):
+            tot += max(0.0, (t.get("end") or 0) - (t.get("start") or 0))
+    return round(tot, 1)
+
+
 def _engines_used(res):
     return sorted({t.get("asr_engine") for t in res.get("turns", []) if t.get("asr_engine")})
 
@@ -71,18 +104,22 @@ def run_v2(ds, translate):
                "engines_used": _engines_used(res),
                "effective_preprocessing": {"audio_cleanup": res.get("params", {}).get("audio_cleanup"),
                                            "filters": res.get("params", {}).get("audio_cleanup_filters")}}
+        row["unresolved_speech_s"] = _unresolved_speech_seconds(res)      # M8 diagnostic
         if translate and e.get("ref_en"):
-            hyp = res.get("full_text_translated", "")
+            hyp = _english_hyp(res)                                        # M2: the actual English field
             row["chrf"] = round(sacrebleu.sentence_chrf(hyp, [e["ref_en"]]).score, 1)
             en_hyps.append(hyp); en_refs.append(e["ref_en"])
         nref = _native_ref(e)
-        if nref:
-            m = wer_cer(norm(nref), norm(res.get("full_text", "")))   # Malayalam-safe normalized
+        nhyp = _native_hyp(res)                                            # M2: native field, not English
+        if nref and nhyp is not None:
+            m = wer_cer(norm(nref), norm(nhyp))                            # Malayalam-safe normalized
             row["native_wer"], row["native_cer"] = m["wer"], m["cer"]
             if e.get("ref_native_flagged"):
-                flag_r.append(nref); flag_h.append(res.get("full_text", ""))
+                flag_r.append(nref); flag_h.append(nhyp)
             else:
-                clean_r.append(nref); clean_h.append(res.get("full_text", ""))
+                clean_r.append(nref); clean_h.append(nhyp)
+        elif nref:
+            row["native_wer"] = None                                       # V1: no native transcript to score
         rows.append(row)
         print(f"  {e['id']:14} {secs:6.1f}s turns={row['n_turns']} chrf={row.get('chrf','-')} "
               f"wer={row.get('native_wer','-')}", flush=True)

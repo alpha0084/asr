@@ -167,6 +167,61 @@ def chunk_speakers_playground(diar_segments, duration, *, speech_segments=None, 
     return chunks
 
 
+def _dist(durations):
+    """Compact duration distribution for a chunk-count diagnostic."""
+    n = len(durations)
+    if not n:
+        return {"n": 0}
+    s = sorted(durations)
+    under = lambda x: sum(1 for d in s if d < x)
+    return {"n": n, "total_s": round(sum(s), 1), "min": round(s[0], 2), "max": round(s[-1], 2),
+            "mean": round(sum(s) / n, 2), "median": round(s[n // 2], 2),
+            "under_1_5s": under(1.5), "under_1_5s_pct": round(100 * under(1.5) / n),
+            "under_0_5s": under(0.5), "ge_10s": sum(1 for d in s if d >= 10)}
+
+
+def chunk_stage_report(diar_segments, duration, *, speech_segments=None, waveform=None, sr=None,
+                       mode="playground") -> dict:
+    """M4: STAGE-BY-STAGE chunk counts + duration distributions, so fragmentation can be traced to its
+    source on the known comparison recording rather than guessed. Pure (no GPU) given diar segments +
+    optional VAD intervals/waveform. Stages:
+      raw            — diarization segments as given (+ #speakers, #speaker-change boundaries)
+      presplit       — after cutting >hard_max runs (quiet-cut for playground, fixed for v2)
+      grouped        — after same-speaker small-gap merging (pre-padding)
+      final          — realized chunks from the selected chunker
+    Also reports speaker-label churn (adjacent same-vs-different) — a prime fragmentation driver when
+    diarization is unstable. Does NOT merge across speakers or alter timestamps."""
+    raw = sorted((s for s in diar_segments if s["end"] > s["start"]), key=lambda s: (s["start"], s["end"]))
+    speakers = sorted({s["speaker"] for s in raw})
+    changes = sum(1 for a, b in zip(raw, raw[1:]) if a["speaker"] != b["speaker"])
+    rep = {"mode": mode, "speakers": len(speakers),
+           "speaker_change_boundaries": changes, "duration_s": round(duration or 0, 1),
+           "raw": _dist([s["end"] - s["start"] for s in raw])}
+    if mode == "playground":
+        pieces = _presplit_quiet([(s["start"], s["end"], s["speaker"]) for s in raw],
+                                 PLAYGROUND_MAX_S, waveform, sr)
+        gap, cap = PLAYGROUND_MERGE_GAP_S, PLAYGROUND_MAX_S
+    else:
+        pieces = _presplit(raw, PREF_MAX_S)
+        pieces = [(st, en, spk) for st, en, spk in pieces]
+        gap, cap = MERGE_GAP_S, PREF_MAX_S
+    rep["presplit"] = _dist([en - st for st, en, _ in pieces])
+    # same-speaker small-gap grouping (shared shape with both chunkers)
+    groups: list[list] = []
+    for st, en, spk in pieces:
+        if groups and spk == groups[-1][0][2] and (st - groups[-1][-1][1]) <= gap \
+                and (en - groups[-1][0][0]) <= cap:
+            groups[-1].append((st, en, spk))
+        else:
+            groups.append([(st, en, spk)])
+    rep["grouped"] = _dist([g[-1][1] - g[0][0] for g in groups])
+    chunks = (chunk_speakers_playground(diar_segments, duration, speech_segments=speech_segments,
+                                        waveform=waveform, sr=sr) if mode == "playground"
+              else chunk_speakers(diar_segments, duration))
+    rep["final"] = _dist([c.duration for c in chunks])
+    return rep
+
+
 def chunk_speakers(diar_segments, duration, *, merge_gap=MERGE_GAP_S, pad=PAD_S,
                    pref_max=PREF_MAX_S, hard_max=MAX_S) -> list[Chunk]:
     """diar_segments: [{start,end,speaker}] (pyannote). Returns chronological Chunks,

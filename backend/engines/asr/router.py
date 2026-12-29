@@ -39,11 +39,25 @@ _INDIC_DEFAULT = ["indic_core", "whisper_large_v3"]
 _GLOBAL_DEFAULT = ["whisper_large_v3"]
 
 
+def _english_on_core() -> bool:
+    """M5: read the independently-configurable English-on-Core flag live (so it can be toggled per
+    benchmark run / test). Default off ⇒ English routing unchanged."""
+    try:
+        from ... import config
+        return bool(config.V2_ENGLISH_ON_CORE)
+    except Exception:
+        return False
+
+
 def route(language: str | None, *, overrides: dict[str, list[str]] | None = None) -> list[str]:
     """Ordered engine candidates for a (dominant) language code. `overrides` merges over
     DEFAULT_ROUTES so deployments can re-point any route without code changes."""
     table = {**DEFAULT_ROUTES, **(overrides or {})}
     code = (language or "unknown").strip().lower()
+    # M5: optional playground-style English-on-Core — only when enabled AND the caller hasn't explicitly
+    # overridden this code. Reproduces the playground's choice to keep en on Core for a controlled compare.
+    if code in ("en", "accented_en") and not (overrides and code in overrides) and _english_on_core():
+        return ["indic_core", "whisper_large_v3"] if code == "en" else ["indic_core", "whisper_turbo"]
     if code in table:
         return list(table[code])
     if code in INDIC_PRIMARY:

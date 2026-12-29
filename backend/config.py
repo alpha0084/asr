@@ -167,6 +167,10 @@ V2_TRANSLATE_MAX_ATTEMPTS = int(os.getenv("V2_TRANSLATE_MAX_ATTEMPTS", "3"))
 # the required turns (mirrors the transcription 50% safeguard). Below it: deliver with the warning, native
 # preserved, translation.complete stays false. Shares the transcription env knob by default.
 V2_UNRESOLVED_MATERIAL_RATIO = float(os.getenv("V2_UNRESOLVED_MATERIAL_RATIO", "0.5"))
+# M5: the playground kept English chunks on Indic-Core (lang=en) instead of routing them to Whisper. This
+# is an UNCONTROLLED difference in the current candidate — expose it as an INDEPENDENT, default-OFF option
+# so Core-English vs Whisper-English can be compared on identical segments. Default off ⇒ routing unchanged.
+V2_ENGLISH_ON_CORE = os.getenv("V2_ENGLISH_ON_CORE", "").strip().lower() in ("1", "true", "yes", "on")
 # A recording whose REQUIRED primary engine couldn't be GPU-admitted (transient shortage) is bounded-
 # requeued this many times before becoming an explicit error — prevents an infinite requeue loop while
 # letting it wait for memory to free (never substitutes a secondary engine for the primary).

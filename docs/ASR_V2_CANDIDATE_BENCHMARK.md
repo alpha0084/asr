@@ -70,6 +70,24 @@ Specific cautions carried from the RCA:
   trust chrF alone.
 - The current ~60.3 score is **not** a sufficiency bar; it is the number to beat.
 
+## Extra controlled comparisons (prepared for Box, default-off)
+
+- **English routing (M5):** the playground kept English chunks on Core; the candidate routes them to
+  Whisper. Set `V2_ENGLISH_ON_CORE=1` to reproduce the playground choice and compare Core-English vs
+  Whisper-English on identical segments. Default off ⇒ routing unchanged. Pair with any arm.
+- **Translation-only (M8/§7):** translate a prior arm's saved native transcripts without re-running ASR,
+  so Qwen and IndicTrans2 run over identical native input and the GPU never holds both models at once:
+  ```bash
+  python -m benchmarks.translate_only --data arm_D_native.json --engine qwen
+  python -m benchmarks.translate_only --data arm_D_native.json --engine indictrans2
+  ```
+  This isolates translation quality; it is NOT proof of integrated production readiness.
+- **Chunk fragmentation (M4):** `python -m benchmarks.chunk_diag --data diar.json` prints a stage-by-stage
+  chunk count + duration distribution for both chunk modes on a saved diarization. See
+  `ASR_V2_CHUNK_FRAGMENTATION.md`.
+- **Unresolved speech:** `pipeline_bench` now records `unresolved_speech_s` per call (how much speech an
+  arm left untranslated) as a diagnostic.
+
 ## What is NOT included here
 No reprocessing of production recordings, no webhook redelivery, no Gemini, no default change, no merge. The
 benchmark restores `config.V2_CANDIDATE` to its prior value on exit so a run never leaves a non-default arm active.
