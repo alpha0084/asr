@@ -24,6 +24,15 @@ and legitimate recording playback.
   HMAC** sample over a fixed payload+secret. Every phase must pass it unchanged before acceptance. (Mac
   builds it from `backend/public.py` + `backend/webhooks.py` + `backend/schemas.py` at `85c2dc1`.)
 
+## 0c. Telemetry fields (Phase-1 instrumentation; coordinated with Admin V2)
+Accessors (telemetry-safe, no content) the Admin dashboard reads — DO NOT rename without updating both:
+- `gpu_scheduler.lock_stats()` → `{label: {n, admitted, wait_ms_total, wait_ms_max, hold_ms_total, hold_ms_max}}`
+  (per-batch/recovery labels collapse to one bounded key; `reset_lock_stats()`).
+- `model_manager.load_stats()` → `{loads, evicts, load_seconds, resident[]}` (`reset_load_stats()`).
+- **Remaining Phase-1 sub-item (not yet done):** per-translation-request token/retry/cause telemetry
+  (`prompt_eval_count`/`eval_count`/`done_reason`/retry-cause) + the <1% overhead benchmark — needs
+  Ollama response-field plumbing through the translator; will land as a follow-up before Phase-6.
+
 ## 0b. Live production baseline — authoritative (V2_LIVE_REPORT_1800.md, 16:22–18:00 IST, `85c2dc1`)
 Real production numbers to anchor W1 and the quality gates (not estimates):
 - **Throughput 15.3x** real-time (14.8x → 15.6x across the two hours); **1 effective worker, ~98% busy**.

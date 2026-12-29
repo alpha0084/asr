@@ -38,6 +38,43 @@ _lock = threading.RLock()
 # (Core), active, or production V1 models.
 _reclaimer = None
 
+# Phase-1 instrumentation: per-label GPU-lock wait + hold telemetry (the central perf metric — the lock
+# is held 83-95% of a call). Lightweight (monotonic-clock diffs), bounded by distinct labels (capped),
+# no sensitive content. Read via lock_stats(); zero via reset_lock_stats().
+_LOCK_STATS_CAP = 128
+_lock_stats: dict[str, dict] = {}
+
+
+def _stat_key(label: str) -> str:
+    # collapse per-batch/per-recovery suffixes so the dict stays bounded (indic_core:gen16 → indic_core:gen)
+    base = (label or "unlabeled").split(":")
+    return base[0] if len(base) == 1 else f"{base[0]}:{base[1].rstrip('0123456789') or base[1]}"
+
+
+def _record_lock(label: str, wait_ms: float, hold_ms: float, admitted: bool) -> None:
+    k = _stat_key(label)
+    s = _lock_stats.get(k)
+    if s is None:
+        if len(_lock_stats) >= _LOCK_STATS_CAP:
+            return
+        s = _lock_stats[k] = {"n": 0, "admitted": 0, "wait_ms_total": 0.0, "wait_ms_max": 0.0,
+                              "hold_ms_total": 0.0, "hold_ms_max": 0.0}
+    s["n"] += 1
+    s["admitted"] += 1 if admitted else 0
+    s["wait_ms_total"] += wait_ms
+    s["wait_ms_max"] = max(s["wait_ms_max"], wait_ms)
+    s["hold_ms_total"] += hold_ms
+    s["hold_ms_max"] = max(s["hold_ms_max"], hold_ms)
+
+
+def lock_stats() -> dict:
+    """Snapshot of per-label GPU-lock wait/hold aggregates (ms). Admin/telemetry-safe (no content)."""
+    return {k: dict(v) for k, v in _lock_stats.items()}
+
+
+def reset_lock_stats() -> None:
+    _lock_stats.clear()
+
 
 def register_reclaimer(fn) -> None:
     """fn(label:str) -> freed_mb. Registered once by model_manager; keeps gpu_scheduler import-cycle free."""
@@ -161,10 +198,14 @@ def gpu_slot(est_vram_mb=0, label: str = "", fail_open: bool | None = None):
     only (no VRAM precondition). The 2000 MiB reserve, 120s deadline and fail-closed behavior are
     unchanged; an estimator timeout/failure is conservative and never extends the deadline."""
     fo = FAIL_OPEN if fail_open is None else fail_open
+    _wait0 = time.monotonic()
     if not _lock.acquire(timeout=MAX_WAIT_S):
         # C3: pure CONTENTION (couldn't get the serialization lock in time) — a distinct GpuBusyError, so
         # the caller requeues under a bounded contention policy WITHOUT spending the OOM retry budget.
+        _record_lock(label, (time.monotonic() - _wait0) * 1000.0, 0.0, admitted=False)
         raise GpuBusyError(f"gpu_slot[{label}]: lock wait exceeded {MAX_WAIT_S}s (busy, not OOM)")
+    _wait_ms = (time.monotonic() - _wait0) * 1000.0
+    _hold0 = time.monotonic()
     try:
         est, reason = _resolve_est(est_vram_mb)       # resolved AFTER acquiring the lock
         if est:
@@ -217,4 +258,5 @@ def gpu_slot(est_vram_mb=0, label: str = "", fail_open: bool | None = None):
                 est, reason = _resolve_est(est_vram_mb)   # REFRESH: model may now be resident
         yield
     finally:
+        _record_lock(label, _wait_ms, (time.monotonic() - _hold0) * 1000.0, admitted=True)
         _lock.release()

@@ -27,6 +27,19 @@ MAX_RESIDENT = int(os.getenv("V2_MAX_RESIDENT_ENGINES", "2"))   # how many ASR e
 PINNED = {s.strip() for s in os.getenv("V2_PINNED_ENGINES", "indic_core").split(",") if s.strip()}
 _lock = threading.RLock()
 _last_used: dict[str, float] = {}
+# Phase-1 instrumentation: model residency telemetry (loads/evicts/load-time). Lightweight, no content.
+_stats = {"loads": 0, "evicts": 0, "load_seconds": 0.0}
+
+
+def load_stats() -> dict:
+    """Snapshot of ASR-engine load/eviction counters — telemetry-safe (no content)."""
+    with _lock:
+        return {**_stats, "resident": sorted(_last_used)}
+
+
+def reset_load_stats() -> None:
+    with _lock:
+        _stats.update(loads=0, evicts=0, load_seconds=0.0)
 
 
 def get_asr(name: str):
@@ -34,6 +47,7 @@ def get_asr(name: str):
     cap. A pinned engine (Indic Core) is never evicted → no reload thrash. Returns None if the engine
     is unavailable (load failed / unregistered)."""
     with _lock:
+        was_resident = name in _last_used
         if name not in _last_used and len(_last_used) >= MAX_RESIDENT:
             # candidates = resident engines that are evictable (not pinned, not the one we're loading)
             candidates = {n: t for n, t in _last_used.items() if n not in PINNED and n != name}
@@ -42,13 +56,18 @@ def get_asr(name: str):
                 log.info("model_manager: evicting LRU unpinned engine %s to make room for %s", lru, name)
                 registry.evict(lru)
                 _last_used.pop(lru, None)
+                _stats["evicts"] += 1
             else:
                 # everything resident is pinned → keep them; load above the soft cap rather than evict
                 # a pinned primary engine (VRAM still gated by the scheduler).
                 log.info("model_manager: resident cap reached but all resident engines are pinned; "
                          "loading %s above the soft cap (pinned=%s)", name, sorted(PINNED))
+        _t0 = time.monotonic()
         eng = registry.get(name)
         if eng is not None:
+            if not was_resident:                       # count only an actual (cold) load, not a cache hit
+                _stats["loads"] += 1
+                _stats["load_seconds"] += time.monotonic() - _t0
             _last_used[name] = time.time()
         return eng
 
@@ -124,6 +143,7 @@ def reclaim_idle(label: str = "") -> float:
             log.info("reclaim: evicting idle unpinned engine %s (admitting %s)", n, protect or label)
             registry.evict(n)
             _last_used.pop(n, None)
+            _stats["evicts"] += 1
         release_cache()
         after = free_vram_mb() or 0
     finally:
