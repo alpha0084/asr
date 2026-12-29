@@ -8,10 +8,10 @@ import secrets
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 
-from . import admin_auth, db, dockerctl, jobs, metrics, public, settings, webhooks
+from . import admin_auth, admin_ratelimit, db, dockerctl, jobs, metrics, public, settings, webhooks
 from .settings import K_MODELS, K_SCORECARD, K_SCORECARD_VERSION, K_SUMMARY, K_WEBHOOK
 
 
@@ -75,10 +75,19 @@ def status():
 
 
 @router.post("/login", summary="Admin login (email + password) → session token + cookie")
-def login(body: LoginBody, response: Response):
+def login(body: LoginBody, request: Request, response: Response):
+    # S2: bounded login rate-limit keyed by (email, trusted client IP). Temporary lockout only; this
+    # guards ONLY the admin login — the Tasks API / X-API-Key auth is untouched.
+    key = admin_ratelimit.rl_key(body.email, admin_ratelimit.client_ip(request))
+    allowed, retry_after = admin_ratelimit.check(key)
+    if not allowed:
+        raise HTTPException(429, "too many failed login attempts — try again later",
+                            headers={"Retry-After": str(retry_after)})
     res = admin_auth.login(body.email, body.password)
     if not res:
+        admin_ratelimit.record_failure(key)
         raise HTTPException(401, "invalid email or password")
+    admin_ratelimit.record_success(key)
     # httponly cookie for the browser UI; token also returned for API clients.
     response.set_cookie("admin_session", res["token"], httponly=True, samesite="lax", max_age=12 * 3600)
     return {"token": res["token"], "user": {"email": res["email"], "name": res["name"]}}

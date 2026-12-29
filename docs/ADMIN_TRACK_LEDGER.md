@@ -28,7 +28,7 @@ Purpose: track every change this track makes, flag any touch to **shared** backe
 | # | Fix | Files | Shared? | Commit | Tests |
 |---|---|---|---|---|---|
 | S1 | Mask webhook/API-key secrets in admin responses | `admin_api.py` | no | **done** | `test_admin_secret_masking.py` (6) |
-| S2 | Login rate-limit + bounded lockout + trusted-proxy IP | `admin_auth.py`, `admin_api.py` | no | _pending_ | |
+| S2 | Login rate-limit + bounded lockout + trusted-proxy IP | `admin_ratelimit.py` (new), `admin_api.py` | no | **done** | `test_admin_rate_limit.py` (9) |
 | S3 | CSRF (session-bound token + Origin) for cookie auth | `admin_auth.py`, `admin_api.py`, `admin.html` | no | _pending_ | |
 | S4 | Cookie Secure/SameSite (env) + password policy + current-pw + session invalidation | `admin_auth.py`, `admin_api.py` | no | _pending_ | |
 | S5 | XSS: remove inline handlers, safe DOM, audit innerHTML/URLs | `admin.html` | no | _pending_ | |
