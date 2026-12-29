@@ -554,6 +554,105 @@ def get_task_detail(tid: str):
     return _recording_detail(job)
 
 
+def _pairs(rows):
+    """[(label, count), …] → [{label, count}] (drops the availability concern to the caller)."""
+    return [{"label": (r[0] if r[0] is not None else "unknown"), "count": int(r[1])} for r in (rows or [])]
+
+
+def _tri(rows):
+    """A 'true'/'false'/NULL completeness grouping → {complete, incomplete, unknown}."""
+    d = {"complete": 0, "incomplete": 0, "unknown": 0}
+    for val, cnt in [(r[0], r[1]) for r in (rows or [])]:
+        key = "complete" if val == "true" else ("incomplete" if val == "false" else "unknown")
+        d[key] += int(cnt)
+    return d
+
+
+def _shape_analytics(raw: dict, stage_timings: dict, resources: dict) -> dict:
+    """Pure shaper: DB aggregate rows → chart-ready series. Every block carries `available` so the UI
+    distinguishes genuine 'no data' from a real zero. Never fabricates a series."""
+    def block(key, builder):
+        rows = raw.get(key)
+        if rows is None:
+            return {"available": False, "reason": "query_unavailable"}
+        if not rows:
+            return {"available": False, "reason": "no_data"}
+        return {"available": True, **builder(rows)}
+
+    # throughput: pivot (day, status, count) → ordered days × per-status counts
+    def _throughput(rows):
+        days, statuses, cell = [], [], {}
+        for d, st, c in rows:
+            if d not in cell:
+                cell[d] = {}
+                days.append(d)
+            st = st or "unknown"
+            if st not in statuses:
+                statuses.append(st)
+            cell[d][st] = int(c)
+        days.sort()
+        series = {st: [cell[d].get(st, 0) for d in days] for st in statuses}
+        totals = [sum(cell[d].values()) for d in days]
+        return {"days": days, "series": series, "totals": totals}
+
+    def _proc(rows):
+        n, avg, mn, mx, p50, p90 = rows[0]
+        if not n:
+            return {"available": False, "reason": "no_data"}   # overwrites the available:True above
+        return {"count": int(n), "avg": float(avg or 0), "min": float(mn or 0), "max": float(mx or 0),
+                "p50": float(p50 or 0), "p90": float(p90 or 0)}
+
+    def _stage_cov(rows):
+        summ, anal = {}, {}
+        for s, a, c in rows:
+            summ[s or "none"] = summ.get(s or "none", 0) + int(c)
+            anal[a or "none"] = anal.get(a or "none", 0) + int(c)
+        return {"summary": summ, "analytics": anal}
+
+    def _qa(rows):
+        avg, n = rows[0]
+        if not n:
+            return {"available": False, "reason": "no_data"}
+        return {"avg": float(avg or 0), "n": int(n)}
+
+    return {
+        "throughput": block("throughput", _throughput),
+        "status": block("status", lambda r: {"items": _pairs(r)}),
+        "languages": block("languages", lambda r: {"items": _pairs(r)}),
+        "pipeline": block("pipeline", lambda r: {"items": _pairs(r)}),
+        "engines": block("engines", lambda r: {"items": _pairs(r)}),
+        "translation": block("translation", lambda r: _tri(r)),
+        "transcription": block("transcription", lambda r: _tri(r)),
+        "stage_coverage": block("stage_cov", _stage_cov),
+        "processing_seconds": block("proc", _proc),
+        "webhooks": block("webhooks", lambda r: {"items": _pairs(r)}),
+        "qa_score": block("qa_score", _qa),
+        # stage timings come from the runs table (own helper); resources are a CURRENT snapshot only —
+        # we do not persist a resource time series, so historical is explicitly unavailable, not zero.
+        "stage_timings": ({"available": True, **stage_timings} if stage_timings.get("samples")
+                          else {"available": False, "reason": "no_data"}),
+        "resources": {"available": True, "current": resources, "historical_available": False},
+    }
+
+
+@router.get("/analytics", dependencies=_ADMIN,
+            summary="Aggregated analytics for the dashboard (throughput/languages/completeness/…)")
+def analytics(date_from: str = "", date_to: str = "", tz: str = "Asia/Kolkata"):
+    raw = db.analytics_aggregates(date_from.strip() or None, date_to.strip() or None, tz=tz or "Asia/Kolkata")
+    try:
+        st = db.stage_timing_stats()
+    except Exception:
+        st = {"samples": 0, "avg": {}}
+    try:
+        snap = metrics.snapshot()
+        resources = {"gpu": snap.get("gpu"), "ram": snap.get("ram"),
+                     "models": snap.get("models"), "workers": snap.get("workers")}
+    except Exception:
+        resources = {}
+    return {"range": {"date_from": date_from or None, "date_to": date_to or None, "tz": tz},
+            **_shape_analytics(raw, st, resources)}
+
+
 @router.get("/tasks/{tid}/runs", dependencies=_ADMIN,
             summary="Version history: every transcribe/summary/analytics run for this recording")
 def task_runs(tid: str):

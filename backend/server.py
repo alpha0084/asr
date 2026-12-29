@@ -123,6 +123,23 @@ def admin_page():
     return (FRONTEND / "admin.html").read_text()
 
 
+@app.get("/admin/vendor/{name}", include_in_schema=False)
+def admin_vendor(name: str):
+    """Serve the dashboard's locally-vendored, pinned front-end libraries (e.g. ECharts). Basename-only
+    whitelist — no path traversal, no CDN. Long-cached because the filename carries the version."""
+    if name not in _VENDOR_ASSETS:
+        raise HTTPException(404, "not found")
+    path = FRONTEND / "vendor" / name
+    if not path.is_file():
+        raise HTTPException(404, "not found")
+    return FileResponse(path, media_type="application/javascript",
+                        headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+
+# pinned, self-hosted front-end assets (Apache-2.0 ECharts). See frontend/vendor/VENDOR.md.
+_VENDOR_ASSETS = {"echarts-5.5.1.min.js"}
+
+
 @app.get("/healthz", include_in_schema=False)
 def healthz():
     """Readiness probe the auto-deployer gates on. Beyond "the app answers", it confirms the GPU

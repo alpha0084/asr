@@ -632,6 +632,69 @@ def requeue_failed() -> int:
         return cur.rowcount
 
 
+def analytics_aggregates(date_from=None, date_to=None, tz: str = "Asia/Kolkata") -> dict:
+    """Windowed aggregates for the admin Analytics view. Each block runs independently; a block that
+    fails (missing column/old data) degrades to None so the endpoint never 500s and the UI can tell
+    'no data' apart from 'zero'. created_at is TIMESTAMPTZ; day buckets are in `tz` (IST by default).
+    The date range filters on created_at (same inclusive semantics as the recordings list)."""
+    where, params = _recordings_where(date_from, date_to, None, None)
+    out: dict = {}
+
+    def _q(key, sql, args):
+        try:
+            with _conn() as c, c.cursor() as cur:
+                cur.execute(sql, args)
+                out[key] = cur.fetchall()
+        except Exception:
+            out[key] = None                                    # block unavailable → UI shows 'no data'
+
+    # throughput per local day, split by terminal status
+    _q("throughput",
+       f"SELECT to_char((created_at AT TIME ZONE %s)::date, 'YYYY-MM-DD') AS d, status, count(*) "
+       f"FROM recordings {where} GROUP BY d, status ORDER BY d", [tz] + params)
+    _q("status", f"SELECT status, count(*) FROM recordings {where} GROUP BY status", list(params))
+    _q("languages",
+       f"SELECT COALESCE(NULLIF(result_json->>'language',''),'unknown') AS lang, count(*) "
+       f"FROM recordings {where} GROUP BY lang ORDER BY count(*) DESC", list(params))
+    _q("pipeline",
+       f"SELECT COALESCE(result_json->>'pipeline_version','v1') AS v, count(*) "
+       f"FROM recordings {where} GROUP BY v", list(params))
+    # recording-level engine/model usage — best-effort across versions; NULL provenance → 'unknown'
+    _q("engines",
+       f"SELECT COALESCE(result_json->>'engine', result_json->'params'->>'whisper_model', "
+       f"CASE WHEN result_json->>'pipeline_version'='v2' THEN 'v2_selfhosted' END, 'unknown') AS eng, "
+       f"count(*) FROM recordings {where} GROUP BY eng ORDER BY count(*) DESC", list(params))
+    _q("translation",
+       f"SELECT (result_json->'translation'->>'complete') AS c, count(*) FROM recordings {where} "
+       f"AND result_json->'translation' IS NOT NULL GROUP BY c"
+       if where else
+       f"SELECT (result_json->'translation'->>'complete') AS c, count(*) FROM recordings "
+       f"WHERE result_json->'translation' IS NOT NULL GROUP BY c", list(params))
+    _q("transcription",
+       f"SELECT (result_json->'transcription'->>'complete') AS c, count(*) FROM recordings {where} "
+       f"AND result_json->'transcription' IS NOT NULL GROUP BY c"
+       if where else
+       f"SELECT (result_json->'transcription'->>'complete') AS c, count(*) FROM recordings "
+       f"WHERE result_json->'transcription' IS NOT NULL GROUP BY c", list(params))
+    _q("stage_cov",
+       f"SELECT summary_status, analytics_status, count(*) FROM recordings {where} "
+       f"GROUP BY summary_status, analytics_status", list(params))
+    # overall processing-time summary (seconds)
+    _q("proc",
+       f"SELECT count(*), round(avg(x)::numeric,1), round(min(x)::numeric,1), round(max(x)::numeric,1), "
+       f"round(percentile_cont(0.5) WITHIN GROUP (ORDER BY x)::numeric,1), "
+       f"round(percentile_cont(0.9) WITHIN GROUP (ORDER BY x)::numeric,1) FROM ("
+       f"SELECT (result_json->>'elapsed_seconds')::float AS x FROM recordings {where} "
+       f"{'AND' if where else 'WHERE'} result_json->>'elapsed_seconds' IS NOT NULL) s", list(params))
+    # webhook delivery health (not date-scoped to the recordings range — delivery is its own lifecycle)
+    _q("webhooks", "SELECT status, count(*) FROM webhook_events GROUP BY status", [])
+    # average QA score over analytics runs in range (joined to recordings for the date window)
+    _q("qa_score",
+       f"SELECT round(avg(a.overall_score)::numeric,1), count(*) FROM analytics a "
+       f"JOIN recordings r ON r.id=a.recording_id {where}", list(params))
+    return out
+
+
 def stage_timing_stats(limit: int = 200) -> dict:
     """Average per-stage wall seconds over the most recent transcribe runs (capacity profiling).
     Reads result->params->stage_timings written by the pipeline."""
