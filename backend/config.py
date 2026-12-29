@@ -162,6 +162,11 @@ V2_INDIC_BATCH_VRAM_MB_PER_CHUNK_SECOND = int(os.getenv("V2_INDIC_BATCH_VRAM_MB_
 # server was unreachable is bounded-retried this many TOTAL transcribe attempts before it becomes an
 # explicit error (never a false "transcribed" success). Only transient (server-side) failures retry.
 V2_TRANSLATE_MAX_ATTEMPTS = int(os.getenv("V2_TRANSLATE_MAX_ATTEMPTS", "3"))
+# M8: an ISOLATED untranslated turn must not fail an otherwise useful recording. The English shortfall is
+# MATERIAL (→ error/retry) only when nothing translated OR unresolved English turns are >= this fraction of
+# the required turns (mirrors the transcription 50% safeguard). Below it: deliver with the warning, native
+# preserved, translation.complete stays false. Shares the transcription env knob by default.
+V2_UNRESOLVED_MATERIAL_RATIO = float(os.getenv("V2_UNRESOLVED_MATERIAL_RATIO", "0.5"))
 # A recording whose REQUIRED primary engine couldn't be GPU-admitted (transient shortage) is bounded-
 # requeued this many times before becoming an explicit error — prevents an infinite requeue loop while
 # letting it wait for memory to free (never substitutes a secondary engine for the primary).

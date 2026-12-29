@@ -140,8 +140,10 @@ def test_incomplete_transient_requeues_without_success_event():
     assert calls["emit"] == [], "NO transcribed/error event on a bounded requeue"
 
 
-def test_exhausted_retries_becomes_explicit_error():
-    tr = {"required": True, "complete": False, "missing": 1, "transient_failure": True}
+def test_exhausted_retries_material_becomes_explicit_error():
+    # exhausted transient retries on a MATERIAL shortfall (nothing translated) → explicit error (unchanged).
+    tr = {"required": True, "complete": False, "missing": 2, "turns_requiring": 2, "turns_translated": 0,
+          "transient_failure": True}
     calls = _run(_result(tr), {"target_language": "English", "_translate_attempts": 2})  # 3rd == max
     last = _last_status(calls)
     assert last["status"] == "error" and "translation_incomplete" in last["error"], last
@@ -149,12 +151,27 @@ def test_exhausted_retries_becomes_explicit_error():
     assert calls["emit"] == ["error"], "explicit error event, never transcribed"
 
 
-def test_partial_nontransient_errors_immediately():
-    tr = {"required": True, "complete": False, "missing": 1, "transient_failure": False}
+def test_material_nontransient_errors_immediately():
+    # a MATERIAL non-transient shortfall (>=50% missing) still errors at once — no weakening.
+    tr = {"required": True, "complete": False, "missing": 2, "turns_requiring": 4, "turns_translated": 2,
+          "transient_failure": False}
     calls = _run(_result(tr), {"target_language": "English"})
     last = _last_status(calls)
     assert last["status"] == "error", last
     assert calls["emit"] == ["error"]
+
+
+def test_isolated_nontransient_delivers_with_warning_not_error():
+    # M8: an ISOLATED non-transient untranslated turn (1 of 10) must NOT fail the recording — it is
+    # delivered (done + transcribed), native preserved, translation.complete stays false.
+    tr = {"required": True, "complete": False, "missing": 1, "turns_requiring": 10, "turns_translated": 9,
+          "transient_failure": False}
+    calls = _run(_result(tr), {"target_language": "English"})
+    last = _last_status(calls)
+    assert last["status"] == "done", last
+    assert calls["emit"] == ["transcribed"], "isolated shortfall is delivered, not errored"
+    assert last["result"]["translation"]["complete"] is False, "completeness stays honestly false"
+    assert last["result"]["full_text"], "native text preserved"
 
 
 def test_not_required_passes_through():

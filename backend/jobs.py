@@ -649,6 +649,24 @@ def _run_ingest(claim):
     _clear_live(jid)
 
 
+def _translation_material_incomplete(tr: dict) -> bool:
+    """M8: is a V2 recording's English shortfall MATERIAL (→ error/retry) rather than an isolated turn we
+    deliver with a warning? Material when nothing translated, or when unresolved English turns are >= the
+    configured fraction of the required turns (same 50% safeguard as transcription). Pure — no DB/IO.
+
+    A transient (server-unreachable) failure is handled separately by the bounded requeue and is NOT decided
+    here. An isolated, non-transient shortfall returns False: the call is delivered, native preserved,
+    translation.complete stays false, the 'translation_incomplete' warning stays — but it is not an error."""
+    required = int(tr.get("turns_requiring") or 0)
+    translated = int(tr.get("turns_translated") or 0)
+    missing = max(0, int(tr.get("missing") or (required - translated)))
+    if required <= 0 or missing <= 0:
+        return False
+    if translated <= 0:
+        return True                                   # produced NO English at all while it was required
+    return missing >= required * config.V2_UNRESOLVED_MATERIAL_RATIO
+
+
 def _run_transcribe(claim):
     jid = claim["id"]
     # Prefer the durably-acquired local file (Strategy A); fall back to the URL for legacy/lazy rows.
@@ -771,13 +789,20 @@ def _run_transcribe(claim):
             log.warning("translation incomplete for %s (%s missing) — requeue %d/%d", jid, missing, attempts, maxa)
             _wake.set()
             return
-        db.set_recording(jid, status="error", stage="Done", result=result,
-                         error=f"translation_incomplete: {missing} turn(s) missing required English "
-                               f"after {attempts} attempt(s)")
-        _clear_live(jid)
-        _record_run(jid, "transcribe", result.get("params"), result)
-        webhooks.emit(get_job(jid), "error")
-        return
+        # M8: only a MATERIAL English shortfall becomes an error. An isolated, non-transient untranslated
+        # turn is delivered (native preserved, translation.complete stays false, warning kept) — it does NOT
+        # fail an otherwise useful recording.
+        if _translation_material_incomplete(tr):
+            db.set_recording(jid, status="error", stage="Done", result=result,
+                             error=f"translation_incomplete: {missing} turn(s) missing required English "
+                                   f"after {attempts} attempt(s)")
+            _clear_live(jid)
+            _record_run(jid, "transcribe", result.get("params"), result)
+            webhooks.emit(get_job(jid), "error")
+            return
+        log.info("translation isolated-incomplete for %s (%s/%s missing) — delivering with warning",
+                 jid, missing, tr.get("turns_requiring"))
+        # fall through to the success path: delivered as done with the incomplete flag + warning intact.
 
     # error=None clears any stale message left by a prior bounded requeue (P0.14 review gap 4) so a
     # successful retry doesn't retain "translation_incomplete …"/"gpu_admission …".
