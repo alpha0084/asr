@@ -59,3 +59,36 @@ A turn failing these counts as **unresolved** (not translated) → completeness 
 4. **D (hallucination)** — after C: silence/non-speech + confidence gating + output sanity.
 
 **Not in scope:** any Rhymecall change, new public fields, historical reprocessing, GPU runs. **Rollback to V1 is already approved and remains the production posture** until these land and Box validates.
+
+---
+
+## Investigation update (after the Box handover + repro)
+
+### A — reconciled root cause [C], implementation HELD
+The handover §2 resolves the earlier puzzle: **V1's Whisper labelled most calls `en` and wrote English
+directly into `turns[].text`** (its translate step was skipped, `runner.py:173`), so V1's `text`/`fullText`
+were English. **V2's internal assembly stores the NATIVE transcript in `turns[].text`** (`runner_v2.py:522`
+`text = res.native_text` → `:546` `"text": text`) and `full_text` = join(native) (`:627`); English lives in
+`text_translated`/`full_text_translated`. `public.py` passes `text`/`full_text` through faithfully — **it is
+not the cause.** → the fix belongs in **V2 transcript assembly** (populate the delivered transcript field
+with English when a translation was produced, keep native in the stored result for admin/diagnostics),
+**not in `public.py`**, exactly as instructed. HELD pending approval of the specific assembly change.
+Repro R1 confirms (webhook `fullText` still native). The contract fixtures assert the CURRENT (regressed)
+`text`=native; §2 is historical-V1 evidence that this is wrong semantics, so a fixture correction will be
+proposed WITH the A change (not before).
+
+### C — exact routing decisions [C code / H audio], investigation only
+English reaches Indic Core via two decision points, both in `engines/language/language_profile.py`
+`segment_language` + `engines/asr/router.route`:
+1. **Short turns (<`_MIN_SEG_S`=1.5s)** skip per-chunk LID and inherit the speaker's, then the call's,
+   dominant language; on an `ml` call an English snippet becomes `ml` → `route("ml")[0]=indic_core`
+   (repro R4b). 17% of phonetic-English turns.
+2. **≥1.5s turns**: a confident, in-profile code wins; if the detector labels English audio as `ml`/`te`
+   (telephone accuracy is unverified per `speechbrain_lid.py`) it routes to Indic Core (repro R4c). The
+   out-of-profile guard only rejects codes NOT already in the call profile, so English-mislabelled-as-the-
+   call-language is NOT caught. 83% of phonetic-English turns were ≥1.5s → **the detector is the primary
+   cause**, confirmable only with audio.
+**Blocker to a safe fix:** per-turn detector code+confidence are **not stored** → add that observability
+first (overlaps admin/instrumentation telemetry), then the handover's E3 options (Whisper second-opinion;
+re-run phonetic-English turns through the English route; threshold change) — all gated on human-labelled
+real audio (E3 acceptance). No speculative routing change now.
