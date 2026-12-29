@@ -167,8 +167,13 @@ def test_translation_failure_keeps_native():
         for t in turns:
             t["quality_warnings"].append("translation_failed:RuntimeError")
     r = _run(translate_fn=_boom)
-    assert r["turns"][0]["text"]                 # native preserved
+    # A (E1): native is preserved INTERNALLY (text_native); the delivered English `text` is blank on a
+    # failed translation — we never substitute untranslated native into the English output.
+    assert r["turns"][0]["text_native"]          # native preserved internally
+    assert r["turns"][0]["text"] == ""           # delivered English blank (no native fallback)
+    assert r["full_text_native"]                 # native join preserved internally
     assert r["full_text_translated"] == ""       # translation empty, not fabricated
+    assert r["full_text"] == ""                  # delivered English empty, not native
 
 
 def test_role_resolution_failure_unknown():

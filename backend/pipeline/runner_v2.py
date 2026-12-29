@@ -624,7 +624,21 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         perf.mark(_prev["name"])          # close the final stage
     performance = perf.finalize(duration)
 
-    full_text = " ".join(t["text"] for t in turns if t["text"]).strip()
+    # A (E1): restore V1's English-in-`text` semantics. V1's Whisper wrote English into turns[].text;
+    # V2 transcribed NATIVE there. Done HERE, at the END — after every native-dependent consumer has run
+    # (per-chunk ASR, _translate_turns, role resolution, talk_stats, the native-based transcription/
+    # translation completeness counts). We move native to the INTERNAL `text_native` and put the validated
+    # English translation into the delivered `text`; `text_translated` stays filled. We NEVER substitute
+    # untranslated native into the English field — if there's no English, `text` is blank. When NO
+    # translation was requested (target_language falsy) we keep native in `text` exactly as V1 did.
+    _english_requested = bool(target_language) and str(target_language).strip().lower().startswith("en")
+    for t in turns:
+        _native = t.get("text", "") or ""
+        _eng = t.get("text_translated", "") or ""
+        t["text_native"] = _native                       # internal; NOT serialized by public.py
+        t["text"] = (_eng if _english_requested else _native)   # delivered field = validated English
+    full_text = " ".join(t["text"] for t in turns if t["text"]).strip()            # English (or native if not requested)
+    full_text_native = " ".join(t["text_native"] for t in turns if t["text_native"]).strip()
     full_text_tr = " ".join(t["text_translated"] for t in turns if t["text_translated"]).strip()
 
     result = {
@@ -636,6 +650,7 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         # public._role_of resolves correctly; the full V2 map is in `speaker_roles` (additive).
         "stats": stats, "roles": _v1_roles(roles_map, turns), "turns": turns,
         "full_text": full_text, "full_text_translated": full_text_tr,
+        "full_text_native": full_text_native,   # internal: native join (admin/diagnostics); public.py ignores it
         "summary": {}, "analytics": {},
         "elapsed_seconds": round(time.time() - t0, 1),
         # --- additive V2 fields (ignored by V1 consumers) ---

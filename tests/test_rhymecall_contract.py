@@ -61,8 +61,10 @@ def _job_success():
             "speaker_roles": {"SPEAKER_00": "AGENT", "SPEAKER_01": "CUSTOMER"},
             "stats": {"per_speaker": {"SPEAKER_00": {"talk_seconds": 18.0, "talk_share_pct": 53.0}}},
             "turns": [{"speaker": "SPEAKER_00", "start": 0.0, "end": 6.0,
-                       "text": "नमस्ते", "text_translated": "Hello, how can I help you?"}],
-            "full_text": "नमस्ते", "full_text_translated": "Hello, how can I help you?",
+                       "text": "Hello, how can I help you?", "text_native": "नमस्ते",
+                       "text_translated": "Hello, how can I help you?"}],
+            "full_text": "Hello, how can I help you?", "full_text_native": "नमस्ते",
+            "full_text_translated": "Hello, how can I help you?",
             "summary": {"outcome": "resolved"}, "analytics": {"overall_score": 82},
             "no_speech": False, "speech_seconds": 40.0, "warnings": [],
             "completeness": {"transcription": {"complete": True}, "translation": {"complete": True}},
@@ -136,6 +138,10 @@ def test_status_result_contract():
 def test_transcript_result_role_mapping_and_speaker_stats():
     t = public.transcript_result(_job_success())
     ck(t["speaker_wise"][0]["role"] == "agent", "agent/customer role mapping preserved")
+    # V1 semantics (handover §2): the delivered `text` carries ENGLISH, not the native script. Fixture
+    # corrected from the regressed text=native to the true contract; native lives internally (text_native).
+    ck(t["speaker_wise"][0]["text"] == "Hello, how can I help you?", "delivered text is English (V1 semantics)")
+    ck(not any(ord(c) > 0x24F for c in t["speaker_wise"][0]["text"]), "delivered text has no native-script chars")
     ck(t["speaker_wise"][0]["text_translated"] == "Hello, how can I help you?", "English per turn")
     ck(t["full_text"] and t["full_text_translated"], "full native + English text")
     ck(t["speakers"]["SPEAKER_00"]["talk_share_pct"] == 53.0, "speaker stats preserved")
