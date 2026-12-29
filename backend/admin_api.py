@@ -436,6 +436,81 @@ def get_task(tid: str):
     return public.public_result(job)
 
 
+def _recording_detail(job: dict) -> dict:
+    """ADMIN-ONLY rich detail for the dashboard. Reads the stored result_json directly (NOT the public
+    serializer) so internal native + V2 diagnostic fields are visible to admins — these are never exposed
+    through public_result/webhook_result. Handles all three stored formats defensively:
+      - V1 (no pipeline_version): `text` is already English; there is no separate native.
+      - V2 legacy (pre-A): `text` is NATIVE, `text_translated` is English; English is NOT validated.
+      - V2 corrected (post-A): `text` is English, `text_native` holds native; English is validated-assembled.
+    Historical translations are NOT labelled 'validated' when that information is unavailable."""
+    r = job.get("result") or {}
+    turns_in = r.get("turns") or []
+    is_v2 = r.get("pipeline_version") == "v2"
+    corrected = ("full_text_native" in r) or any("text_native" in (t or {}) for t in turns_in)
+    fmt = "v1" if not is_v2 else ("v2_corrected" if corrected else "v2_legacy")
+
+    def _native(t):
+        if corrected:
+            return t.get("text_native", "")
+        return t.get("text", "") if is_v2 else ""          # legacy V2 text == native; V1 has no separate native
+    def _english(t):
+        if corrected:
+            return t.get("text", "")
+        return t.get("text_translated", "") if is_v2 else t.get("text", "")   # V1 text is English
+
+    turns = [{
+        "speaker": t.get("speaker"), "role": public._turn_role(r, t.get("speaker")),
+        "start": round(t.get("start", 0) or 0, 2), "end": round(t.get("end", 0) or 0, 2),
+        "native": _native(t), "english": _english(t),
+        "unresolved_translation": any(("translation_unresolved" in w or "translation_deferred" in w)
+                                      for w in (t.get("quality_warnings") or [])),
+        "language": t.get("language"), "asr_engine": t.get("asr_engine"),
+        "asr_status": t.get("asr_status"), "quality_warnings": t.get("quality_warnings") or [],
+        "has_overlap": t.get("has_overlap"),
+    } for t in turns_in]
+
+    return {
+        "task_id": job.get("id"), "status": job.get("status"), "stage": job.get("stage"),
+        "error": job.get("error"), "filename": r.get("filename"), "format": fmt,
+        "language": r.get("language"), "language_profile": r.get("language_profile"),
+        "target_language": r.get("target_language"),
+        "duration_seconds": r.get("duration_seconds"), "processing_seconds": r.get("elapsed_seconds"),
+        "roles": r.get("roles", {}) or {}, "speaker_roles": r.get("speaker_roles"),
+        "role_assignment_source": r.get("role_assignment_source"),
+        "speakers": (r.get("stats") or {}).get("per_speaker", {}),
+        "turns": turns,
+        "full_text_english": (r.get("full_text") if (corrected or not is_v2) else r.get("full_text_translated", "")),
+        "full_text_native": (r.get("full_text_native") if corrected else (r.get("full_text") if is_v2 else None)),
+        # E1/A: only CORRECTED V2 has validated-assembly English; never claim 'validated' otherwise.
+        "translation_validated": corrected,
+        "translation_source": ("v2_validated_assembly" if corrected
+                               else ("v2_legacy_unvalidated" if is_v2 else "v1_whisper")),
+        "completeness": ({"transcription": r.get("transcription") or {},
+                          "translation": r.get("translation") or {}} if is_v2 else {}),
+        "warnings": r.get("warnings", []) or [],
+        "model_attempts": r.get("model_attempts", []) or [],
+        "batch_stats": r.get("batch_stats", []) or [],
+        "performance": r.get("performance", {}) or {},
+        "stage_timings": (r.get("params") or {}).get("stage_timings", {}),
+        "summary": r.get("summary", {}) or {}, "analytics": r.get("analytics", {}) or {},
+        "summary_status": job.get("summary_status"), "analytics_status": job.get("analytics_status"),
+        "acquisition": {k: job.get(k) for k in
+                        ("ingest_status", "ingest_failure_category", "audio_bytes", "local_path")
+                        if job.get(k) is not None},
+        "no_speech": bool(r.get("no_speech", False)),
+    }
+
+
+@router.get("/tasks/{tid}/detail", dependencies=_ADMIN,
+            summary="Rich ADMIN-ONLY recording detail (native + English + V2 diagnostics)")
+def get_task_detail(tid: str):
+    job = jobs.get_job(tid)
+    if not job:
+        raise HTTPException(404, "task not found")
+    return _recording_detail(job)
+
+
 @router.get("/tasks/{tid}/runs", dependencies=_ADMIN,
             summary="Version history: every transcribe/summary/analytics run for this recording")
 def task_runs(tid: str):
