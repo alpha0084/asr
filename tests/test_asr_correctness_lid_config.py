@@ -43,29 +43,8 @@ def test_candidate_map():
         ck((c["chunk_mode"], c["lid_backend"], c["translator"]) == (chunk, lid, tr), f"{name}: {c}")
 
 
-# ---- Core-native LID ----
-def _core(code):
-    eng = types.SimpleNamespace(_identify_long=lambda asr, t: code, _asr=object())
-    d = CoreLID()
-    d._eng = eng
-    return d
-
-
-def test_core_lid_candidate_and_no_fabricated_confidence():
-    r = _core("ml").detect([0.0] * 16000)
-    ck(r.code == "ml" and r.source == "core", f"in-candidate code: {r}")
-    ck(not r.scores, "NO fabricated confidence (Core exposes no score)")
-
-
-def test_core_lid_out_of_candidate_is_unknown():
-    r = _core("sw").detect([0.0] * 16000)             # Swahili — outside the playground candidate list
-    ck(r.code == UNKNOWN and r.source == "core", f"out-of-candidate → explicit unknown: {r}")
-
-
-def test_core_lid_short_and_not_ready():
-    ck(_core("ml").detect([0.0] * 100).code == UNKNOWN, "sub-0.5s → unknown (unreliable)")
-    d = CoreLID(); d._eng = types.SimpleNamespace()   # no _identify_long / _asr
-    ck(d.detect([0.0] * 16000).code == UNKNOWN, "Core not ready → unknown, defer to context")
+# (Core-LID detector behaviour — candidate restriction + 0.6 probability gate — is covered in depth by
+#  test_asr_correctness_core_lid.py, incl. its effect on routing.)
 
 
 # ---- backend selection ----

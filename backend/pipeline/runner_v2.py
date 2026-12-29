@@ -413,10 +413,9 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     waveform, sr = preprocess.load_waveform(wav)
     duration = meta.get("duration", len(waveform) / _SR) or (len(waveform) / _SR)
 
-    speech_segs = None                 # VAD speech intervals, when the gate runs (used by playground chunking)
     if VAD_GATE_ENABLED:
         stage("Checking speech")
-        speech_sec, speech_segs = vad.speech_stats(waveform, sr)
+        speech_sec, _seg_count = vad.speech_stats(waveform, sr)   # (seconds, COUNT) — NOT intervals
         if speech_sec < MIN_SPEECH_SECONDS:
             return _no_speech_result(audio_path, duration, speech_sec, t0)
 
@@ -468,6 +467,9 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     stage("Chunking")
     if config.candidate_config()["chunk_mode"] == "playground":
         from .speaker_chunker import chunk_speakers_playground
+        # playground chunking clamps to real VAD speech INTERVALS (seconds). Compute them here — the gate
+        # above only produced (seconds, count); passing that count as intervals was the M1 crash.
+        speech_segs = vad.speech_intervals(waveform, sr)
         chunks = chunk_speakers_playground(diar.segments, duration, speech_segments=speech_segs,
                                            waveform=waveform, sr=sr)
     else:
@@ -492,10 +494,12 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
                 lr = segment_language(detector, _slice(waveform, ch.start, ch.end),
                                       profile=profile, speaker=ch.speaker)
                 sl, src = lr.code, lr.source
-                # genuine confidence only (SpeechBrain exposes scores; Core does not → stays None)
+                # genuine confidence only — SpeechBrain and Core both expose a probability now; a context
+                # fallback has no score so this stays None.
                 conf = (round(lr.scores[0].score, 3) if getattr(lr, "scores", None) else None)
-                if src != "lid":
-                    reason = "context_fallback"      # short/low-confidence → dominant language
+                # a real per-chunk detection (speechbrain 'lid' OR core 'core') is a genuine chunk LID;
+                # only a 'context'/'unknown' source is a fallback to the dominant/call language.
+                reason = "chunk_lid" if src in ("lid", "core") else "context_fallback"
             except Exception:
                 sl, src, reason = (profile.primary if profile else UNKNOWN), "context", "lid_error_fallback"
         else:
