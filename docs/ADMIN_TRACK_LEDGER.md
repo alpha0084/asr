@@ -12,7 +12,8 @@ Purpose: track every change this track makes, flag any touch to **shared** backe
 |---|---|---|
 | `backend/server.py` | app wiring, audio endpoint, public routes | add admin auth to `/api/jobs/{id}/audio` (additive dependency only) |
 | `backend/public.py` | shapes public + webhook payloads | **avoid**; only read. Secret masking done in the admin layer, not here |
-| `backend/db.py` | schema + all SQL | additive read-only query helpers + indexes for analytics (coordinate) |
+| `backend/db.py` | schema + all SQL | additive read-only query helpers + indexes for analytics (coordinate). **Touched:** added `analytics_aggregates()` — read-only, no schema change |
+| `backend/server.py` | app wiring + static | **Touched:** added `GET /admin/vendor/{name}` (whitelisted static for the vendored ECharts asset); no change to public/audio routes yet |
 | `backend/settings.py` | runtime settings | read-only; masking applied in `admin_api`, stored secret untouched |
 | `backend/webhooks.py` | signing/delivery | **do not modify** — signing must stay byte-identical (Rhymecall compat) |
 
@@ -35,5 +36,18 @@ Purpose: track every change this track makes, flag any touch to **shared** backe
 | S6 | Destructive-op confirmations + running/critical state validation | `admin.html`, `admin_api.py` | no | _pending_ | |
 | S7 | Authenticated audio access (preserve Range/Rhymecall) | `server.py` | **yes** | _pending_ | |
 
-## Track 2 (dashboard redesign) — DESIGN ONLY until approved
-Not started. Plan to be delivered after this security track lands.
+## Track 2 (dashboard: B1 layout / B2 analytics / B3 detail) — IN PROGRESS
+| # | Feature | Files | Shared? | Commit | Tests |
+|---|---|---|---|---|---|
+| B3-be | Admin-only recording detail (3 formats) + native-field leak guard | `admin_api.py` | no | `1b15512` | `test_admin_recording_detail.py` |
+| B3-be2 | V1 engine attribution from metadata (not assumed whisper) + validation vocabulary | `admin_api.py` | no | `7564389` | `test_admin_recording_detail.py` (+3) |
+| vendor | Pinned local ECharts 5.5.1 (Apache-2.0) + `/admin/vendor` route | `frontend/vendor/*`, `server.py` | server.py **yes** | `52e04e8` | — |
+| B2-be | `analytics_aggregates()` + `/analytics` + pure `_shape_analytics` (unavailable≠zero) | `db.py`, `admin_api.py` | db.py **yes** (read-only) | `52e04e8` | `test_admin_analytics.py` (6) |
+| B1/B2/B3-ui | Full-width + rail; Analytics charts (IST, lazy ECharts); bilingual detail UI | `admin.html` | no | `12bcb5c` | node --check |
+
+Validation terminology (automated-only) is backend-driven via `translation_validation {code,label}`; UI
+copy: "Automated checks passed" / "Unvalidated historical translation" / "Validation unavailable", plus a
+per-turn "Unresolved translation" badge. List queries stay metadata-only; detail + charts load lazily.
+
+## Track 1 security — remaining
+S3–S7 still pending (CSRF, cookie hardening, XSS sweep, destructive-op guards, authenticated audio).
