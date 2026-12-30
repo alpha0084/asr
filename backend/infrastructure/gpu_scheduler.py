@@ -181,10 +181,12 @@ def gpu_slot(est_vram_mb=0, label: str = "", fail_open: bool | None = None):
     try:
         # G2: before admitting an app GPU stage, WAIT for any external GPU consumer (the IndicTrans2 sidecar)
         # to be confirmed idle — a timed-out/abandoned translate may still be running in that other process,
-        # and our local lock being free does NOT mean the GPU is free. Skipped for the translation stage
-        # itself (it DRIVES the sidecar; the VRAM gate covers translate-vs-abandoned). Fail-closed on
-        # uncertainty; a bounded wait that expires rejects (never silently admits).
-        if _external_busy is not None and not str(label).startswith("translate"):
+        # and our local lock being free does NOT mean the GPU is free. EXEMPT only the EXACT IndicTrans2
+        # translation op (label=="translate"), which DRIVES the sidecar (VRAM gate covers translate-vs-
+        # abandoned). The Qwen fallback ("translate_fallback"), summary, scorecard, ASR, etc. are NOT exempt
+        # — they must wait for an abandoned IndicTrans2 request to finish. Fail-closed; a bounded wait that
+        # expires rejects (never silently admits).
+        if _external_busy is not None and label != "translate":
             ext_deadline = time.time() + MAX_WAIT_S
             while _ext_busy():
                 if time.time() > ext_deadline:

@@ -120,6 +120,26 @@ lock. Fix, using the existing admission architecture:
 - API + durable ingestion stay operational while GPU admission is blocked (separate pools). S8 serialization
   and S9 transient handling preserved; worker concurrency unchanged.
 
+## D1–D3 — GPU synchronisation
+- **D1 (readiness no longer blocks API startup):** `start()` no longer blocks/raises on sidecar readiness
+  or idle — the public API + durable acquisition come up immediately. GPU TRANSCRIPTION is gated at claim
+  time by `_transcription_gpu_ready()` (Arm E needs the sidecar ready AND idle): non-blocking, bounded,
+  **fail-closed**, non-terminating — workers just retry. Only the transcribe claim is gated, so queued
+  summary/analytics and ingestion are never blocked; autoscaling can't bypass it (gate is at the claim path).
+  Maintenance pause / restart recovery unchanged.
+- **D2 (summary/scorecard admission):** V2 summary + scorecard now run inside a `gpu_slot` labelled
+  `summary`/`analytics` (Qwen estimate) → subject to the external-busy gate, so neither can start while the
+  sidecar is busy/uncertain. Single non-nested acquisition (no deadlock); a fail-closed admission → explicit
+  stage error → re-triggerable (bounded retry preserved). **V1 is unchanged** (no gpu_slot); prompts /
+  generation params / result formats untouched.
+- **D3 (strict idle):** `_translation_service_busy` treats the sidecar as idle ONLY when `ready is True`
+  AND `busy is False` (both explicit booleans). `{}`, missing fields, wrong types, malformed JSON, HTTP
+  failure and unreachable all **fail closed (busy)**.
+- **Exemption refinement:** the external-busy gate now exempts ONLY the exact `translate` label (the
+  IndicTrans2 op that drives the sidecar). The Qwen fallback (`translate_fallback`), summary, scorecard and
+  ASR are NOT exempt — they wait for an abandoned IndicTrans2 request to finish. S8 serialization, S9
+  transient handling, G1 cache cleanup and the 2000 MB reserve preserved.
+
 ## ⚠ Reconcile before the production run
 The F1 service was written to the **documented spec + the repo client contract** because Box's reference
 files are not on the authoring machine. Before deploying, diff it against the sanitized sources and confirm

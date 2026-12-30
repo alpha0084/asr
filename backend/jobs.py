@@ -438,8 +438,12 @@ def start():
                 f"V2 primary engine (Indic Core) not ready: {e} — refusing to activate V2 "
                 "(would silently degrade Malayalam to Whisper). Provision/repair the model first.")
     if enabled and config.V2_REQUIRE_TRANSLATION_SERVICE:
-        _assert_translation_service_ready()   # Arm E: don't claim jobs until IndicTrans2 reports ready+idle
-        _register_translation_busy_probe()    # G2: gate future GPU admissions on the sidecar being idle
+        # D1: do NOT block API/ingestion startup on sidecar readiness. The API + durable acquisition come up
+        # immediately; GPU transcription WORKERS gate themselves at claim time (_transcription_gpu_ready) —
+        # bounded, non-terminating. Register the external-busy probe (cheap) so GPU admissions wait for idle.
+        _register_translation_busy_probe()    # G2
+        print("[jobs] Arm E: API/ingestion start now; GPU transcription gated until the sidecar is "
+              "ready+idle (checked at claim time, non-blocking)", flush=True)
     print(f"[jobs] pipeline config: version={ver} v2_enabled={enabled} "
           f"durable_ingest={config.V2_DURABLE_INGEST} worker_ceiling={_hard_ceiling()}", flush=True)
     from .config import AUTOSCALE_ENABLED_DEFAULT
@@ -557,13 +561,56 @@ def _reap_loop():
             log.warning("reap loop error: %s", e)
 
 
+_sidecar_ready_confirmed = False
+
+
+def _sidecar_ready(url: str) -> bool:
+    """D1: True once the sidecar's /health reports ready===True (sticky — a loaded model stays loaded for
+    this process). Fail-closed on unreachable/not-ready. Non-terminating."""
+    global _sidecar_ready_confirmed
+    if _sidecar_ready_confirmed:
+        return True
+    import json as _json
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=5) as r:
+            body = _json.loads(r.read().decode("utf-8"))
+        if isinstance(body, dict) and body.get("ready") is True:
+            _sidecar_ready_confirmed = True
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _transcription_gpu_ready() -> bool:
+    """D1: may a worker CLAIM a GPU transcription now? Arm E transcription needs the IndicTrans2 sidecar
+    READY and IDLE. Non-blocking, bounded, FAIL-CLOSED — never terminates the app; workers just retry. Other
+    pipelines (no external translator) are always allowed. The fine-grained per-stage safety is still the
+    gpu_slot external-busy gate inside the pipeline."""
+    try:
+        ver, enabled = config.resolved_pipeline()
+    except Exception:
+        return False                                       # misconfig → don't process (fail closed)
+    if not enabled or config.candidate_config().get("translator") != "indictrans2":
+        return True
+    if not config.V2_REQUIRE_TRANSLATION_SERVICE:
+        return True
+    url = os.getenv("INDICTRANS2_SIDECAR_URL", "").strip()
+    if not url:
+        return False                                       # Arm E with no URL → unsafe
+    return _sidecar_ready(url) and not _translation_service_busy(url)
+
+
 def _process_one() -> bool:
     # Transcription pool: ingestion runs on its OWN pool (_ingest_loop), so acquisition capacity is
     # guaranteed and never starved by transcription. This pool only transcribes + runs stages.
-    claim = db.claim_transcribe()
-    if claim:
-        _run_transcribe(claim)
-        return True
+    # D1: gate GPU transcription on the sidecar being ready+idle — but ONLY the transcribe claim, so queued
+    # summary/analytics (Qwen, guarded by the gpu_slot ext-busy gate) and ingestion are never blocked by it.
+    if _transcription_gpu_ready():
+        claim = db.claim_transcribe()
+        if claim:
+            _run_transcribe(claim)
+            return True
     claim = db.claim_stage("summary")
     if claim:
         _run_stage(claim, "summary")
@@ -686,17 +733,11 @@ def _assert_translation_service_ready() -> None:
         raise config.PipelineConfigError(
             f"IndicTrans2 translation service not ready at {url} within "
             f"{config.V2_TRANSLATION_SERVICE_WAIT_S:.0f}s ({last}) — refusing to activate Arm E.")
-    # G2 req5: an app restart may have left a PRIOR translation still executing/queued on the sidecar.
-    # Before starting V2 workers, verify the service is IDLE (bounded wait); fail closed on busy/uncertain.
-    while _time.monotonic() < deadline:
-        if not _translation_service_busy(url):
-            break
-        _time.sleep(2)
-    else:
-        raise config.PipelineConfigError(
-            f"IndicTrans2 translation service still BUSY/uncertain at {url} after startup wait — a prior "
-            "request may still be executing; refusing to start V2 workers (fail-closed).")
-    print(f"[jobs] IndicTrans2 translation service ready + idle at {url}", flush=True)
+    # NOTE: the IDLE / restart-safety check (D1 req5 — "a prior request may still be running after a crash")
+    # is NOT done here any more. It moved to the per-claim worker gate (_transcription_gpu_ready), which
+    # checks busy before EVERY transcription claim — so a worker never processes while the sidecar is busy,
+    # without blocking API/ingestion startup. This helper now only asserts READINESS (its original F2 role).
+    print(f"[jobs] IndicTrans2 translation service ready at {url}", flush=True)
 
 
 def _register_translation_busy_probe() -> None:
@@ -722,9 +763,13 @@ def _translation_service_busy(url: str | None = None) -> bool:
     try:
         with urllib.request.urlopen(url.rstrip("/") + "/status", timeout=5) as r:
             body = _json.loads(r.read().decode("utf-8"))
-        return bool(body.get("busy"))
     except Exception:
-        return True                                        # uncertain → fail closed (busy)
+        return True                                        # unreachable / malformed JSON → fail closed (busy)
+    # D3: IDLE only when ready is EXPLICITLY boolean True and busy is EXPLICITLY boolean False. Missing
+    # fields ({}), wrong types ("false"/0/None), etc. all FAIL CLOSED (busy) — never inferred as idle.
+    if isinstance(body, dict) and body.get("ready") is True and body.get("busy") is False:
+        return False
+    return True
 
 
 def _translation_material_incomplete(tr: dict) -> bool:
@@ -915,16 +960,28 @@ def _run_stage(claim, stage):
     p = claim.get("request_params") or {}
     key = "summary" if stage == "summary" else "analytics"
     _set_live(jid, stage=("Summarizing" if stage == "summary" else "Analyzing"))
+    # D2: V2 summary/scorecard are GPU (Qwen) ops — route them through the GPU scheduler so the external
+    # busy-gate blocks them while IndicTrans2 is busy/uncertain, and VRAM is reserved with the existing Qwen
+    # estimate. V1 is UNCHANGED (nullcontext). Single, non-nested acquisition → no deadlock. A fail-closed
+    # admission raises → caught below → explicit stage error → re-triggerable (bounded retry preserved).
+    import contextlib as _ctx
+    if _use_v2():
+        from .infrastructure.gpu_scheduler import gpu_slot as _gpu_slot
+        from .engines import _env as _v2env
+        _admit = _gpu_slot(est_vram_mb=_v2env.ollama_incremental_est_mb, label=stage)   # "summary"/"analytics"
+    else:
+        _admit = _ctx.nullcontext()
     try:
-        if stage == "summary":
-            runner.add_summary(result, summary_spec=p.get("summary_spec"))
-            params, event = result.get("summary_params"), "summarized"
-        else:
-            runner.add_analytics(
-                result, scorecard=p.get("scorecard"),
-                scorecard_version=p.get("scorecard_version"),
-                on_progress=lambda d: _set_live(jid, detail=d))
-            params, event = result.get("analytics_params"), "analyzed"
+        with _admit:
+            if stage == "summary":
+                runner.add_summary(result, summary_spec=p.get("summary_spec"))
+                params, event = result.get("summary_params"), "summarized"
+            else:
+                runner.add_analytics(
+                    result, scorecard=p.get("scorecard"),
+                    scorecard_version=p.get("scorecard_version"),
+                    on_progress=lambda d: _set_live(jid, detail=d))
+                params, event = result.get("analytics_params"), "analyzed"
         # P0.15: validate the REQUIRED output before completion. A failed/timed-out generation must become
         # an explicit error — never a `done` status or a success event. The transcription result (and any
         # prior stage) is PRESERVED in `result`, and the stage stays repeatable (trigger_stage / retry).

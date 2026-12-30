@@ -169,17 +169,22 @@ def test_g2_ext_gate_uncertain_is_fail_closed():
         gs.register_external_busy(None)
 
 
-def test_g2_translate_stage_skips_ext_gate():
+def test_g2_only_exact_translate_label_is_exempt():
+    # EXACT 'translate' (the IndicTrans2 op that drives the sidecar) is exempt; EVERYTHING ELSE waits.
     gs.register_external_busy(lambda: True)             # sidecar 'busy'
     old = gs.MAX_WAIT_S
     gs.MAX_WAIT_S = 0.1
     try:
-        with mock.patch.object(gs, "free_vram_mb", lambda: 40000):
-            # the translate stage DRIVES the sidecar → it must NOT wait on the ext-busy gate (would stall)
-            with gs.gpu_slot(est_vram_mb=100, label="translate"):
+        with mock.patch.object(gs, "free_vram_mb", lambda: 40000), mock.patch("time.sleep", lambda *a: None):
+            with gs.gpu_slot(est_vram_mb=100, label="translate"):   # exempt → admits despite busy
                 pass
-            with gs.gpu_slot(est_vram_mb=100, label="translate_fallback"):
-                pass
+            # the Qwen FALLBACK must NOT inherit the exemption — it waits + fail-closes while busy (D3/refinement)
+            for lbl in ("translate_fallback", "summary", "analytics", "transcribe"):
+                try:
+                    with gs.gpu_slot(est_vram_mb=100, label=lbl):
+                        raise AssertionError(f"{lbl} must NOT admit while the sidecar is busy")
+                except GpuAdmissionError:
+                    pass
     finally:
         gs.MAX_WAIT_S = old
         gs.register_external_busy(None)
