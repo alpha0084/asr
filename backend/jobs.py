@@ -1023,9 +1023,10 @@ def _run_stage(claim, stage):
         # retry budget); only after many refusals does it become an explicit error (never infinite).
         attempts = int(p.get(f"_{stage}_gpu_retries") or 0) + 1
         if attempts <= config.V2_STAGE_GPU_MAX_RETRIES:
-            p2 = dict(p); p2[f"_{stage}_gpu_retries"] = attempts
-            db.set_recording(jid, result=result, request_params=p2, next_attempt_at=_retry_at(attempts),
-                             **{f"{stage}_status": "queued"})
+            # PRESERVE request params: merge ONLY the retry counter (atomic JSONB ||) so a concurrently
+            # updated custom scorecard template / summary_spec is NOT clobbered by the stale claim-time copy.
+            db.requeue_stage_gpu(jid, stage, next_attempt_at=_retry_at(attempts),
+                                 retry_key=f"_{stage}_gpu_retries", retry_val=attempts)
             _clear_live(jid)
             _wake.set()
             log.info("%s GPU admission refused for %s (%s) — requeued %d/%d (temporary, no webhook)",

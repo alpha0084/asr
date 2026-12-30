@@ -146,16 +146,17 @@ def test_d2_v2_summary_blocked_while_sidecar_busy():
         raise GpuAdmissionError(f"gpu_slot[{label}]: external translation service still busy")
         yield
     ran = {"add": 0}
-    statuses = {}
+    requeues = []
     with mock.patch.object(jobs, "_use_v2", lambda: True), \
          mock.patch("backend.infrastructure.gpu_scheduler.gpu_slot", _busy_slot), \
          mock.patch.object(jobs.runner, "add_summary", lambda *a, **k: ran.__setitem__("add", 1)), \
-         mock.patch.object(jobs.db, "set_recording", side_effect=lambda jid, **kw: statuses.update(kw)), \
-         mock.patch.object(jobs, "_clear_live"):
+         mock.patch.object(jobs.db, "set_recording"), \
+         mock.patch.object(jobs.db, "requeue_stage_gpu", side_effect=lambda jid, st, **kw: requeues.append(st)), \
+         mock.patch.object(jobs, "_clear_live"), mock.patch.object(jobs, "_wake", types.SimpleNamespace(set=lambda: None)):
         jobs._run_stage({"id": "j", "result_json": {}, "request_params": {}}, "summary")
     ck(ran["add"] == 0, "Qwen summary did NOT run while the sidecar was busy (admission rejected first)")
     # D2 recovery: a temporary admission refusal REQUEUES the stage (auto-recovers), it does NOT error.
-    ck(statuses.get("summary_status") == "queued", f"blocked stage → requeued for auto-recovery: {statuses}")
+    ck(requeues == ["summary"], f"blocked stage → merge-requeued for auto-recovery: {requeues}")
 
 
 def test_d2_v1_summary_no_gpu_slot():
@@ -188,8 +189,9 @@ def _refuse_slot(est_vram_mb=0, label="", **k):
 
 
 def _run_stage_capture(stage, p=None, admit_refuses=True, add_ok=True):
-    """Drive _run_stage with the GPU slot refusing (or admitting) and capture the DB writes + webhook."""
-    writes, emits = [], []
+    """Drive _run_stage with the GPU slot refusing (or admitting) and capture set_recording writes, the
+    JSONB-merge requeues (requeue_stage_gpu), and webhooks."""
+    writes, emits, requeues = [], [], []
     slot = _refuse_slot if admit_refuses else (lambda **k: contextlib.nullcontext())
 
     def _add(result, **k):
@@ -200,33 +202,36 @@ def _run_stage_capture(stage, p=None, admit_refuses=True, add_ok=True):
          mock.patch.object(jobs.runner, "add_summary", _add), \
          mock.patch.object(jobs.runner, "add_analytics", lambda result, **k: _add(result)), \
          mock.patch.object(jobs.db, "set_recording", side_effect=lambda jid, **kw: writes.append(kw)), \
+         mock.patch.object(jobs.db, "requeue_stage_gpu", side_effect=lambda jid, st, **kw: requeues.append((st, kw))), \
          mock.patch.object(jobs, "_record_run"), mock.patch.object(jobs, "get_job", return_value={}), \
          mock.patch.object(jobs, "_clear_live"), mock.patch.object(jobs, "_wake", types.SimpleNamespace(set=lambda: None)), \
          mock.patch.object(jobs.webhooks, "emit", side_effect=lambda job, ev: emits.append(ev)):
         jobs._run_stage({"id": "j", "result_json": {}, "request_params": (p or {})}, stage)
-    return writes, emits
+    return writes, emits, requeues
 
 
-def test_d2rec_refused_summary_requeues_not_errors_no_webhook():
-    writes, emits = _run_stage_capture("summary", admit_refuses=True)
-    last = writes[-1]
-    ck(last.get("summary_status") == "queued", f"temporary refusal → requeued, not error: {last}")
-    ck(last.get("next_attempt_at") is not None, "persisted retry delay set (survives restart, backoff)")
-    ck(last.get("request_params", {}).get("_summary_gpu_retries") == 1, "separate bounded GPU-retry counter")
+def test_d2rec_refused_summary_requeues_via_merge_no_webhook():
+    writes, emits, requeues = _run_stage_capture("summary", admit_refuses=True)
+    ck(len(requeues) == 1 and requeues[0][0] == "summary", f"temporary refusal → requeue (not a full write): {requeues}")
+    kw = requeues[0][1]
+    ck(kw.get("next_attempt_at") is not None, "persisted retry delay set (survives restart, backoff)")
+    ck(kw.get("retry_key") == "_summary_gpu_retries" and kw.get("retry_val") == 1, f"separate bounded counter: {kw}")
+    # request-parameter PRESERVATION: NO set_recording(request_params=…) that could clobber a concurrent
+    # scorecard template — the counter is MERGED via requeue_stage_gpu instead.
+    ck(all("request_params" not in w for w in writes), "no full request_params overwrite on requeue")
     ck(emits == [], "NO premature error/success webhook on temporary refusal")
 
 
-def test_d2rec_refused_scorecard_requeues():
-    writes, _ = _run_stage_capture("analytics", admit_refuses=True)
-    last = writes[-1]
-    ck(last.get("analytics_status") == "queued" and last.get("next_attempt_at") is not None,
-       f"scorecard refusal → requeued with delay: {last}")
-    ck(last.get("request_params", {}).get("_analytics_gpu_retries") == 1, "analytics GPU-retry counter")
+def test_d2rec_refused_scorecard_requeues_via_merge():
+    _, _, requeues = _run_stage_capture("analytics", admit_refuses=True)
+    ck(len(requeues) == 1 and requeues[0][0] == "analytics", f"scorecard refusal → merge-requeue: {requeues}")
+    ck(requeues[0][1].get("retry_key") == "_analytics_gpu_retries" and requeues[0][1].get("retry_val") == 1,
+       f"analytics GPU-retry counter merged: {requeues[0][1]}")
 
 
 def test_d2rec_recovers_when_service_becomes_idle():
     # after N refusals the counter grows; once the slot admits, the stage completes + emits the normal event
-    writes, emits = _run_stage_capture("summary", p={"_summary_gpu_retries": 5}, admit_refuses=False)
+    writes, emits, _ = _run_stage_capture("summary", p={"_summary_gpu_retries": 5}, admit_refuses=False)
     last = writes[-1]
     ck(last.get("summary_status") == "done", f"admits when idle → completes: {last}")
     ck(last.get("next_attempt_at") is None, "retry delay cleared on success")
@@ -235,8 +240,9 @@ def test_d2rec_recovers_when_service_becomes_idle():
 
 def test_d2rec_bounded_retries_then_error():
     # at the retry ceiling, a further refusal becomes an explicit error (never an infinite loop)
-    writes, emits = _run_stage_capture("summary", p={"_summary_gpu_retries": config.V2_STAGE_GPU_MAX_RETRIES},
-                                       admit_refuses=True)
+    writes, emits, requeues = _run_stage_capture(
+        "summary", p={"_summary_gpu_retries": config.V2_STAGE_GPU_MAX_RETRIES}, admit_refuses=True)
+    ck(requeues == [], "ceiling reached → NOT requeued again")
     last = writes[-1]
     ck("error" in str(last.get("summary_status", "")) and "gpu_unavailable" in str(last.get("summary_status")),
        f"exhausted GPU retries → explicit error (bounded): {last}")

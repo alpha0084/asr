@@ -454,6 +454,20 @@ def claim_stage(stage: str) -> dict | None:
         return cur.fetchone()
 
 
+def requeue_stage_gpu(tid: str, stage: str, *, next_attempt_at, retry_key: str, retry_val: int) -> None:
+    """D2 recovery (request-parameter PRESERVATION): return a GPU-refused stage to 'queued' with a backoff
+    delay, updating ONLY the per-stage retry counter via an atomic JSONB MERGE (`request_params || {...}`).
+    This NEVER overwrites the whole params blob, so a CONCURRENT update (e.g. a custom scorecard template /
+    summary_spec set between claim and requeue) is preserved — not clobbered by the stale value the worker
+    read at claim time. Task association + all other params are untouched."""
+    col = "summary_status" if stage == "summary" else "analytics_status"
+    with _conn() as c, c.cursor() as cur:
+        cur.execute(
+            f"UPDATE recordings SET {col}='queued', next_attempt_at=%s, updated_at=%s, "
+            f"request_params = COALESCE(request_params, '{{}}'::jsonb) || %s WHERE id=%s",
+            (next_attempt_at, _now(), Json({retry_key: int(retry_val)}), tid))
+
+
 def ingest_reap_candidates(cutoff_iso: str, limit: int = 1000) -> list:
     """Recordings whose acquired audio is safe to delete: they have a stored file, are OLDER than
     the retention cutoff, and are in a TERMINAL state with NO pending/running/recoverable work
