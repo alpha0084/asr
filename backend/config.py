@@ -116,6 +116,12 @@ V2_WORKER_CEILING = int(os.getenv("V2_WORKER_CONCURRENCY", "1"))
 # V2_PRIMARY_FULL_READINESS=1 to also load the weights at startup (catches init failures up front).
 V2_REQUIRE_PRIMARY = os.getenv("V2_REQUIRE_PRIMARY", "true").strip().lower() in {"1", "true", "yes", "on"}
 V2_PRIMARY_FULL_READINESS = os.getenv("V2_PRIMARY_FULL_READINESS", "false").strip().lower() in {"1", "true", "yes", "on"}
+# F2: when the resolved translator needs an external service (Arm E = IndicTrans2 sidecar), V2 must NOT
+# start claiming jobs until that service reports ready — otherwise Arm E would silently route every turn to
+# the Qwen fallback. Fail-closed at startup, mirroring the primary-engine gate. Bounded wait for warm-up.
+V2_REQUIRE_TRANSLATION_SERVICE = os.getenv(
+    "V2_REQUIRE_TRANSLATION_SERVICE", "true").strip().lower() in {"1", "true", "yes", "on"}
+V2_TRANSLATION_SERVICE_WAIT_S = float(os.getenv("V2_TRANSLATION_SERVICE_WAIT_S", "180"))
 
 # --- Playground-comparison candidate configs (PLAYGROUND_VS_V2_RCA, controlled eval). Three independent
 # dimensions, each default = the DEPLOYED behaviour so production is unchanged until real-audio validation.

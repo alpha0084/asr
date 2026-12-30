@@ -437,6 +437,8 @@ def start():
             raise config.PipelineConfigError(
                 f"V2 primary engine (Indic Core) not ready: {e} — refusing to activate V2 "
                 "(would silently degrade Malayalam to Whisper). Provision/repair the model first.")
+    if enabled and config.V2_REQUIRE_TRANSLATION_SERVICE:
+        _assert_translation_service_ready()   # Arm E: don't claim jobs until IndicTrans2 reports ready
     print(f"[jobs] pipeline config: version={ver} v2_enabled={enabled} "
           f"durable_ingest={config.V2_DURABLE_INGEST} worker_ceiling={_hard_ceiling()}", flush=True)
     from .config import AUTOSCALE_ENABLED_DEFAULT
@@ -647,6 +649,40 @@ def _run_ingest(claim):
                 jid, res.reason, category, total, res.detail)
     webhooks.emit(get_job(jid), "error")
     _clear_live(jid)
+
+
+def _assert_translation_service_ready() -> None:
+    """F2 fail-closed gate: if the resolved translator needs an external service (Arm E → IndicTrans2
+    sidecar), don't let V2 activate until that service reports ready — otherwise Arm E would silently route
+    every turn to the Qwen fallback. No external translator required (Qwen/default) → no-op. Bounded wait
+    for the sidecar's model warm-up; raises PipelineConfigError on timeout/unreachable/not-set."""
+    import json as _json
+    import time as _time
+
+    translator = config.candidate_config().get("translator")
+    if translator != "indictrans2":
+        return
+    url = os.getenv("INDICTRANS2_SIDECAR_URL", "").strip()
+    if not url:
+        raise config.PipelineConfigError(
+            "Arm E selected (translator=indictrans2) but INDICTRANS2_SIDECAR_URL is not set — refusing to "
+            "activate V2 (would silently route every turn to the Qwen fallback).")
+    deadline = _time.monotonic() + config.V2_TRANSLATION_SERVICE_WAIT_S
+    last = ""
+    while _time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=5) as r:
+                body = _json.loads(r.read().decode("utf-8"))
+            if body.get("ready") is True:
+                print(f"[jobs] IndicTrans2 translation service ready at {url}", flush=True)
+                return
+            last = f"not ready (status={body.get('status')})"
+        except Exception as e:
+            last = f"{type(e).__name__}: {e}"
+        _time.sleep(3)
+    raise config.PipelineConfigError(
+        f"IndicTrans2 translation service not ready at {url} within "
+        f"{config.V2_TRANSLATION_SERVICE_WAIT_S:.0f}s ({last}) — refusing to activate Arm E.")
 
 
 def _translation_material_incomplete(tr: dict) -> bool:

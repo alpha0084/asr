@@ -64,5 +64,27 @@ print("voxlingua107 LID cached:", os.environ["LID_CACHE_DIR"])
 PY
 fi
 
+# Arm E only: ensure the pinned IndicTrans2 snapshot is present in its (read-only-mounted) cache WITHOUT
+# overwriting anything. Idempotent: an OFFLINE local copy is rsync'd in with --ignore-existing; otherwise
+# snapshot_download fetches ONLY missing files for the pinned revision (already-cached files are untouched).
+if [[ "${SEED_INDICTRANS2:-false}" == "true" ]]; then
+  IT2_VOLUME="${INDICTRANS2_HF_CACHE:-${PROJECT}_indictrans2_models}"
+  IT2_REV="${INDICTRANS2_REVISION:-ac3daf0ecd37be3b6957764a9179ab2b07fa9d6a}"
+  echo "== 2b/4  IndicTrans2 pinned snapshot → $IT2_VOLUME (no overwrite, rev $IT2_REV) =="
+  if [[ -n "${INDICTRANS2_LOCAL:-}" ]]; then
+    docker run --rm -v "$IT2_VOLUME":/app/data/hf -v "$INDICTRANS2_LOCAL":/src:ro alpine sh -euc '
+      mkdir -p /app/data/hf && cp -an /src/. /app/data/hf/'   # -n: never clobber an existing cached file
+  else
+    docker run --rm -v "$IT2_VOLUME":/app/data/hf -e HF_HOME=/app/data/hf -e HF_HUB_DISABLE_XET=1 \
+      ${HF_TOKEN:+-e HF_TOKEN="$HF_TOKEN"} asr-indictrans2:latest python - "$IT2_REV" <<'PY'
+import sys
+from huggingface_hub import snapshot_download
+p = snapshot_download("ai4bharat/indictrans2-indic-en-1B", revision=sys.argv[1])  # only fetches missing files
+print("indictrans2 snapshot:", p)
+PY
+  fi
+fi
+
 echo "== 3/4  seeding done (no prod app touched). NEXT: run the GPU full-readiness checks (Core + LID + "
-echo "        Whisper + Qwen) WHILE V1 IS PAUSED, then activate — see deploy/RELEASE_V2.md Step 1b. =="
+echo "        Whisper + Qwen; Arm E also needs the IndicTrans2 /health ready) WHILE V1 IS PAUSED, then "
+echo "        activate — see deploy/RELEASE_V2.md Step 1b. =="

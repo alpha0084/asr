@@ -13,6 +13,12 @@
 #     docker compose -f ... -f ... up -d app
 # Rollback: ASR_V2_ENABLED=false ASR_PIPELINE_VERSION=v1 docker compose -f ... -f ... up -d app
 
+# Arm E adds the IndicTrans2 translation service. Bring the stack up WITH its profile so the sidecar starts:
+#   ASR_PIPELINE_VERSION=v2 ASR_V2_ENABLED=true V2_CANDIDATE=E INDICTRANS2_HF_CACHE=/host/path/to/hf-cache \
+#     docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml --profile arm-e up -d
+# The app does NOT compose-depend on the sidecar (so V1 / non-E deploys never wait on it); instead the app
+# FAILS CLOSED at startup (_assert_translation_service_ready) until GET /health reports ready — that is the
+# Arm-E readiness dependency. Rollback is unchanged and needs neither the profile nor the sidecar.
 services:
   ollama-v2:
     image: ollama/ollama:latest
@@ -23,6 +29,31 @@ services:
     networks: [asr]
     restart: unless-stopped
     gpus: all
+
+  indictrans2:                        # Arm-E translation service (isolated tf-4.46.3). INTERNAL only.
+    profiles: ["arm-e"]               # only started for Arm E; V1 and other arms never require it
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.indictrans2
+    image: asr-indictrans2:latest
+    environment:
+      INDICTRANS2_PORT: "8081"
+      HF_HOME: /app/data/hf
+      HF_HUB_OFFLINE: "1"             # pinned snapshot is mounted read-only; never download at runtime
+      TRANSFORMERS_OFFLINE: "1"
+    volumes:
+      # read-only model cache holding the pinned snapshot (ai4bharat/indictrans2-indic-en-1B @ ac3daf0e).
+      # Box sets INDICTRANS2_HF_CACHE to its host hf-cache; the named volume is a fallback (seed it first).
+      - "${INDICTRANS2_HF_CACHE:-indictrans2_models}:/app/data/hf:ro"
+    networks: [asr]                   # same ASR network; NO published host port
+    restart: unless-stopped
+    gpus: all
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8081/health | grep -q '\"ready\": true'"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 180s              # allow for model load + warm-up
 
   app:
     build:
@@ -39,6 +70,10 @@ services:
       OLLAMA_HOST: "ollama-v2:11434"            # dedicated — NOT production Ollama
       OLLAMA_MODEL: "qwen2.5:7b"
       ASR_BACKEND: "cuda"
+      # Arm-E translation service URL (internal). The startup gate requires its /health before claiming
+      # jobs when translator=indictrans2; harmless when Arm E is not selected.
+      INDICTRANS2_SIDECAR_URL: "${INDICTRANS2_SIDECAR_URL:-http://indictrans2:8081}"
+      V2_CANDIDATE: "${V2_CANDIDATE:-}"         # set to E to select Arm E (playground chunk + Core LID + IndicTrans2)
       # persist the SpeechBrain VoxLingua107 LID weights in the shared cache (else re-downloaded each
       # start / lost from /tmp). Seeded by deploy/seed_v2_models.sh into this exact path.
       LID_CACHE_DIR: "/app/data/hf/sb_lid"
@@ -69,3 +104,4 @@ services:
 
 volumes:
   ollama_v2:        # dedicated V2 LLM store (translation/summaries/analytics), isolated from prod Ollama
+  indictrans2_models:   # fallback IndicTrans2 model cache (Box overrides with a host bind via INDICTRANS2_HF_CACHE)
