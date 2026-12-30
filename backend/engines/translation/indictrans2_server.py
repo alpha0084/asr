@@ -31,9 +31,18 @@ BATCH_SIZE = int(os.getenv("INDICTRANS2_BATCH", "8"))
 NUM_BEAMS = int(os.getenv("INDICTRANS2_BEAMS", "5"))
 MAX_GEN_LEN = int(os.getenv("INDICTRANS2_MAX_GEN", "256"))
 MAX_WORDS = int(os.getenv("INDICTRANS2_MAX_WORDS", "40"))
-MAX_TOKENS = int(os.getenv("INDICTRANS2_MAX_TOKENS", "256"))
+MAX_TOKENS = int(os.getenv("INDICTRANS2_MAX_TOKENS", "256"))   # input_ids length ceiling — never truncate
+MAX_SPLIT_DEPTH = int(os.getenv("INDICTRANS2_MAX_SPLIT_DEPTH", "6"))
+# GPU-timeout safety: bound a SINGLE /translate request's total GPU time so the sidecar cannot keep
+# occupying the GPU long after a client gave up (the reference's lock serializes but does NOT cancel on
+# client disconnect). Checked between batches; remaining pieces return blank → client sees them unresolved.
+REQUEST_DEADLINE_S = float(os.getenv("INDICTRANS2_REQUEST_DEADLINE_S", "1800"))
 
 _SENT_BOUNDARY = re.compile(r"(?<=[.?!।॥])\s+")   # includes the Indic danda/double-danda
+
+
+class _Oversize(Exception):
+    """Internal signal: a batch's tokenised length exceeds MAX_TOKENS → split instead of truncating (S2)."""
 
 
 # ---------------- pure splitting (no torch) — unit-testable ----------------
@@ -43,33 +52,24 @@ def _split_sentences(text: str) -> list[str]:
 
 
 def _cap_words(sentence: str, max_words: int) -> list[str]:
+    """Split a long sentence into NEAR-EQUAL word windows (reference reconciliation #3): e.g. 95 words with
+    max 40 → three ~32-word windows, not 40+40+15. Keeps windows balanced for even batches."""
+    import math
     words = sentence.split()
     if len(words) <= max_words:
         return [sentence] if sentence else []
-    return [" ".join(words[i:i + max_words]) for i in range(0, len(words), max_words)]
+    n = math.ceil(len(words) / max_words)          # fewest windows that respect the cap
+    size = math.ceil(len(words) / n)               # near-equal window size
+    return [" ".join(words[i:i + size]) for i in range(0, len(words), size)]
 
 
-def _cap_tokens(piece: str, count_tokens, max_tokens: int) -> list[str]:
-    """Recursively halve a piece (by words) until each part is within the model's token limit."""
-    if not piece:
-        return []
-    if count_tokens(piece) <= max_tokens:
-        return [piece]
-    words = piece.split()
-    if len(words) <= 1:
-        return [piece]                      # a single over-long token — cannot split further
-    mid = len(words) // 2
-    left, right = " ".join(words[:mid]), " ".join(words[mid:])
-    return _cap_tokens(left, count_tokens, max_tokens) + _cap_tokens(right, count_tokens, max_tokens)
-
-
-def pieces_for(text: str, count_tokens, *, max_words: int = MAX_WORDS, max_tokens: int = MAX_TOKENS) -> list[str]:
-    """Split one item into translatable pieces: sentences → ≤max_words → recursively ≤max_tokens.
-    Always returns at least one piece so an item is never dropped."""
+def pieces_for(text: str, *, max_words: int = MAX_WORDS) -> list[str]:
+    """Split one item into translatable pieces: sentence boundaries → near-equal ≤max_words windows. Token-
+    length over-runs are handled at GENERATION time (retry-individual → recursive split, reconciliation #9),
+    not here. Always returns at least one piece so an item is never dropped."""
     out: list[str] = []
     for sent in (_split_sentences(text) or ([text.strip()] if text and text.strip() else [])):
-        for w in _cap_words(sent, max_words):
-            out.extend(_cap_tokens(w, count_tokens, max_tokens))
+        out.extend(_cap_words(sent, max_words))
     return out or ([text.strip()] if text and text.strip() else [])
 
 
@@ -102,83 +102,171 @@ class Translator:
         self.ready = True                                 # readiness flips ONLY after a successful warm-up
 
     def _warmup(self) -> None:
-        self._translate_pieces(["നമസ്കാരം"], "mal_Mlym", "eng_Latn")
+        self._translate_pieces(["നമസ്കാരം"], "mal_Mlym", "eng_Latn")   # Malayalam warm-up (reconciliation #14)
 
-    def _count_tokens(self, text: str) -> int:
-        return len(self._tok(text, add_special_tokens=False)["input_ids"])
+    def _encode(self, texts: list[str], src_lang: str, tgt_lang: str, *, tensors: bool):
+        """IndicProcessor.preprocess_batch → tokenize (padding='longest', truncation=FALSE, attention masks).
+        tensors=False keeps plain input_ids lists so the actual sequence length can be inspected WITHOUT
+        building CUDA tensors (S2). NEVER truncates — oversize is handled by splitting, not clipping."""
+        enc = self._ip.preprocess_batch(texts, src_lang=src_lang, tgt_lang=tgt_lang)
+        return self._tok(enc, truncation=False, padding="longest", return_attention_mask=True,
+                         return_tensors=("pt" if tensors else None))
 
-    def _translate_pieces(self, pieces: list[str], src_lang: str, tgt_lang: str) -> list[str]:
-        """Translate a flat list of pre-split pieces, batched + GPU-serialized. Returns one English string
-        per input piece, in order."""
+    def _token_len(self, texts: list[str], src_lang: str, tgt_lang: str) -> int:
+        """Actual tokenised input_ids length (max over the batch) via the real preprocess+tokenizer path."""
+        ids = self._encode(texts, src_lang, tgt_lang, tensors=False)["input_ids"]
+        return max((len(x) for x in ids), default=0)
+
+    def _generate_batch(self, texts: list[str], src_lang: str, tgt_lang: str) -> list[str]:
+        """ONE batch through the model, GPU-serialized. Reference generation config: fp16 generate under
+        torch.inference_mode (use_cache=True, min_length=0, max_length=256, num_beams=5,
+        num_return_sequences=1) → batch_decode → IndicProcessor.postprocess_batch (#7,8,10,11,12).
+        Callers guarantee the batch is within MAX_TOKENS (S2) — no truncation here."""
         import torch
-        results: list[str] = []
-        for batch in _chunks(pieces, BATCH_SIZE):
-            enc = self._ip.preprocess_batch(batch, src_lang=src_lang, tgt_lang=tgt_lang)
-            inputs = self._tok(enc, truncation=True, padding="longest", return_tensors="pt",
-                               max_length=MAX_TOKENS).to("cuda")
-            with self._gpu_lock, torch.no_grad():         # serialize + no grad
-                gen = self._model.generate(**inputs, num_beams=NUM_BEAMS, max_length=MAX_GEN_LEN,
-                                           num_return_sequences=1)
-            decoded = self._tok.batch_decode(gen, skip_special_tokens=True)
-            results.extend(self._ip.postprocess_batch(decoded, lang=tgt_lang))
-        return results
+        inputs = self._encode(texts, src_lang, tgt_lang, tensors=True).to("cuda")
+        with self._gpu_lock, torch.inference_mode():       # serialize GPU + inference_mode
+            gen = self._model.generate(**inputs, use_cache=True, min_length=0, max_length=MAX_GEN_LEN,
+                                       num_beams=NUM_BEAMS, num_return_sequences=1)
+        decoded = self._tok.batch_decode(gen, skip_special_tokens=True, clean_up_tokenization_spaces=True)
+        return self._ip.postprocess_batch(decoded, lang=tgt_lang)
+
+    def _translate_one(self, text: str, src_lang: str, tgt_lang: str, depth: int = 0) -> str:
+        """Translate a SINGLE piece. S2: inspect its real token length first; if it exceeds MAX_TOKENS,
+        recursively halve (near-equal) and translate the parts — NEVER truncate. A piece that still can't
+        fit / fails at max depth → '' (honest gap, surfaced as unresolved upstream): one malformed piece
+        never fails the whole request."""
+        words = text.split()
+        too_long = self._token_len([text], src_lang, tgt_lang) > MAX_TOKENS
+        if too_long and depth < MAX_SPLIT_DEPTH and len(words) > 1:
+            mid = len(words) // 2
+            halves = [" ".join(words[:mid]), " ".join(words[mid:])]
+            return " ".join(self._translate_one(h, src_lang, tgt_lang, depth + 1)
+                            for h in halves if h).strip()
+        try:
+            return self._generate_batch([text], src_lang, tgt_lang)[0]
+        except Exception:
+            if depth < MAX_SPLIT_DEPTH and len(words) > 1:
+                mid = len(words) // 2
+                halves = [" ".join(words[:mid]), " ".join(words[mid:])]
+                return " ".join(self._translate_one(h, src_lang, tgt_lang, depth + 1)
+                                for h in halves if h).strip()
+            return ""
+
+    def _translate_pieces(self, pieces: list[str], src_lang: str, tgt_lang: str, deadline=None) -> list[str]:
+        """Translate pre-split pieces. Sort by CHARACTER LENGTH before batching for efficient padding (#5),
+        batch at size 8 (#6), restore ORIGINAL order on return (#13). S2: inspect the batch's real token
+        length — if it exceeds MAX_TOKENS, translate its items INDIVIDUALLY (each recursively halved as
+        needed); a failing batch is likewise retried item-by-item. A per-request wall-clock deadline
+        (GPU-timeout safety) stops further batches — remaining pieces stay '' (→ unresolved)."""
+        import time as _time
+        n = len(pieces)
+        order = sorted(range(n), key=lambda k: len(pieces[k]))     # by char length (ascending)
+        out = [""] * n
+        for batch_idx in _chunks(order, BATCH_SIZE):
+            if deadline is not None and _time.monotonic() > deadline:
+                break                                              # bound GPU occupancy; rest stay unresolved
+            texts = [pieces[k] for k in batch_idx]
+            try:
+                if self._token_len(texts, src_lang, tgt_lang) > MAX_TOKENS:
+                    raise _Oversize()                              # S2: proactively split oversized batches
+                res = self._generate_batch(texts, src_lang, tgt_lang)
+                for k, r in zip(batch_idx, res):
+                    out[k] = r
+            except Exception:
+                for k in batch_idx:                                # retry each item (recursive-halve inside)
+                    out[k] = self._translate_one(pieces[k], src_lang, tgt_lang)
+        return out
 
     def translate_items(self, items: list[dict], tgt_lang: str) -> list[dict]:
-        """items: [{i, text, src_lang}] → [{i, text}] index-aligned, ordering preserved. Each item is split
-        into pieces, all pieces are translated (batched across items), then re-joined per item."""
+        """items: [{i, text, src_lang}] → [{i, text}] index-aligned, ordering preserved (reconciliation #13).
+        Each item is split into pieces; pieces are GROUPED BY SOURCE LANGUAGE across the WHOLE request (#4)
+        so each batch is single-src for IndicProcessor, translated, then re-joined per item. A per-request
+        GPU-time deadline bounds total occupancy (GPU-timeout safety)."""
+        import time as _time
+        deadline = (_time.monotonic() + REQUEST_DEADLINE_S) if REQUEST_DEADLINE_S > 0 else None
         flat: list[str] = []
         spans: list[tuple] = []                           # (i, src_lang, start, count)
         for it in items:
             src = (it.get("src_lang") or "").strip()
             text = it.get("text") or ""
-            ps = pieces_for(text, self._count_tokens) if (src and text.strip()) else []
+            ps = pieces_for(text) if (src and text.strip()) else []
             spans.append((it.get("i"), src, len(flat), len(ps)))
             flat.extend(ps)
-        # group pieces by src_lang (IndicProcessor needs a single src per batch), keep positions.
         translated = [""] * len(flat)
         by_src: dict[str, list[int]] = {}
-        for idx, (i, src, start, count) in enumerate(spans):
+        for (i, src, start, count) in spans:
             for p in range(start, start + count):
                 by_src.setdefault(src, []).append(p)
-        for src, positions in by_src.items():
-            outs = self._translate_pieces([flat[p] for p in positions], src, tgt_lang)
+        for src, positions in by_src.items():             # one src per IndicProcessor batch, across the request
+            outs = self._translate_pieces([flat[p] for p in positions], src, tgt_lang, deadline=deadline)
             for p, o in zip(positions, outs):
                 translated[p] = o
         result = []
         for (i, src, start, count) in spans:
             joined = " ".join(x for x in translated[start:start + count] if x).strip()
-            result.append({"i": i, "text": joined})
+            result.append({"i": i, "text": joined})       # per-item reassembly, original order
         return result
 
 
-# ---------------- FastAPI app (lazy) ----------------
-def create_app():
-    from fastapi import FastAPI
+# ---------------- request/response models (MODULE scope — S1) ----------------
+# Defining these INSIDE create_app() made FastAPI mis-resolve the `req` body parameter → HTTP 422 on valid
+# requests. They MUST be module-level classes so FastAPI treats `req: TranslateRequest` as the JSON body.
+try:
     from pydantic import BaseModel
 
-    app = FastAPI(title="IndicTrans2 service", docs_url=None, redoc_url=None)
-    tr = Translator()
-
-    class Item(BaseModel):
+    class TranslateItem(BaseModel):
         i: int
         text: str = ""
         src_lang: str = ""
 
-    class Req(BaseModel):
+    class TranslateRequest(BaseModel):
         tgt_lang: str = "eng_Latn"
-        items: list[Item] = []
+        items: list[TranslateItem] = []
+except Exception:                          # pragma: no cover — pydantic absent on a bare CPU box
+    BaseModel = TranslateItem = TranslateRequest = None
 
-    @app.on_event("startup")
-    def _startup():
-        tr.load()                                         # blocks until the model is loaded + warmed up
+
+# ---------------- health-readiness logic (S3) — JSON, not string matching ----------------
+def readiness_ok(body) -> bool:
+    """True ONLY when the parsed /health body has ready === boolean True. No string matching (which broke
+    on the `"ready":true` vs `"ready": true` spacing)."""
+    return isinstance(body, dict) and body.get("ready") is True
+
+
+def check_health(url: str, opener=None) -> bool:
+    """Fetch /health, parse JSON, and return readiness_ok. Any error (unreachable / malformed JSON / not
+    ready) → False. Used by the container health check (exit 0/1)."""
+    import json as _json
+    import urllib.request
+    try:
+        op = opener or (lambda u, timeout=5: urllib.request.urlopen(u, timeout=timeout))
+        with op(url.rstrip("/") + "/health", timeout=5) as r:
+            body = _json.loads(r.read().decode("utf-8"))
+        return readiness_ok(body)
+    except Exception:
+        return False
+
+
+# ---------------- FastAPI app ----------------
+def create_app(translator: "Translator | None" = None, load_on_startup: bool = True):
+    from fastapi import FastAPI
+
+    app = FastAPI(title="IndicTrans2 service", docs_url=None, redoc_url=None)
+    tr = translator or Translator()
+    app.state.translator = tr
+
+    if load_on_startup:
+        @app.on_event("startup")
+        def _startup():
+            tr.load()                                     # blocks until the model is loaded + warmed up
 
     @app.get("/health")
     def health():
-        # ready is True ONLY after load()+warmup; the orchestrator gates Arm E on this.
-        return {"status": "ok" if tr.ready else "loading", "ready": tr.ready, "model": MODEL_ID}
+        # ready is True ONLY after load()+warmup; the orchestrator + container health check gate on this.
+        return {"status": "ok" if tr.ready else "loading", "ready": bool(tr.ready), "model": MODEL_ID}
 
     @app.post("/translate")
-    def translate(req: Req):
+    def translate(req: TranslateRequest):
         items = [{"i": it.i, "text": it.text, "src_lang": it.src_lang} for it in req.items]
         return {"items": tr.translate_items(items, req.tgt_lang or "eng_Latn")}
 
@@ -186,6 +274,14 @@ def create_app():
 
 
 # `uvicorn backend.engines.translation.indictrans2_server:app` — build the app at import for the server CMD.
+# `python -m …indictrans2_server --healthcheck [url]` → exit 0 if ready, else 1 (container HEALTHCHECK, S3).
+import sys as _sys  # noqa: E402
+
+if "--healthcheck" in _sys.argv:           # pragma: no cover — container entrypoint
+    _url = _sys.argv[_sys.argv.index("--healthcheck") + 1] if len(_sys.argv) > _sys.argv.index("--healthcheck") + 1 \
+        else os.getenv("INDICTRANS2_HEALTH_URL", "http://localhost:8081")
+    _sys.exit(0 if check_health(_url) else 1)
+
 try:                                       # keep the module importable on a plain CPU box (no fastapi)
     app = create_app()
 except Exception:                          # pragma: no cover - only when fastapi is absent (unit tests)

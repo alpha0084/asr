@@ -52,6 +52,46 @@ timeout-recovery behaviour on the GPU host.** The sidecar bounds its own inferen
 max_length 256), so no inference continues unboundedly after a client timeout; the app holds the translate
 slot for the whole sidecar call and releases it only as that call unwinds.
 
+## Reference reconciliation (checklist-driven) + runtime defects S1–S7
+
+Reconciled `indictrans2_server.py` against Box's 14-point reference checklist and fixed the runtime defects
+real Docker-image CPU validation found:
+
+| # | Finding | Resolution |
+|---|---|---|
+| S1 | POST /translate returned 422 (Pydantic models defined inside create_app) | `TranslateItem`/`TranslateRequest` moved to MODULE scope; FastAPI TestClient test asserts 200 + ids/order + 422 on invalid |
+| S2 | `_count_tokens` fed raw text to the tokenizer | removed; `_encode`/`_token_len` run IndicProcessor.preprocess_batch → tokenizer (padding='longest', truncation=FALSE, attention masks); batch/item token length INSPECTED; oversize → retried individually → recursively halved; never truncated |
+| S3 | Health check string-matched `"ready": true` (spacing) | `readiness_ok`/`check_health` PARSE JSON (`ready is True`); Dockerfile + compose call `--healthcheck` (exit 0/1); tests cover ready/not-ready/malformed/unreachable |
+| S4 | 178 turns split differently | near-equal windows ≤40 words (no tiny trailing: 41→21+20), sentence+danda regex |
+| S5 | batching/generation | group by src across the whole request, sort pieces by char length, batch 8, original order restored, per-item reassembly, gen params (use_cache=True, min_length=0, max_length=256, num_beams=5, num_return_sequences=1), inference_mode, fp16; honest per-item failures (one bad piece → blank, request not failed) |
+| S6 | fresh read-only model volume failed (trust_remote_code needs to write modules) | model snapshot stays READ-ONLY; separate WRITABLE `HF_MODULES_CACHE=/app/modules` (+ `indictrans2_modules` volume) so remote code populates offline from the pinned snapshot |
+| S7 | sidecar deps unpinned | pinned Box's env (transformers 4.46.3, tokenizers 0.20.3, sentencepiece 0.2.3, IndicTransToolkit 1.1.1, indic-nlp-library-itt 0.1.1, sacremoses 0.2.0, huggingface_hub 0.36.2, safetensors 0.8.0, numpy 2.2.6) + service pins (fastapi 0.115.6, uvicorn 0.32.1, pydantic 2.10.4). Main ASR env untouched |
+
+Intentionally retained differences from the benchmark's minimal server (per instruction): the production
+FastAPI service, readiness gate, validation, logging and GPU-safety improvements are kept; honest per-item
+failure handling replaces the reference's "one malformed item fails the whole request".
+
+**Still pending the raw `.py` files:** reconciliation was done against the 14-point checklist (the raw
+`sidecar.py`/adapter were not in the attachment). The exact FLORES table and sentence-boundary regex should
+be byte-diffed against the sources when provided.
+
+## GPU timeout safety (findings)
+**Confirmed:** the app's `gpu_slot` RLock serializes the APP's own GPU work; it does NOT govern the sidecar
+process, and a client read-timeout releases the app slot while the sidecar's `generate` may still run (the
+reference lock likewise does not cancel on disconnect). **Termination is NOT guaranteed by the app.** Cross-
+process VRAM safety is provided by the app's LIVE free-VRAM admission gate (nvidia-smi reflects the sidecar's
+real usage) + the 2000 MB reserve, which stays fail-closed — the app never assumes the GPU is free just
+because a request timed out. **Smallest bounded correction (existing architecture):** a sidecar per-request
+wall-clock deadline (`INDICTRANS2_REQUEST_DEADLINE_S`, checked between batches) bounds the sidecar's GPU
+occupancy; the client timeout (`INDICTRANS2_SIDECAR_TIMEOUT`) is set ABOVE that deadline so a client timeout
+means a genuinely stuck server (→ transient retry), not abandonment of legitimate long inference. **Requires
+real-GPU verification** that the free-VRAM reading has no allocation-timing race with the sidecar's spike.
+
+## GPU admission estimate
+`V2_INDICTRANS2_VRAM_MB` stays **4500 MB** (+ 2000 MB reserve = 6500). Box observed <6500 MB free during 94%
+of the shared-GPU Stage-4 test, so it is NOT lowered — kept configurable + conservative until Box measures
+the actual incremental allocation. Fail-closed + reserve + timeout safety preserved.
+
 ## ⚠ Reconcile before the production run
 The F1 service was written to the **documented spec + the repo client contract** because Box's reference
 files are not on the authoring machine. Before deploying, diff it against the sanitized sources and confirm

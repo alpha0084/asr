@@ -44,19 +44,23 @@ services:
       HF_HOME: /app/data/hf
       HF_HUB_OFFLINE: "1"             # pinned snapshot is mounted read-only; never download at runtime
       TRANSFORMERS_OFFLINE: "1"
+      HF_MODULES_CACHE: /app/modules  # S6: WRITABLE remote-code/modules cache, separate from the RO model
     volumes:
       # read-only model cache holding the pinned snapshot (ai4bharat/indictrans2-indic-en-1B @ ac3daf0e).
       # Box sets INDICTRANS2_HF_CACHE to its host hf-cache; the named volume is a fallback (seed it first).
       - "${INDICTRANS2_HF_CACHE:-indictrans2_models}:/app/data/hf:ro"
+      - indictrans2_modules:/app/modules   # S6: writable — trust_remote_code modules populate here offline
     networks: [asr]                   # same ASR network; NO published host port
     restart: unless-stopped
     gpus: all
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://localhost:8081/health | grep -q '\"ready\": true'"]
+      # S3: PARSE the /health JSON (ready === boolean true); no brittle string matching.
+      test: ["CMD", "python", "-m", "backend.engines.translation.indictrans2_server",
+             "--healthcheck", "http://localhost:8081"]
       interval: 15s
       timeout: 5s
-      retries: 20
-      start_period: 180s              # allow for model load + warm-up
+      retries: 24
+      start_period: 240s              # allow for model load + warm-up
 
   app:
     build:
@@ -108,3 +112,4 @@ services:
 volumes:
   ollama_v2:        # dedicated V2 LLM store (translation/summaries/analytics), isolated from prod Ollama
   indictrans2_models:   # fallback IndicTrans2 model cache (Box overrides with a host bind via INDICTRANS2_HF_CACHE)
+  indictrans2_modules:  # S6: WRITABLE trust_remote_code modules cache (keeps the model snapshot read-only)

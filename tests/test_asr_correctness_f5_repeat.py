@@ -25,7 +25,7 @@ _stub("psycopg.rows", dict_row=object)
 _stub("psycopg.types")
 _stub("psycopg.types.json", Json=lambda x: x)
 
-from backend import llm, settings  # noqa: E402
+from backend import llm, settings, config  # noqa: E402
 
 settings.ollama_model = lambda: "test-model"
 
@@ -55,9 +55,13 @@ class _FakeOllama(types.ModuleType):
         return _C()
 
 
-def _run(script):
+def _run(script, v2=True):
+    # F5 is RUNTIME-scoped to V2: patch resolved_pipeline so _v2_active() reflects the runtime under test,
+    # NOT merely which image ships llm.py.
     fake = _FakeOllama(script)
-    with mock.patch.dict(sys.modules, {"ollama": fake}):
+    pipeline = ("v2", True) if v2 else ("v1", False)
+    with mock.patch.dict(sys.modules, {"ollama": fake}), \
+         mock.patch.object(config, "resolved_pipeline", lambda: pipeline):
         try:
             res = llm.chat_json("p", system="s")
             return res, fake, None
@@ -91,6 +95,16 @@ def test_unrelated_error_propagates_without_retry():
     res, fake, err = _run([RuntimeError("connection refused")])
     ck(res is None and "connection refused" in str(err), f"unrelated error propagates: {err}")
     ck(len(fake.calls) == 1, "unrelated error is NOT retried")
+
+
+def test_v1_runtime_no_penalty_and_no_retry():
+    # RUNTIME-scoped: under a V1 runtime the repeat penalty is NOT added and the repeat-limit abort is NOT
+    # retried — V1 defaults unchanged, regardless of this module shipping in whatever image.
+    res, fake, err = _run(['{"ok": true}'], v2=False)
+    ck(err is None and "repeat_penalty" not in fake.calls[0], "V1 runtime: no repeat_penalty option added")
+    res2, fake2, err2 = _run([_REPEAT_ERR, '{"ok": 1}'], v2=False)
+    ck(res2 is None and err2 is _REPEAT_ERR and len(fake2.calls) == 1,
+       "V1 runtime: repeat-limit error propagates WITHOUT the F5 retry")
 
 
 if __name__ == "__main__":

@@ -5,19 +5,24 @@ ARG BASE=pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime
 FROM ${BASE}
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg ca-certificates git curl && rm -rf /var/lib/apt/lists/*
+    ffmpeg ca-certificates git && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY requirements-indictrans2.txt .
 RUN pip install --no-cache-dir -r requirements-indictrans2.txt
 
-# OFFLINE — the pinned snapshot is mounted read-only (see compose); never download at runtime.
+# S6: the pinned model snapshot is mounted READ-ONLY at HF_HOME, but transformers' trust_remote_code must
+# WRITE the model's remote code to the modules cache on first load. Point HF_MODULES_CACHE at a SEPARATE
+# writable dir so a freshly-seeded read-only model volume still initialises (offline, no download).
+RUN mkdir -p /app/modules
 ENV HF_HOME=/app/data/hf XDG_CACHE_HOME=/app/data/cache HF_HUB_DISABLE_XET=1 \
-    HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 INDICTRANS2_PORT=8081
+    HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_MODULES_CACHE=/app/modules \
+    PYTHONPATH=/app INDICTRANS2_PORT=8081
 COPY backend/ ./backend/
 
-# Readiness flips true only after the model loads + warms up (GET /health → ready:true).
-HEALTHCHECK --interval=15s --timeout=5s --start-period=180s --retries=20 \
-    CMD curl -fsS http://localhost:8081/health | grep -q '"ready": true' || exit 1
+# S3: readiness is decided by PARSING the /health JSON (ready === boolean true), not string matching
+# (which broke on "ready":true vs "ready": true). The module's --healthcheck exits 0 only when ready.
+HEALTHCHECK --interval=15s --timeout=5s --start-period=240s --retries=24 \
+    CMD python -m backend.engines.translation.indictrans2_server --healthcheck http://localhost:${INDICTRANS2_PORT:-8081} || exit 1
 
 CMD ["sh", "-c", "uvicorn backend.engines.translation.indictrans2_server:app --host 0.0.0.0 --port ${INDICTRANS2_PORT:-8081}"]

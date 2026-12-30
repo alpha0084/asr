@@ -1,9 +1,19 @@
-# IndicTrans2 translation SIDECAR — isolated transformers 4.x environment, SEPARATE from the V2 engine
-# image (transformers 5.x for Indic-Transcribe Core). Versions pinned to Box's TESTED Arm-E benchmark env.
-# torch comes from the CUDA base image (pytorch 2.7.1 / cu128, Python 3.11) — do NOT pip torch here.
+# IndicTrans2 translation SIDECAR — isolated environment, SEPARATE from the V2 engine image (transformers
+# 5.x for Indic-Transcribe Core). Pinned to Box's confirmed Arm-E benchmark environment for reproducibility.
+# torch comes from the CUDA base image (torch==2.7.1+cu128, Python 3.11.13) — do NOT pip torch here.
 transformers==4.46.3
 tokenizers==0.20.3
 sentencepiece==0.2.3
-IndicTransToolkit==1.1.1     # IndicProcessor pre/post-processing (required)
-fastapi
-uvicorn[standard]
+IndicTransToolkit==1.1.1
+indic-nlp-library-itt==0.1.1     # IndicProcessor dependency (pinned to the tested version)
+sacremoses==0.2.0                # tokenisation/truecasing used by the Indic NLP pipeline
+huggingface_hub==0.36.2
+safetensors==0.8.0
+numpy==2.2.6
+# Service layer (OUR production sidecar; the benchmark used a minimal HTTP server — we retain FastAPI per
+# the reconciliation instruction: keep the production service, readiness gate, validation, logging, safety).
+# Pinned to compatible, verified versions (S7); independent of the model stack above. Box may adjust if its
+# base image constrains them.
+fastapi==0.115.6
+uvicorn[standard]==0.32.1
+pydantic==2.10.4

@@ -2,7 +2,7 @@
 import json
 import os
 
-from . import settings
+from . import config, settings
 
 # BOUNDED output + request timeout: summary/scorecard generation was unbounded (no num_predict, no
 # timeout), so a looping/slow model could run indefinitely and pin the GPU (Box-reported). num_predict
@@ -14,8 +14,26 @@ _TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "120"))
 # V2-scoped (this llm module ships only in the V2 image); V1 defaults are untouched.
 _REPEAT_PENALTY = float(os.getenv("V2_REPEAT_PENALTY", "1.1"))
 _REPEAT_PENALTY_RETRY = float(os.getenv("V2_REPEAT_PENALTY_RETRY", "1.3"))
-_OPTIONS = {"temperature": 0.2, "num_ctx": 8192, "num_predict": _NUM_PREDICT,
-            "repeat_penalty": _REPEAT_PENALTY}
+_BASE_OPTIONS = {"temperature": 0.2, "num_ctx": 8192, "num_predict": _NUM_PREDICT}
+
+
+def _v2_active() -> bool:
+    """F5 is scoped to the V2 RUNTIME, not merely to which image ships this module. True only when V2 is the
+    active pipeline (ASR_V2_ENABLED / ASR_PIPELINE_VERSION=v2). In a V1 runtime the repeat-penalty default
+    and the repeat-limit retry are NOT applied — V1 defaults are unchanged."""
+    try:
+        ver, enabled = config.resolved_pipeline()
+        return bool(enabled) or ver == "v2"
+    except Exception:
+        return False
+
+
+def _options(extra: dict | None = None) -> dict:
+    """Base options + (only under the V2 runtime) the repeat penalty. Caller `extra` wins last."""
+    opts = dict(_BASE_OPTIONS)
+    if _v2_active():
+        opts["repeat_penalty"] = _REPEAT_PENALTY
+    return {**opts, **(extra or {})}
 
 
 def _is_repeat_limit_error(e) -> bool:
@@ -38,7 +56,7 @@ def chat(prompt: str, system: str | None = None, model: str | None = None,
     resp = client.chat(
         model=model or settings.ollama_model(),
         messages=messages,
-        options={**_OPTIONS, **(options or {})},
+        options=_options(options),        # repeat_penalty added ONLY under the V2 runtime (F5)
         format=fmt,                       # "json" or a JSON schema dict
     )
     return resp["message"]["content"]
@@ -56,7 +74,8 @@ def chat_json(prompt: str, system: str | None = None, model: str | None = None,
         try:
             raw = chat(prompt, system=system, model=model, fmt="json", options=options)
         except Exception as e:
-            if _is_repeat_limit_error(e) and not repeat_retry_done:
+            # F5 retry is V2-runtime-scoped: not applied in a V1 runtime (V1 failure handling unchanged).
+            if _v2_active() and _is_repeat_limit_error(e) and not repeat_retry_done:
                 repeat_retry_done = True                 # exactly one extra attempt, stronger penalty
                 options = {**(options or {}), "repeat_penalty": _REPEAT_PENALTY_RETRY}
                 continue

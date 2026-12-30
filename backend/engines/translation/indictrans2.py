@@ -30,7 +30,11 @@ class IndicTrans2Translator(BaseTranslator):
 
     def __init__(self):
         self._endpoint = os.getenv("INDICTRANS2_SIDECAR_URL", "").strip()
-        self._timeout = float(os.getenv("INDICTRANS2_SIDECAR_TIMEOUT", "120"))
+        # GPU-timeout safety: the client timeout must EXCEED the sidecar's own per-request deadline
+        # (INDICTRANS2_REQUEST_DEADLINE_S, default 1800s) + margin, so a client timeout reflects a genuinely
+        # STUCK server (→ transient retry) rather than firing mid-way through legitimate long inference and
+        # abandoning work the sidecar is still doing. The sidecar's deadline bounds its GPU occupancy either way.
+        self._timeout = float(os.getenv("INDICTRANS2_SIDECAR_TIMEOUT", "1860"))
 
     def load(self) -> None:
         # The sidecar (tf 4.38.2) owns the model; this client only needs its URL.
