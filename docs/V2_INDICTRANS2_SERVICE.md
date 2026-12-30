@@ -90,9 +90,35 @@ means a genuinely stuck server (→ transient retry), not abandonment of legitim
 real-GPU verification** that the free-VRAM reading has no allocation-timing race with the sidecar's spike.
 
 ## GPU admission estimate
-`V2_INDICTRANS2_VRAM_MB` stays **4500 MB** (+ 2000 MB reserve = 6500). Box observed <6500 MB free during 94%
-of the shared-GPU Stage-4 test, so it is NOT lowered — kept configurable + conservative until Box measures
-the actual incremental allocation. Fail-closed + reserve + timeout safety preserved.
+G1: Box MEASURED on the GPU (44-min call, 958 turns, batch≤8) — resident model 2,614 MB + incremental peak
+6,180 MB ≈ 8,800 MB total. `V2_INDICTRANS2_VRAM_MB` is raised to Box's recommended **7,000 MB** (+ 2,000 MB
+reserve = 9,000), configurable. Fail-closed + reserve + timeout safety preserved.
+
+## G1 — CUDA allocator cleanup
+After EVERY completed or failed translation request, the sidecar runs `gc.collect()` + `torch.cuda.empty_cache()`
+(`_cuda_cleanup`) WITHIN the whole-request serialization and AFTER request tensors go out of scope, releasing
+the allocator's unused cache while keeping the resident model. Cleanup runs while the request is still
+counted "executing" (busy). Best-effort — we do not assume empty_cache frees live tensors or a specific
+amount. Does not touch weights/precision/batch/splitting/generation. **Box verifies actual release + overhead
+on the GPU.**
+
+## G2 — cross-process GPU timeout synchronisation
+A client timeout releases the app lock (`gpu_scheduler`), but the sidecar's inference in the OTHER process may
+still be running (reproduced: 97 s after a forced timeout); an app crash/restart also bypasses the app-local
+lock. Fix, using the existing admission architecture:
+- Sidecar exposes **`GET /status`** — `{ready, accepted, queued, executing, busy}` — tracked on a FAST lock
+  (not the execution lock), so it answers during inference; busy spans accept→queued→executing→**cleanup**.
+- `gpu_scheduler.register_external_busy(probe)` + an **external-busy wait** in `gpu_slot`: before admitting any
+  app GPU stage it waits (bounded by `MAX_WAIT_S`) until the sidecar is confirmed idle; a bounded wait that
+  expires **rejects (fail-closed)** — never silently admits. Skipped only for the translate stage itself
+  (it drives the sidecar; the VRAM gate covers translate-vs-abandoned).
+- The app's probe (`jobs._translation_service_busy`) hits `/status`; **unreachable/uncertain → busy
+  (fail-closed)**. Registered in `jobs.start()` only when Arm E is active.
+- Startup/restart gate: before starting V2 workers, `_assert_translation_service_ready` now also waits for the
+  sidecar to be **idle** (no executing/queued) — fail-closed — so a request left running by a crashed app
+  can't overlap new GPU work.
+- API + durable ingestion stay operational while GPU admission is blocked (separate pools). S8 serialization
+  and S9 transient handling preserved; worker concurrency unchanged.
 
 ## ⚠ Reconcile before the production run
 The F1 service was written to the **documented spec + the repo client contract** because Box's reference

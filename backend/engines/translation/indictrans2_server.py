@@ -118,7 +118,34 @@ class Translator:
         # preprocess/postprocess queue state, so overlapping requests corrupt it and hang. RLock so the
         # per-batch _generate_batch can re-acquire it without self-deadlock.
         self._lock = threading.RLock()
+        # G2: lightweight busy/idle tracking on a SEPARATE fast lock (NOT the execution lock) so /status
+        # stays responsive during inference. Counts span accept → queued → executing → cleanup.
+        self._status_lock = threading.Lock()
+        self._queued = 0
+        self._executing = 0
+        self._accepted = 0
         self.ready = False
+
+    def status(self) -> dict:
+        """G2: current busy/idle snapshot. Reads ONLY the fast status lock — never the execution lock — so
+        it answers immediately even mid-inference. busy covers queued + executing (incl. CUDA cleanup)."""
+        with self._status_lock:
+            q, x = self._queued, self._executing
+            return {"ready": bool(self.ready), "accepted": self._accepted, "queued": q,
+                    "executing": x, "busy": (q + x) > 0}
+
+    def _cuda_cleanup(self) -> None:
+        """G1: release the CUDA allocator's UNUSED cache after a request (resident model preserved). Runs
+        WITHIN the execution lock, AFTER request tensors/intermediates have gone out of scope. Best-effort —
+        we do NOT assume empty_cache frees live tensors or yields a specific reduction."""
+        try:
+            import gc
+            import torch
+            gc.collect()                                   # drop lingering Python refs to request tensors
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     def load(self) -> None:
         os.environ.setdefault("HF_HUB_OFFLINE", "1")      # OFFLINE — the snapshot is cached, never download
@@ -226,27 +253,45 @@ class Translator:
         import time as _time
         if not items:
             return []
-        deadline = (_time.monotonic() + REQUEST_DEADLINE_S) if REQUEST_DEADLINE_S > 0 else None
-        remaining = (deadline - _time.monotonic()) if deadline is not None else None
-        if remaining is not None and remaining <= 0:
-            raise DeadlineExceeded("request expired on arrival")           # S9: → 503
-        if not self._lock.acquire(timeout=(remaining if remaining is not None else -1)):
-            raise DeadlineExceeded("request expired waiting for the translation lock")   # S9: → 503
+        with self._status_lock:                            # G2: accepted + queued the instant we arrive
+            self._accepted += 1
+            self._queued += 1
+        executing = False
         try:
-            if deadline is not None and _time.monotonic() > deadline:
-                raise DeadlineExceeded("request expired while queued")     # S9: → 503, no inference
-            return self._translate_locked(items, tgt_lang, deadline)
-        except TransientServiceError:
-            raise                                          # deadline/transient — not processor corruption
-        except Exception:
-            if self._ip_factory is not None:               # a real error may have left pre/post queue state
+            deadline = (_time.monotonic() + REQUEST_DEADLINE_S) if REQUEST_DEADLINE_S > 0 else None
+            remaining = (deadline - _time.monotonic()) if deadline is not None else None
+            if remaining is not None and remaining <= 0:
+                raise DeadlineExceeded("request expired on arrival")           # S9: → 503
+            if not self._lock.acquire(timeout=(remaining if remaining is not None else -1)):
+                raise DeadlineExceeded("request expired waiting for the translation lock")   # S9: → 503
+            try:
+                with self._status_lock:                    # G2: now holding the execution lock → executing
+                    self._queued -= 1
+                    self._executing += 1
+                    executing = True
+                if deadline is not None and _time.monotonic() > deadline:
+                    raise DeadlineExceeded("request expired while queued")     # S9: → 503, no inference
                 try:
-                    self._ip = self._ip_factory()          # dirty — rebuild a CLEAN processor for the next request
+                    return self._translate_locked(items, tgt_lang, deadline)
+                except TransientServiceError:
+                    raise                                  # deadline/transient — not processor corruption
                 except Exception:
-                    pass
-            raise
+                    if self._ip_factory is not None:       # a real error may have left pre/post queue state
+                        try:
+                            self._ip = self._ip_factory()  # dirty — rebuild a CLEAN processor for the next request
+                        except Exception:
+                            pass
+                    raise
+                finally:
+                    self._cuda_cleanup()                   # G1: free unused cache WHILE still 'executing'/busy
+            finally:
+                self._lock.release()                       # released on success, exception, and deadline paths
         finally:
-            self._lock.release()                           # released on success, exception, and deadline paths
+            with self._status_lock:                        # G2: busy stays True through cleanup, then clears
+                if executing:
+                    self._executing -= 1
+                else:
+                    self._queued -= 1
 
     def _translate_locked(self, items: list[dict], tgt_lang: str, deadline) -> list[dict]:
         """The full request body — runs ONLY while self._lock is held. Splits each item into pieces, groups
@@ -334,6 +379,12 @@ def create_app(translator: "Translator | None" = None, load_on_startup: bool = T
     def health():
         # ready is True ONLY after load()+warmup; the orchestrator + container health check gate on this.
         return {"status": "ok" if tr.ready else "loading", "ready": bool(tr.ready), "model": MODEL_ID}
+
+    @app.get("/status")
+    def status():
+        # G2: lightweight busy/idle — the app consults this before admitting other GPU work after a timeout
+        # and before starting V2 workers. Does NOT take the execution lock → responsive during inference.
+        return tr.status()
 
     @app.post("/translate")
     def translate(req: TranslateRequest):

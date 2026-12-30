@@ -438,7 +438,8 @@ def start():
                 f"V2 primary engine (Indic Core) not ready: {e} — refusing to activate V2 "
                 "(would silently degrade Malayalam to Whisper). Provision/repair the model first.")
     if enabled and config.V2_REQUIRE_TRANSLATION_SERVICE:
-        _assert_translation_service_ready()   # Arm E: don't claim jobs until IndicTrans2 reports ready
+        _assert_translation_service_ready()   # Arm E: don't claim jobs until IndicTrans2 reports ready+idle
+        _register_translation_busy_probe()    # G2: gate future GPU admissions on the sidecar being idle
     print(f"[jobs] pipeline config: version={ver} v2_enabled={enabled} "
           f"durable_ingest={config.V2_DURABLE_INGEST} worker_ceiling={_hard_ceiling()}", flush=True)
     from .config import AUTOSCALE_ENABLED_DEFAULT
@@ -669,20 +670,61 @@ def _assert_translation_service_ready() -> None:
             "activate V2 (would silently route every turn to the Qwen fallback).")
     deadline = _time.monotonic() + config.V2_TRANSLATION_SERVICE_WAIT_S
     last = ""
+    ready = False
     while _time.monotonic() < deadline:
         try:
             with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=5) as r:
                 body = _json.loads(r.read().decode("utf-8"))
             if body.get("ready") is True:
-                print(f"[jobs] IndicTrans2 translation service ready at {url}", flush=True)
-                return
+                ready = True
+                break
             last = f"not ready (status={body.get('status')})"
         except Exception as e:
             last = f"{type(e).__name__}: {e}"
         _time.sleep(3)
-    raise config.PipelineConfigError(
-        f"IndicTrans2 translation service not ready at {url} within "
-        f"{config.V2_TRANSLATION_SERVICE_WAIT_S:.0f}s ({last}) — refusing to activate Arm E.")
+    if not ready:
+        raise config.PipelineConfigError(
+            f"IndicTrans2 translation service not ready at {url} within "
+            f"{config.V2_TRANSLATION_SERVICE_WAIT_S:.0f}s ({last}) — refusing to activate Arm E.")
+    # G2 req5: an app restart may have left a PRIOR translation still executing/queued on the sidecar.
+    # Before starting V2 workers, verify the service is IDLE (bounded wait); fail closed on busy/uncertain.
+    while _time.monotonic() < deadline:
+        if not _translation_service_busy(url):
+            break
+        _time.sleep(2)
+    else:
+        raise config.PipelineConfigError(
+            f"IndicTrans2 translation service still BUSY/uncertain at {url} after startup wait — a prior "
+            "request may still be executing; refusing to start V2 workers (fail-closed).")
+    print(f"[jobs] IndicTrans2 translation service ready + idle at {url}", flush=True)
+
+
+def _register_translation_busy_probe() -> None:
+    """G2: register the external-busy probe so every subsequent app GPU admission waits for the sidecar to
+    be idle (e.g. after a translate client-timeout that left it running). Called from start() ONLY when Arm
+    E is active — kept out of the readiness ASSERT so unit-testing the assert never mutates global state."""
+    if config.candidate_config().get("translator") != "indictrans2":
+        return
+    from .infrastructure import gpu_scheduler
+    url = os.getenv("INDICTRANS2_SIDECAR_URL", "").strip()
+    gpu_scheduler.register_external_busy(lambda: _translation_service_busy(url))
+    print("[jobs] external-busy probe registered (GPU admission waits for IndicTrans2 idle)", flush=True)
+
+
+def _translation_service_busy(url: str | None = None) -> bool:
+    """G2: True if the IndicTrans2 sidecar is executing/queued OR its state is UNCERTAIN (unreachable /
+    malformed) — fail-closed so the GPU is never assumed free on uncertainty. Hits /status (which never
+    takes the sidecar's execution lock), so it answers even mid-inference."""
+    import json as _json
+    url = url or os.getenv("INDICTRANS2_SIDECAR_URL", "").strip()
+    if not url:
+        return True                                        # Arm E with no URL → unsafe → busy
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/status", timeout=5) as r:
+            body = _json.loads(r.read().decode("utf-8"))
+        return bool(body.get("busy"))
+    except Exception:
+        return True                                        # uncertain → fail closed (busy)
 
 
 def _translation_material_incomplete(tr: dict) -> bool:

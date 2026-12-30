@@ -45,6 +45,28 @@ def register_reclaimer(fn) -> None:
     _reclaimer = fn
 
 
+# G2: optional EXTERNAL-busy probe — a separate-process GPU consumer (the IndicTrans2 sidecar) whose work
+# this app's lock does NOT govern. After a client timeout/disconnect the sidecar may still be running on the
+# GPU; admission must WAIT for it to be confirmed idle before starting another app GPU stage. The probe
+# returns True when the external consumer is busy OR its state is UNCERTAIN (fail-closed).
+_external_busy = None
+
+
+def register_external_busy(fn) -> None:
+    """fn() -> bool. Registered by the app when an external GPU consumer (Arm-E sidecar) is in play."""
+    global _external_busy
+    _external_busy = fn
+
+
+def _ext_busy() -> bool:
+    if _external_busy is None:
+        return False
+    try:
+        return bool(_external_busy())
+    except Exception:
+        return True                                       # uncertain → fail closed (treat as busy)
+
+
 def _safe_reclaim(label: str) -> float:
     if _reclaimer is None:
         return 0.0
@@ -157,6 +179,23 @@ def gpu_slot(est_vram_mb=0, label: str = "", fail_open: bool | None = None):
     if not _lock.acquire(timeout=MAX_WAIT_S):
         raise GpuAdmissionError(f"gpu_slot[{label}]: lock wait exceeded {MAX_WAIT_S}s")
     try:
+        # G2: before admitting an app GPU stage, WAIT for any external GPU consumer (the IndicTrans2 sidecar)
+        # to be confirmed idle — a timed-out/abandoned translate may still be running in that other process,
+        # and our local lock being free does NOT mean the GPU is free. Skipped for the translation stage
+        # itself (it DRIVES the sidecar; the VRAM gate covers translate-vs-abandoned). Fail-closed on
+        # uncertainty; a bounded wait that expires rejects (never silently admits).
+        if _external_busy is not None and not str(label).startswith("translate"):
+            ext_deadline = time.time() + MAX_WAIT_S
+            while _ext_busy():
+                if time.time() > ext_deadline:
+                    if fo:
+                        log.warning("gpu_slot[%s]: external translation service still busy/uncertain after "
+                                    "%ss — proceeding (FAIL_OPEN)", label, MAX_WAIT_S)
+                        break
+                    raise GpuAdmissionError(
+                        f"gpu_slot[{label}]: external translation service still busy/uncertain after "
+                        f"{MAX_WAIT_S}s — rejected (fail-closed; GPU not confirmed free)")
+                time.sleep(_POLL_S)
         est, reason = _resolve_est(est_vram_mb)       # resolved AFTER acquiring the lock
         if est:
             deadline = time.time() + MAX_WAIT_S        # fixed deadline — estimator cost can't extend it
