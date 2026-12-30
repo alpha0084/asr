@@ -462,9 +462,11 @@ def requeue_stage_gpu(tid: str, stage: str, *, next_attempt_at, retry_key: str, 
     read at claim time. Task association + all other params are untouched."""
     col = "summary_status" if stage == "summary" else "analytics_status"
     with _conn() as c, c.cursor() as cur:
+        # request_params is JSONB; `||` needs jsonb on BOTH sides. Json(...) adapts to the `json` type, so
+        # cast the parameter explicitly to jsonb (`%s::jsonb`) — otherwise `jsonb || json` has no operator.
         cur.execute(
             f"UPDATE recordings SET {col}='queued', next_attempt_at=%s, updated_at=%s, "
-            f"request_params = COALESCE(request_params, '{{}}'::jsonb) || %s WHERE id=%s",
+            f"request_params = COALESCE(request_params, '{{}}'::jsonb) || %s::jsonb WHERE id=%s",
             (next_attempt_at, _now(), Json({retry_key: int(retry_val)}), tid))
 
 

@@ -448,9 +448,48 @@ def main():
             f"28 both counters dropped on retranscribe: {rp28}"
         assert rp28.get("language") == "ml", "28 other request params preserved"
 
-        print("maintenance integration tests OK — 28 scenarios "
+        # --- 29 (D2 recovery): requeue_stage_gpu on REAL Postgres — the jsonb || json operator fix, the
+        #     atomic merge that PRESERVES a concurrently-set custom scorecard template, independent per-stage
+        #     counters, queued status + persisted retry delay, and automatic recovery with no app restart.
+        _cleanup(); db.set_transcription_paused(False)
+        from datetime import timezone as _tz, timedelta as _td
+        r29 = _mk_done_stage(summary=True)
+        # a concurrently-supplied custom scorecard template lives in request_params; it must survive requeue.
+        db.merge_request_params(r29, {"scorecard": [{"category": "Compliance", "weight": 5}],
+                                      "scorecard_version": "tenantX-v3"})
+        future = datetime.now(_tz.utc) + _td(seconds=30)
+        db.requeue_stage_gpu(r29, "summary", next_attempt_at=future,
+                             retry_key="_summary_gpu_retries", retry_val=1)      # would crash pre-fix (|| json)
+        with db._conn() as c, c.cursor() as cur:
+            cur.execute("SELECT summary_status, next_attempt_at FROM recordings WHERE id=%s", (r29,))
+            ss29, na29 = cur.fetchone()
+        rp29 = db.get_request_params(r29)
+        assert ss29 == "queued", f"29 requeue sets summary_status=queued: {ss29}"
+        assert na29 is not None and na29 > datetime.now(_tz.utc), "29 persisted future retry delay"
+        assert rp29.get("_summary_gpu_retries") == 1, f"29 counter merged: {rp29}"
+        assert rp29.get("scorecard") == [{"category": "Compliance", "weight": 5}] and \
+            rp29.get("scorecard_version") == "tenantX-v3", f"29 custom scorecard template PRESERVED: {rp29}"
+        # independent counters: a scorecard (analytics) requeue must not touch the summary counter
+        db.set_recording(r29, analytics_status="queued")
+        db.requeue_stage_gpu(r29, "analytics", next_attempt_at=future,
+                             retry_key="_analytics_gpu_retries", retry_val=2)
+        rp29b = db.get_request_params(r29)
+        assert rp29b.get("_summary_gpu_retries") == 1 and rp29b.get("_analytics_gpu_retries") == 2, \
+            f"29 independent per-stage counters: {rp29b}"
+        assert rp29b.get("scorecard_version") == "tenantX-v3", "29 template still preserved after 2nd merge"
+        # NOT claimable while the delay is in the future (no tight loop)...
+        assert db.claim_stage("summary") is None, "29 delayed stage not claimed early"
+        # ...auto-recovers once the delay passes — WITHOUT any app restart, via the normal claim loop.
+        db.set_recording(r29, next_attempt_at=datetime.now(_tz.utc) - _td(seconds=1))
+        g29 = db.claim_stage("summary")
+        assert g29 and g29["id"] == r29, "29 stage auto-recovers (re-claimable) once the retry delay elapses"
+        assert (db.get_request_params(r29) or {}).get("scorecard_version") == "tenantX-v3", \
+            "29 template survives all the way to re-claim"
+
+        print("maintenance integration tests OK — 29 scenarios "
               f"(FIFO order {order == [a, b, cjob]}, concurrency {len(jobs)} jobs no-loss/no-dup, "
-              "durable-ingest claim/gate/requeue/resume, requeue dict-adapt + retranscribe reset)")
+              "durable-ingest claim/gate/requeue/resume, requeue dict-adapt + retranscribe reset, "
+              "D2 requeue_stage_gpu jsonb-merge + template preservation + auto-recovery)")
     finally:
         db.set_transcription_paused(False)
         _cleanup()
