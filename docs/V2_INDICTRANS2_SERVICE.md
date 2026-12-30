@@ -33,8 +33,24 @@ ASR_PIPELINE_VERSION=v2 ASR_V2_ENABLED=true V2_CANDIDATE=E INDICTRANS2_HF_CACHE=
   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml --profile arm-e up -d
 ```
 The app fails closed until the sidecar `/health` reports ready (that is the Arm-E readiness dependency).
-Rollback is unchanged and needs neither the profile nor the sidecar:
-`ASR_V2_ENABLED=false ASR_PIPELINE_VERSION=v1 docker compose -f … -f … up -d app`.
+
+**Rollback** — stop the sidecar FIRST so its GPU memory is freed, then restore V1:
+```bash
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml --profile arm-e stop indictrans2
+ASR_V2_ENABLED=false ASR_PIPELINE_VERSION=v1 \
+  docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.v2-prod.yml up -d app
+```
+Rollback needs neither the arm-e profile nor the sidecar; the base V1 app path is unchanged.
+
+## F4 — model-specific GPU admission
+The translate stage reserves VRAM by the resolved translator: Arm E uses `V2_INDICTRANS2_VRAM_MB`
+(conservative, non-zero; the sidecar's residency is already in live free-VRAM, this covers the inference
+spike), and the Qwen recovery is admitted separately under Qwen's own estimate as a nested **reentrant**
+slot (shared RLock → no deadlock). The 2000 MB reserve + fail-closed behaviour are unchanged; speaker-role
+assignment keeps the existing Qwen admission. **Box must validate the actual VRAM numbers and the sidecar
+timeout-recovery behaviour on the GPU host.** The sidecar bounds its own inference (serialized generate,
+max_length 256), so no inference continues unboundedly after a client timeout; the app holds the translate
+slot for the whole sidecar call and releases it only as that call unwinds.
 
 ## ⚠ Reconcile before the production run
 The F1 service was written to the **documented spec + the repo client contract** because Box's reference

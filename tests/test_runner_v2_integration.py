@@ -68,7 +68,7 @@ def _patched(*, diar=None, diar_raises=False, lid_raises=False, seg_lang="ml",
         return (chunk_fn or (lambda: (_res(" നമസ്കാരം"), "indic_core",
                 [{"engine": "indic_core", "status": "ok"}])))()
 
-    def _translate(turns):
+    def _translate(turns, fallback_admit=None):   # F4: runner now passes a fallback admitter
         if translate_fn:
             translate_fn(turns)
         else:

@@ -9,7 +9,20 @@ from . import settings
 # caps the output; a per-request timeout bounds a hung call. Both configurable.
 _NUM_PREDICT = int(os.getenv("OLLAMA_MAX_OUTPUT_TOKENS", "2000"))
 _TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "120"))
-_OPTIONS = {"temperature": 0.2, "num_ctx": 8192, "num_predict": _NUM_PREDICT}
+# F5: V2 repeat penalty (matches the translator's 1.1) — mitigates the "token repeat limit reached" abort
+# Box saw on 1/24 summary+scorecard calls. A stronger penalty is used for the single bounded retry below.
+# V2-scoped (this llm module ships only in the V2 image); V1 defaults are untouched.
+_REPEAT_PENALTY = float(os.getenv("V2_REPEAT_PENALTY", "1.1"))
+_REPEAT_PENALTY_RETRY = float(os.getenv("V2_REPEAT_PENALTY_RETRY", "1.3"))
+_OPTIONS = {"temperature": 0.2, "num_ctx": 8192, "num_predict": _NUM_PREDICT,
+            "repeat_penalty": _REPEAT_PENALTY}
+
+
+def _is_repeat_limit_error(e) -> bool:
+    """The specific Ollama abort: 'prediction aborted, token repeat limit reached'. Narrow match so only
+    THIS error triggers the bounded repeat-penalty retry — unrelated errors propagate unchanged."""
+    m = str(e).lower()
+    return "repeat" in m and ("limit" in m or "aborted" in m)
 
 
 def chat(prompt: str, system: str | None = None, model: str | None = None,
@@ -33,17 +46,30 @@ def chat(prompt: str, system: str | None = None, model: str | None = None,
 
 def chat_json(prompt: str, system: str | None = None, model: str | None = None,
               retries: int = 1, options: dict | None = None) -> dict:
-    """Chat forcing valid JSON. Retries once on parse failure."""
+    """Chat forcing valid JSON. Retries once on parse failure. F5: ALSO does ONE bounded retry (with a
+    stronger repeat penalty) on the specific 'token repeat limit reached' abort; any other error, and the
+    repeat retry's own failure, propagate as before (existing failure handling preserved)."""
     last = ""
-    for attempt in range(retries + 1):
-        raw = chat(prompt, system=system, model=model, fmt="json", options=options)
+    repeat_retry_done = False
+    attempt = 0
+    while True:
+        try:
+            raw = chat(prompt, system=system, model=model, fmt="json", options=options)
+        except Exception as e:
+            if _is_repeat_limit_error(e) and not repeat_retry_done:
+                repeat_retry_done = True                 # exactly one extra attempt, stronger penalty
+                options = {**(options or {}), "repeat_penalty": _REPEAT_PENALTY_RETRY}
+                continue
+            raise                                        # unrelated error OR retry also failed → propagate
         last = raw
         try:
             return json.loads(_strip_fences(raw))
         except json.JSONDecodeError:
             if attempt < retries:
+                attempt += 1
                 prompt = prompt + "\n\nReturn ONLY valid JSON, no prose, no code fences."
-    raise ValueError(f"Model did not return valid JSON:\n{last[:500]}")
+                continue
+            raise ValueError(f"Model did not return valid JSON:\n{last[:500]}")
 
 
 def _strip_fences(s: str) -> str:

@@ -31,9 +31,13 @@ _TRANSLATORS = {"ollama_qwen": OllamaTranslator(), "indictrans2": IndicTrans2Tra
 
 
 def translate_items(items: list[TranslationItem], tgt_lang: str = "en",
-                    overrides: dict[str, str] | None = None) -> list[TranslationOut]:
+                    overrides: dict[str, str] | None = None, fallback_admit=None) -> list[TranslationOut]:
     """Group items by chosen engine and translate. English passthrough copies native text
-    across (no model call), per spec §21 'don't call a translation model for English'."""
+    across (no model call), per spec §21 'don't call a translation model for English'.
+
+    fallback_admit (F4): optional GPU-admission context-manager factory wrapped around the Qwen recovery
+    so the fallback is admitted under QWEN's estimate (reentrant with the caller's slot). None → no gating
+    (CPU tests / Qwen-primary)."""
     table = {**DEFAULT_TRANSLATION_ROUTES, **(overrides or {})}
     out: list[TranslationOut] = []
     groups: dict[str, list[TranslationItem]] = {}
@@ -49,7 +53,7 @@ def translate_items(items: list[TranslationItem], tgt_lang: str = "en",
             primary_engine = engine                  # the non-Qwen primary (e.g. indictrans2 on arm E)
         translator = _TRANSLATORS.get(engine) or _TRANSLATORS["ollama_qwen"]
         out.extend(translator.translate(group, tgt_lang=tgt_lang))
-    out = _recover_via_qwen(items, out, tgt_lang, primary_engine)
+    out = _recover_via_qwen(items, out, tgt_lang, primary_engine, fallback_admit)
     return sorted(out, key=lambda o: o.i)
 
 
@@ -71,19 +75,23 @@ def _is_recoverable_reject(o: TranslationOut, primary_engine: str | None) -> boo
     return any("translation_unresolved" in w for w in (o.warnings or []))
 
 
-def _recover_via_qwen(items, out, tgt_lang, primary_engine):
+def _recover_via_qwen(items, out, tgt_lang, primary_engine, fallback_admit=None):
     """F3: recover non-transient primary rejects through the EXISTING Qwen translator. IndicTrans2 stays
     primary; only its non-transient rejects are re-tried on Qwen, Qwen's output is quality-validated, and
     valid results are merged by original item id (order + ids preserved → speaker/timestamps, which the
     caller keys by id, are untouched). Anything Qwen also fails stays honestly unresolved. Never silent:
-    a recovered item is tagged translation_recovered:indictrans2->qwen."""
+    a recovered item is tagged translation_recovered:indictrans2->qwen. The Qwen call is run under
+    fallback_admit (F4) so it is GPU-admitted with Qwen's own estimate (reentrant with the caller's slot)."""
+    import contextlib
     reject_ids = [o.i for o in out if _is_recoverable_reject(o, primary_engine)]
     if not reject_ids:
         return out
     src_by_i = {it.i: it for it in items}
     recover = [src_by_i[i] for i in reject_ids[:_FALLBACK_MAX] if i in src_by_i]
+    admit = fallback_admit if callable(fallback_admit) else (lambda: contextlib.nullcontext())
     try:
-        qout = {o.i: o for o in _TRANSLATORS["ollama_qwen"].translate(recover, tgt_lang=tgt_lang)}
+        with admit():                                # F4: Qwen fallback admitted under Qwen's estimate
+            qout = {o.i: o for o in _TRANSLATORS["ollama_qwen"].translate(recover, tgt_lang=tgt_lang)}
     except Exception:
         return out                                   # recovery is best-effort; originals (unresolved) stand
     merged = []

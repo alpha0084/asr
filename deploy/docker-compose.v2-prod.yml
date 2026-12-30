@@ -11,7 +11,10 @@
 # step 2 (activate, after gates pass):
 #   ASR_PIPELINE_VERSION=v2 ASR_V2_ENABLED=true V2_DURABLE_INGEST=true V2_SYNC_ACQUIRE_AT_ACCEPT=true \
 #     docker compose -f ... -f ... up -d app
-# Rollback: ASR_V2_ENABLED=false ASR_PIPELINE_VERSION=v1 docker compose -f ... -f ... up -d app
+# Rollback (Arm E): STOP the IndicTrans2 sidecar FIRST so its GPU memory is released, THEN restore V1:
+#   docker compose -f ... -f ... --profile arm-e stop indictrans2   # frees the sidecar's VRAM
+#   ASR_V2_ENABLED=false ASR_PIPELINE_VERSION=v1 docker compose -f ... -f ... up -d app
+# (Rollback needs neither the arm-e profile nor the sidecar; the base V1 app path is unchanged.)
 
 # Arm E adds the IndicTrans2 translation service. Bring the stack up WITH its profile so the sidecar starts:
 #   ASR_PIPELINE_VERSION=v2 ASR_V2_ENABLED=true V2_CANDIDATE=E INDICTRANS2_HF_CACHE=/host/path/to/hf-cache \

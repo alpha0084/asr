@@ -122,6 +122,10 @@ V2_PRIMARY_FULL_READINESS = os.getenv("V2_PRIMARY_FULL_READINESS", "false").stri
 V2_REQUIRE_TRANSLATION_SERVICE = os.getenv(
     "V2_REQUIRE_TRANSLATION_SERVICE", "true").strip().lower() in {"1", "true", "yes", "on"}
 V2_TRANSLATION_SERVICE_WAIT_S = float(os.getenv("V2_TRANSLATION_SERVICE_WAIT_S", "180"))
+# F4: IndicTrans2 runs in the sidecar but shares the physical GPU; the translate stage must reserve for ITS
+# inference, not Qwen's. Conservative, NON-ZERO incremental estimate (the sidecar's ~3.5GB residency is
+# already reflected in live free-VRAM; this covers the temporary inference spike + headroom). Box validates.
+V2_INDICTRANS2_VRAM_MB = int(os.getenv("V2_INDICTRANS2_VRAM_MB", "4500"))
 
 # --- Playground-comparison candidate configs (PLAYGROUND_VS_V2_RCA, controlled eval). Three independent
 # dimensions, each default = the DEPLOYED behaviour so production is unchanged until real-audio validation.

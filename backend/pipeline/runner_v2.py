@@ -605,10 +605,9 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     _tr_required = sum(1 for t in turns if t["text"].strip())
     tr_info = {"required": _tr_required, "translated": 0, "transient": False}
     try:
-        # pass the estimator CALLABLE so admission re-evaluates it after the lock / each poll — a stale
-        # pre-lock 5600 can't reject a call once Qwen is resident (400).
-        with gpu_slot(est_vram_mb=_env.ollama_incremental_est_mb, label="translate"):
-            tr_info = _translate_turns(turns) or tr_info
+        _tr_est, _fallback_admit = _translate_admission(gpu_slot)
+        with gpu_slot(est_vram_mb=_tr_est, label="translate"):
+            tr_info = _translate_turns(turns, fallback_admit=_fallback_admit) or tr_info
     except GpuAdmissionError as e:
         log.warning("V2 translation GPU admission REJECTED: %s", e, exc_info=True)   # full exception
         warnings_v2.append("translation_skipped:gpu_admission")
@@ -734,11 +733,37 @@ _TRANSIENT_TR_ERRORS = {"ReadTimeout", "ConnectTimeout", "ConnectError", "Connec
                         "GpuAdmissionError"}
 
 
-def _translate_turns(turns) -> dict:
-    """Attach text_translated via the translation router (held-constant Qwen). English turns pass
-    through. Failures leave text_translated empty with a turn warning. Returns a completeness summary
-    {required, translated, transient} so the caller can gate successful completion (P0.14): native text
-    is ALWAYS preserved; only the English side can be incomplete."""
+def _translate_admission(gpu_slot):
+    """F4: the translate stage's GPU-admission estimate + Qwen-fallback admitter, chosen by the resolved
+    translator. Qwen → its live RESIDENT-AWARE estimator (a stale pre-lock 5600 can't reject once Qwen is
+    resident), no separate fallback admitter. IndicTrans2 (Arm E) → a conservative, NON-ZERO sidecar
+    estimate for its inference spike, plus a fallback admitter that admits the Qwen RECOVERY under Qwen's
+    OWN estimate as a nested reentrant slot (the shared RLock makes the nesting deadlock-free). The 2000 MB
+    reserve + fail-closed behaviour live in gpu_slot and are untouched. Returns (est, fallback_admit)."""
+    if config.candidate_config()["translator"] == "indictrans2":
+        return (config.V2_INDICTRANS2_VRAM_MB,
+                lambda: gpu_slot(est_vram_mb=_env.ollama_incremental_est_mb, label="translate_fallback"))
+    return (_env.ollama_incremental_est_mb, None)
+
+
+def _reject_reason(w: str) -> str:
+    """A compact reason label from an unresolved warning — NO transcript text, just the cause."""
+    parts = w.split(":")
+    if "quality" in parts:
+        k = parts.index("quality")
+        return parts[k + 1] if len(parts) > k + 1 else "quality"
+    if "transient" in parts:
+        return "transient"
+    return parts[-1] if len(parts) > 1 else "unresolved"
+
+
+def _translate_turns(turns, fallback_admit=None) -> dict:
+    """Attach text_translated via the translation router. English passes through; the non-English engine is
+    config-selected (Arm E = IndicTrans2 with Qwen recovery). Failures leave text_translated empty with a
+    turn warning. Returns {required, translated, transient}; native text is ALWAYS preserved.
+
+    fallback_admit (F4): an optional GPU-admission context-manager FACTORY the router wraps around the Qwen
+    recovery call so the fallback is admitted under QWEN's estimate (not IndicTrans2's), reentrantly."""
     from ..engines.translation.base import TranslationItem
     from ..engines.translation.router import translate_items
     items, idx = [], []
@@ -754,7 +779,8 @@ def _translate_turns(turns) -> dict:
     _tr = config.candidate_config()["translator"]
     _overrides = {"_default": "indictrans2"} if _tr == "indictrans2" else None
     try:
-        out = {o.i: o for o in translate_items(items, tgt_lang="en", overrides=_overrides)}
+        out = {o.i: o for o in translate_items(items, tgt_lang="en", overrides=_overrides,
+                                               fallback_admit=fallback_admit)}
     except Exception as e:
         # the whole call raised (server unreachable before any per-window handling) — transient by type.
         for ti in idx:
@@ -762,14 +788,23 @@ def _translate_turns(turns) -> dict:
         return {"required": required, "translated": 0, "transient": type(e).__name__ in _TRANSIENT_TR_ERRORS}
     translated = 0
     transient = False                                     # P0.14 gap 1: decide from timeout/connection evidence
+    reasons: dict = {}                                    # reject-reason tally (no transcript text) for logs
+    engines: dict = {}                                    # actual engine per translated turn, aggregated
     for j, ti in enumerate(idx):
         o = out.get(j)
         txt = (o.text if o else "") or ""
         warns = list(o.warnings) if (o and o.warnings) else []
         turns[ti]["text_translated"] = txt
+        eng = getattr(o, "engine", None) if o else None
+        if eng:                                           # F3: record the ACTUAL engine per turn (INTERNAL;
+            turns[ti]["translation_engine"] = eng         # public/webhook serializers don't include it).
+            engines[eng] = engines.get(eng, 0) + 1
         unresolved = [w for w in warns if "translation_unresolved" in w]
         if warns:
             turns[ti]["quality_warnings"].append("translation_partial")
+        for w in unresolved:
+            r = _reject_reason(w)
+            reasons[r] = reasons.get(r, 0) + 1
         # P0.14 gap 2: a turn counts as translated ONLY if it has text AND no unresolved window — a
         # half-translated long turn is incomplete, not complete.
         if txt.strip() and not unresolved:
@@ -780,6 +815,9 @@ def _translate_turns(turns) -> dict:
         # check missed, so an IndicTrans2 outage errored at once instead of bounded-retrying like Qwen.
         if any("transient" in w.split(":") for w in unresolved):
             transient = True
+    # F3: log engine mix + reject reasons/counts — NEVER any transcript text.
+    log.info("V2 translation: required=%d translated=%d engines=%s rejects=%s", required, translated,
+             engines, reasons)
     return {"required": required, "translated": translated, "transient": transient}
 
 
