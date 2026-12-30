@@ -447,6 +447,7 @@ def claim_stage(stage: str) -> dict | None:
             UPDATE recordings SET {col}='running', updated_at=%s
             WHERE id = (SELECT id FROM recordings WHERE {col}='queued' AND status='done'
                         AND {_NOT_PAUSED}
+                        AND (next_attempt_at IS NULL OR next_attempt_at <= now())
                         ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
             RETURNING id, result_json, request_params
         """, (_now(),))

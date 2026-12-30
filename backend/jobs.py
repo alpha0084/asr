@@ -601,6 +601,21 @@ def _transcription_gpu_ready() -> bool:
     return _sidecar_ready(url) and not _translation_service_busy(url)
 
 
+def _stage_gpu_ready() -> bool:
+    """D2 recovery: a V2 summary/scorecard (Qwen) stage must not be CLAIMED while the external sidecar is
+    busy/uncertain — otherwise it would claim → be refused admission → requeue (churn). Only the sidecar
+    IDLE state matters here (these use Qwen, not IndicTrans2); the gpu_slot ext-busy gate still re-checks at
+    EXECUTION time in case readiness changes after claiming. Non-Arm-E / non-V2 → always ready."""
+    if not _use_v2() or config.candidate_config().get("translator") != "indictrans2":
+        return True
+    if not config.V2_REQUIRE_TRANSLATION_SERVICE:
+        return True
+    url = os.getenv("INDICTRANS2_SIDECAR_URL", "").strip()
+    if not url:
+        return False                                       # Arm E with no URL → unsafe
+    return not _translation_service_busy(url)
+
+
 def _process_one() -> bool:
     # Transcription pool: ingestion runs on its OWN pool (_ingest_loop), so acquisition capacity is
     # guaranteed and never starved by transcription. This pool only transcribes + runs stages.
@@ -611,14 +626,17 @@ def _process_one() -> bool:
         if claim:
             _run_transcribe(claim)
             return True
-    claim = db.claim_stage("summary")
-    if claim:
-        _run_stage(claim, "summary")
-        return True
-    claim = db.claim_stage("analytics")
-    if claim:
-        _run_stage(claim, "analytics")
-        return True
+    # D2: gate summary/scorecard claims on the sidecar being idle (avoids claim→refuse→requeue churn); a
+    # refusal after claiming is still recovered by _run_stage's bounded requeue.
+    if _stage_gpu_ready():
+        claim = db.claim_stage("summary")
+        if claim:
+            _run_stage(claim, "summary")
+            return True
+        claim = db.claim_stage("analytics")
+        if claim:
+            _run_stage(claim, "analytics")
+            return True
     return False
 
 
@@ -965,6 +983,7 @@ def _run_stage(claim, stage):
     # estimate. V1 is UNCHANGED (nullcontext). Single, non-nested acquisition → no deadlock. A fail-closed
     # admission raises → caught below → explicit stage error → re-triggerable (bounded retry preserved).
     import contextlib as _ctx
+    from .infrastructure.gpu_scheduler import GpuAdmissionError
     if _use_v2():
         from .infrastructure.gpu_scheduler import gpu_slot as _gpu_slot
         from .engines import _env as _v2env
@@ -991,10 +1010,31 @@ def _run_stage(claim, stage):
             _clear_live(jid)
             log.warning("%s generation failed for %s (%s) — explicit error, no success event", stage, jid, err)
         else:
-            db.set_recording(jid, result=result, **{f"{stage}_status": "done"})
+            # clear any D2 GPU-retry delay so a later chained stage on this recording isn't held back.
+            db.set_recording(jid, result=result, next_attempt_at=None, **{f"{stage}_status": "done"})
             _clear_live(jid)
             _record_run(jid, stage, params, result)
             webhooks.emit(get_job(jid), event)
+    except GpuAdmissionError as e:
+        # D2 recovery: a TEMPORARY GPU-admission refusal (sidecar busy/unavailable past the wait) is NOT a
+        # stage execution failure. Return the stage to 'queued' with a persisted backoff delay so it
+        # AUTO-RECOVERS when the GPU frees — survives restart, no tight loop, no duplicate (SKIP LOCKED +
+        # status flip), no premature error/success webhook. A SEPARATE bounded counter (not the execution
+        # retry budget); only after many refusals does it become an explicit error (never infinite).
+        attempts = int(p.get(f"_{stage}_gpu_retries") or 0) + 1
+        if attempts <= config.V2_STAGE_GPU_MAX_RETRIES:
+            p2 = dict(p); p2[f"_{stage}_gpu_retries"] = attempts
+            db.set_recording(jid, result=result, request_params=p2, next_attempt_at=_retry_at(attempts),
+                             **{f"{stage}_status": "queued"})
+            _clear_live(jid)
+            _wake.set()
+            log.info("%s GPU admission refused for %s (%s) — requeued %d/%d (temporary, no webhook)",
+                     stage, jid, type(e).__name__, attempts, config.V2_STAGE_GPU_MAX_RETRIES)
+            return
+        db.set_recording(jid, result=result,
+                         **{f"{stage}_status": f"error: gpu_unavailable after {attempts} retries"})
+        _clear_live(jid)
+        log.warning("%s GPU admission still refused for %s after %d retries — explicit error", stage, jid, attempts)
     except Exception as e:
         # an UNswallowed failure (e.g. missing turns) — same explicit error, transcript preserved.
         db.set_recording(jid, result=result, **{f"{stage}_status": f"error: {type(e).__name__}: {e}"})

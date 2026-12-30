@@ -127,11 +127,20 @@ lock. Fix, using the existing admission architecture:
   **fail-closed**, non-terminating — workers just retry. Only the transcribe claim is gated, so queued
   summary/analytics and ingestion are never blocked; autoscaling can't bypass it (gate is at the claim path).
   Maintenance pause / restart recovery unchanged.
-- **D2 (summary/scorecard admission):** V2 summary + scorecard now run inside a `gpu_slot` labelled
+- **D2 (summary/scorecard admission):** V2 summary + scorecard run inside a `gpu_slot` labelled
   `summary`/`analytics` (Qwen estimate) → subject to the external-busy gate, so neither can start while the
-  sidecar is busy/uncertain. Single non-nested acquisition (no deadlock); a fail-closed admission → explicit
-  stage error → re-triggerable (bounded retry preserved). **V1 is unchanged** (no gpu_slot); prompts /
-  generation params / result formats untouched.
+  sidecar is busy/uncertain. Single non-nested acquisition (no deadlock). **V1 is unchanged** (no gpu_slot);
+  prompts / generation params / result formats untouched.
+- **D2 recovery (auto-recover from temporary admission refusal):** a GPU-admission refusal (sidecar busy/
+  unavailable past the 120 s wait) is now distinguished from a genuine execution failure. `_run_stage`
+  catches `GpuAdmissionError` and returns the stage to **`queued` with a persisted backoff delay**
+  (`next_attempt_at`, via `_retry_at`) and a SEPARATE bounded counter (`_{stage}_gpu_retries`, max
+  `V2_STAGE_GPU_MAX_RETRIES`=60) in the preserved request params — so it **auto-recovers** when the GPU
+  frees, **survives restart**, and emits **no premature error/success webhook**. `claim_stage` now honours
+  `next_attempt_at` (no tight loop; SKIP LOCKED + status flip prevent duplicates); `_process_one` also
+  pre-gates stage claims on the sidecar being idle (avoids claim→refuse churn) while the `gpu_slot` gate
+  still re-checks at execution. Genuine execution failures still error immediately (own path, not the
+  GPU-retry budget); the normal completion webhook fires on success; maintenance pause preserved.
 - **D3 (strict idle):** `_translation_service_busy` treats the sidecar as idle ONLY when `ready is True`
   AND `busy is False` (both explicit booleans). `{}`, missing fields, wrong types, malformed JSON, HTTP
   failure and unreachable all **fail closed (busy)**.

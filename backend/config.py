@@ -127,6 +127,11 @@ V2_TRANSLATION_SERVICE_WAIT_S = float(os.getenv("V2_TRANSLATION_SERVICE_WAIT_S",
 # 2,614 MB + incremental peak 6,180 MB ≈ 8,800 MB total. The incremental admission estimate is raised from
 # 4,500 to Box's recommended 7,000 MB; the 2,000 MB reserve is preserved by gpu_slot. Still configurable.
 V2_INDICTRANS2_VRAM_MB = int(os.getenv("V2_INDICTRANS2_VRAM_MB", "7000"))
+# D2 recovery: a V2 summary/scorecard GPU-admission REFUSAL (sidecar busy/unavailable past the admission
+# wait) is TEMPORARY — the stage is bounded-requeued (persisted, with backoff) this many times before it
+# becomes an explicit error, so it auto-recovers when the GPU frees without a tight loop or an infinite one.
+# Separate from execution-failure handling (those still error at once). Generous: spans a long outage.
+V2_STAGE_GPU_MAX_RETRIES = int(os.getenv("V2_STAGE_GPU_MAX_RETRIES", "60"))
 
 # --- Playground-comparison candidate configs (PLAYGROUND_VS_V2_RCA, controlled eval). Three independent
 # dimensions, each default = the DEPLOYED behaviour so production is unchanged until real-audio validation.

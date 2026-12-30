@@ -154,7 +154,8 @@ def test_d2_v2_summary_blocked_while_sidecar_busy():
          mock.patch.object(jobs, "_clear_live"):
         jobs._run_stage({"id": "j", "result_json": {}, "request_params": {}}, "summary")
     ck(ran["add"] == 0, "Qwen summary did NOT run while the sidecar was busy (admission rejected first)")
-    ck("error" in str(statuses.get("summary_status", "")), f"blocked stage → explicit error (re-triggerable): {statuses}")
+    # D2 recovery: a temporary admission refusal REQUEUES the stage (auto-recovers), it does NOT error.
+    ck(statuses.get("summary_status") == "queued", f"blocked stage → requeued for auto-recovery: {statuses}")
 
 
 def test_d2_v1_summary_no_gpu_slot():
@@ -173,6 +174,100 @@ def test_d2_v1_summary_no_gpu_slot():
          mock.patch.object(jobs.webhooks, "emit"):
         jobs._run_stage({"id": "j", "result_json": {"summary": {}}, "request_params": {}}, "summary")
     ck(labels == [], "V1 summary does NOT acquire a gpu_slot (behaviour unchanged)")
+
+
+# ================= D2 recovery: temporary admission refusal auto-recovers =================
+import contextlib  # noqa: E402
+from backend.infrastructure.gpu_scheduler import GpuAdmissionError  # noqa: E402
+
+
+@contextlib.contextmanager
+def _refuse_slot(est_vram_mb=0, label="", **k):
+    raise GpuAdmissionError(f"gpu_slot[{label}]: external translation service still busy")
+    yield
+
+
+def _run_stage_capture(stage, p=None, admit_refuses=True, add_ok=True):
+    """Drive _run_stage with the GPU slot refusing (or admitting) and capture the DB writes + webhook."""
+    writes, emits = [], []
+    slot = _refuse_slot if admit_refuses else (lambda **k: contextlib.nullcontext())
+
+    def _add(result, **k):
+        result["summary"] = {"summary": "ok"}
+        result["analytics"] = {"scorecard": [{"x": 1}], "overall_score": 80}
+    with mock.patch.object(jobs, "_use_v2", lambda: True), \
+         mock.patch("backend.infrastructure.gpu_scheduler.gpu_slot", slot), \
+         mock.patch.object(jobs.runner, "add_summary", _add), \
+         mock.patch.object(jobs.runner, "add_analytics", lambda result, **k: _add(result)), \
+         mock.patch.object(jobs.db, "set_recording", side_effect=lambda jid, **kw: writes.append(kw)), \
+         mock.patch.object(jobs, "_record_run"), mock.patch.object(jobs, "get_job", return_value={}), \
+         mock.patch.object(jobs, "_clear_live"), mock.patch.object(jobs, "_wake", types.SimpleNamespace(set=lambda: None)), \
+         mock.patch.object(jobs.webhooks, "emit", side_effect=lambda job, ev: emits.append(ev)):
+        jobs._run_stage({"id": "j", "result_json": {}, "request_params": (p or {})}, stage)
+    return writes, emits
+
+
+def test_d2rec_refused_summary_requeues_not_errors_no_webhook():
+    writes, emits = _run_stage_capture("summary", admit_refuses=True)
+    last = writes[-1]
+    ck(last.get("summary_status") == "queued", f"temporary refusal → requeued, not error: {last}")
+    ck(last.get("next_attempt_at") is not None, "persisted retry delay set (survives restart, backoff)")
+    ck(last.get("request_params", {}).get("_summary_gpu_retries") == 1, "separate bounded GPU-retry counter")
+    ck(emits == [], "NO premature error/success webhook on temporary refusal")
+
+
+def test_d2rec_refused_scorecard_requeues():
+    writes, _ = _run_stage_capture("analytics", admit_refuses=True)
+    last = writes[-1]
+    ck(last.get("analytics_status") == "queued" and last.get("next_attempt_at") is not None,
+       f"scorecard refusal → requeued with delay: {last}")
+    ck(last.get("request_params", {}).get("_analytics_gpu_retries") == 1, "analytics GPU-retry counter")
+
+
+def test_d2rec_recovers_when_service_becomes_idle():
+    # after N refusals the counter grows; once the slot admits, the stage completes + emits the normal event
+    writes, emits = _run_stage_capture("summary", p={"_summary_gpu_retries": 5}, admit_refuses=False)
+    last = writes[-1]
+    ck(last.get("summary_status") == "done", f"admits when idle → completes: {last}")
+    ck(last.get("next_attempt_at") is None, "retry delay cleared on success")
+    ck(emits == ["summarized"], f"the EXISTING completion webhook fires on success: {emits}")
+
+
+def test_d2rec_bounded_retries_then_error():
+    # at the retry ceiling, a further refusal becomes an explicit error (never an infinite loop)
+    writes, emits = _run_stage_capture("summary", p={"_summary_gpu_retries": config.V2_STAGE_GPU_MAX_RETRIES},
+                                       admit_refuses=True)
+    last = writes[-1]
+    ck("error" in str(last.get("summary_status", "")) and "gpu_unavailable" in str(last.get("summary_status")),
+       f"exhausted GPU retries → explicit error (bounded): {last}")
+    ck(emits == [], "still no webhook on the bounded GPU error")
+
+
+def test_d2rec_genuine_execution_error_unchanged():
+    # a REAL execution failure (not admission) still errors at once — does NOT consume the GPU-retry path
+    writes = []
+    def _boom(result, **k):
+        raise RuntimeError("missing turns")
+    with mock.patch.object(jobs, "_use_v2", lambda: True), \
+         mock.patch("backend.infrastructure.gpu_scheduler.gpu_slot", lambda **k: contextlib.nullcontext()), \
+         mock.patch.object(jobs.runner, "add_summary", _boom), \
+         mock.patch.object(jobs.db, "set_recording", side_effect=lambda jid, **kw: writes.append(kw)), \
+         mock.patch.object(jobs, "_clear_live"):
+        jobs._run_stage({"id": "j", "result_json": {}, "request_params": {}}, "summary")
+    last = writes[-1]
+    ck("error: RuntimeError" in str(last.get("summary_status", "")), f"genuine failure → immediate error: {last}")
+    ck("_summary_gpu_retries" not in (last.get("request_params") or {}), "genuine failure does NOT use the GPU-retry budget")
+
+
+def test_d2rec_stage_claim_gated_until_sidecar_idle():
+    # _process_one must not CLAIM a stage while the sidecar is busy (avoids claim→refuse→requeue churn)
+    claimed = []
+    with mock.patch.object(jobs, "_transcription_gpu_ready", lambda: True), \
+         mock.patch.object(jobs.db, "claim_transcribe", lambda: None), \
+         mock.patch.object(jobs, "_stage_gpu_ready", lambda: False), \
+         mock.patch.object(jobs.db, "claim_stage", side_effect=lambda s: claimed.append(s)):
+        did = jobs._process_one()
+    ck(claimed == [] and did is False, "no stage claimed while the sidecar is busy (re-tried later)")
 
 
 if __name__ == "__main__":
