@@ -95,11 +95,16 @@ def test_expired_queued_request_does_not_infer(monkeypatched=None):
                 holder_go.set()
                 time.sleep(0.4)                     # hold well past the 0.05s deadline
         h = threading.Thread(target=holder); h.start(); holder_go.wait()
-        out = t.translate_items([{"i": 0, "text": "hello", "src_lang": "mal_Mlym"}], "eng_Latn")
+        raised = None
+        try:
+            t.translate_items([{"i": 0, "text": "hello", "src_lang": "mal_Mlym"}], "eng_Latn")
+        except S.DeadlineExceeded as e:
+            raised = e
         h.join(timeout=5)
     finally:
         S.REQUEST_DEADLINE_S = old
-    ck(out == [{"i": 0, "text": ""}], f"expired queued request returns blank (unresolved): {out}")
+    # S9: an expired-queued request raises DeadlineExceeded (→ 503, transient), not a silent blank 200.
+    ck(raised is not None, "expired queued request raises DeadlineExceeded (→503)")
     ck(inferred["n"] == 0, "an expired queued request MUST NOT begin inference")
 
 

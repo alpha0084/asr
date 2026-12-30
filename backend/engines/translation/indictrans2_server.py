@@ -45,6 +45,35 @@ class _Oversize(Exception):
     """Internal signal: a batch's tokenised length exceeds MAX_TOKENS → split instead of truncating (S2)."""
 
 
+class TransientServiceError(Exception):
+    """S9: a transient service condition the CLIENT should RETRY (→ HTTP 503), not a per-item content
+    failure. Covers infrastructure errors and deadline expiry — never silently returned as blank 200."""
+
+
+class DeadlineExceeded(TransientServiceError):
+    """S9: the request's execution/queue deadline elapsed → 503 (transient). Expired requests never infer."""
+
+
+# S9: supported IndicTrans2 SOURCE languages (FLORES-200 codes). An item whose src is outside this set is
+# UNSUPPORTED → that one item is left blank (HTTP 200), NOT a 500 for the whole request. eng_Latn is the
+# target, not an indic-en source. Overridable via env for a model with a different language set.
+_SUPPORTED_SRC = set((os.getenv(
+    "INDICTRANS2_SRC_LANGS",
+    "mal_Mlym,hin_Deva,tam_Taml,tel_Telu,kan_Knda,ben_Beng,mar_Deva,guj_Gujr,pan_Guru,"
+    "ory_Orya,asm_Beng,urd_Arab,npi_Deva,san_Deva")).replace(" ", "").split(","))
+
+
+def _is_infra_error(e: BaseException) -> bool:
+    """True for GPU / infrastructure failures (CUDA OOM, device, allocator) — these must propagate as 503
+    (transient), never be swallowed into a blank 200. Distinct from content/oversize failures."""
+    name = type(e).__name__.lower()
+    if "outofmemory" in name or "cudaerror" in name:
+        return True
+    msg = str(e).lower()
+    return any(s in msg for s in ("out of memory", "cuda", "cublas", "cudnn", "device-side assert",
+                                  "no kernel image", "illegal memory", "device error"))
+
+
 # ---------------- pure splitting (no torch) — unit-testable ----------------
 def _split_sentences(text: str) -> list[str]:
     parts = _SENT_BOUNDARY.split((text or "").strip())
@@ -149,13 +178,15 @@ class Translator:
                             for h in halves if h).strip()
         try:
             return self._generate_batch([text], src_lang, tgt_lang)[0]
-        except Exception:
+        except Exception as e:
+            if _is_infra_error(e):
+                raise                                      # S9: infra failure → 503, never a blank 200
             if depth < MAX_SPLIT_DEPTH and len(words) > 1:
                 mid = len(words) // 2
                 halves = [" ".join(words[:mid]), " ".join(words[mid:])]
                 return " ".join(self._translate_one(h, src_lang, tgt_lang, depth + 1)
                                 for h in halves if h).strip()
-            return ""
+            return ""                                      # genuine content failure → blank (HTTP 200)
 
     def _translate_pieces(self, pieces: list[str], src_lang: str, tgt_lang: str, deadline=None) -> list[str]:
         """Translate pre-split pieces. Sort by CHARACTER LENGTH before batching for efficient padding (#5),
@@ -169,7 +200,8 @@ class Translator:
         out = [""] * n
         for batch_idx in _chunks(order, BATCH_SIZE):
             if deadline is not None and _time.monotonic() > deadline:
-                break                                              # bound GPU occupancy; rest stay unresolved
+                # S9: execution deadline exceeded → transient 503, NOT a partial/blank 200.
+                raise DeadlineExceeded("translation execution deadline exceeded")
             texts = [pieces[k] for k in batch_idx]
             try:
                 if self._token_len(texts, src_lang, tgt_lang) > MAX_TOKENS:
@@ -177,37 +209,37 @@ class Translator:
                 res = self._generate_batch(texts, src_lang, tgt_lang)
                 for k, r in zip(batch_idx, res):
                     out[k] = r
-            except Exception:
-                for k in batch_idx:                                # retry each item (recursive-halve inside)
+            except Exception as e:
+                if _is_infra_error(e):
+                    raise                                          # S9: infra failure → 503, never blank 200
+                for k in batch_idx:                                # content/oversize → per-item (recursive-halve)
                     out[k] = self._translate_one(pieces[k], src_lang, tgt_lang)
         return out
-
-    @staticmethod
-    def _blank(items: list[dict]) -> list[dict]:
-        """All items blank (→ unresolved upstream) — used when a queued request expires before inference."""
-        return [{"i": it.get("i"), "text": ""} for it in items]
 
     def translate_items(self, items: list[dict], tgt_lang: str) -> list[dict]:
         """S8: serialize the ENTIRE request under ONE lock (the shared IndicProcessor's pre/post queue state
         is NOT concurrency-safe). The deadline starts at request ARRIVAL (before waiting for the lock); lock
         acquisition is bounded by the remaining deadline; the deadline is rechecked after acquiring — a
-        request that expired while queued does NOT begin inference. The lock is released on every path, and
-        the processor is rebuilt after an exception so the next request starts from clean state."""
+        request that expired (arrival / queued / post-acquire) raises DeadlineExceeded (S9: → 503, transient)
+        and NEVER begins inference. The lock is released on every path, and the processor is rebuilt after a
+        non-transient exception so the next request starts from clean state."""
         import time as _time
         if not items:
             return []
         deadline = (_time.monotonic() + REQUEST_DEADLINE_S) if REQUEST_DEADLINE_S > 0 else None
         remaining = (deadline - _time.monotonic()) if deadline is not None else None
         if remaining is not None and remaining <= 0:
-            return self._blank(items)                      # already expired on arrival
+            raise DeadlineExceeded("request expired on arrival")           # S9: → 503
         if not self._lock.acquire(timeout=(remaining if remaining is not None else -1)):
-            return self._blank(items)                      # couldn't get the lock in time → don't infer
+            raise DeadlineExceeded("request expired waiting for the translation lock")   # S9: → 503
         try:
             if deadline is not None and _time.monotonic() > deadline:
-                return self._blank(items)                  # expired WHILE queued → skip inference entirely
+                raise DeadlineExceeded("request expired while queued")     # S9: → 503, no inference
             return self._translate_locked(items, tgt_lang, deadline)
+        except TransientServiceError:
+            raise                                          # deadline/transient — not processor corruption
         except Exception:
-            if self._ip_factory is not None:               # exception may have left pre/post queue state
+            if self._ip_factory is not None:               # a real error may have left pre/post queue state
                 try:
                     self._ip = self._ip_factory()          # dirty — rebuild a CLEAN processor for the next request
                 except Exception:
@@ -225,7 +257,9 @@ class Translator:
         for it in items:
             src = (it.get("src_lang") or "").strip()
             text = it.get("text") or ""
-            ps = pieces_for(text) if (src and text.strip()) else []
+            # S9: an UNKNOWN/unsupported source language leaves ONLY this item blank (0 pieces) — it does not
+            # fail the whole request (no 500). Valid items still translate; ids/order preserved.
+            ps = pieces_for(text) if (src in _SUPPORTED_SRC and text.strip()) else []
             spans.append((it.get("i"), src, len(flat), len(ps)))
             flat.extend(ps)
         translated = [""] * len(flat)
@@ -303,8 +337,18 @@ def create_app(translator: "Translator | None" = None, load_on_startup: bool = T
 
     @app.post("/translate")
     def translate(req: TranslateRequest):
+        from fastapi import HTTPException
         items = [{"i": it.i, "text": it.text, "src_lang": it.src_lang} for it in req.items]
-        return {"items": tr.translate_items(items, req.tgt_lang or "eng_Latn")}
+        try:
+            return {"items": tr.translate_items(items, req.tgt_lang or "eng_Latn")}
+        except TransientServiceError as e:
+            # S9: deadline / queue expiry → 503 so the client's existing retry treats it as transient.
+            raise HTTPException(status_code=503, detail=f"translation temporarily unavailable: {e}")
+        except Exception as e:
+            if _is_infra_error(e):                         # S9: CUDA OOM / GPU failure → 503 (transient)
+                raise HTTPException(status_code=503,
+                                    detail=f"translation infrastructure error: {type(e).__name__}")
+            raise                                          # anything truly unexpected → 500 (unchanged)
 
     return app
 
