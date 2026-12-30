@@ -1,18 +1,23 @@
-# IndicTrans2 translation sidecar — isolated transformers 4.38.2 (Phase 5 only).
-# Separate from Dockerfile.v2 precisely because IndicTrans2 breaks on transformers >=4.51
-# and 5.x, which the V2 engine image uses for Indic-Transcribe Core.
+# IndicTrans2 translation SIDECAR — isolated transformers 4.46.3 (Arm E only).
+# Separate from Dockerfile.v2 precisely because IndicTrans2 breaks on transformers >=4.51 / 5.x, which the
+# V2 engine image uses for Indic-Transcribe Core. Serves POST /translate + GET /health to app-v2.
 ARG BASE=pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime
 FROM ${BASE}
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg ca-certificates git && rm -rf /var/lib/apt/lists/*
+    ffmpeg ca-certificates git curl && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY requirements-indictrans2.txt .
 RUN pip install --no-cache-dir -r requirements-indictrans2.txt
 
-ENV HF_HOME=/app/data/hf XDG_CACHE_HOME=/app/data/cache HF_HUB_DISABLE_XET=1
-COPY backend/engines/translation/ ./backend/engines/translation/
+# OFFLINE — the pinned snapshot is mounted read-only (see compose); never download at runtime.
+ENV HF_HOME=/app/data/hf XDG_CACHE_HOME=/app/data/cache HF_HUB_DISABLE_XET=1 \
+    HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 INDICTRANS2_PORT=8081
+COPY backend/ ./backend/
 
-# A thin FastAPI app (added in Phase 5) exposes POST /translate consumed by app-v2.
-CMD ["sleep", "infinity"]
+# Readiness flips true only after the model loads + warms up (GET /health → ready:true).
+HEALTHCHECK --interval=15s --timeout=5s --start-period=180s --retries=20 \
+    CMD curl -fsS http://localhost:8081/health | grep -q '"ready": true' || exit 1
+
+CMD ["sh", "-c", "uvicorn backend.engines.translation.indictrans2_server:app --host 0.0.0.0 --port ${INDICTRANS2_PORT:-8081}"]
