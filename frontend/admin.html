@@ -68,7 +68,30 @@
   #main{flex:1;min-width:0;display:flex;flex-direction:column}
   #topbar{display:flex;align-items:center;gap:12px;padding:14px 22px;border-bottom:1px solid var(--line);position:sticky;top:0;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(8px);z-index:8}
   #topbar #ham{display:none}
-  #content{padding:22px;max-width:1180px;width:100%;margin:0 auto}
+  #content{padding:22px;max-width:1680px;width:100%;margin:0 auto}
+  #shell.rail #side{width:62px;padding:16px 8px}
+  #shell.rail #side .navitem span:not(.ic),#shell.rail #side .brand span:not(.dot),
+  #shell.rail #side .foot #whoami,#shell.rail #side .foot button span{display:none}
+  #shell.rail #side .navitem{justify-content:center}
+  #collapse{display:inline-flex}
+  @media (max-width:860px){#collapse{display:none}}
+  /* analytics */
+  .chartgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:14px}
+  .chartcard{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px;box-shadow:var(--shadow);min-width:0}
+  .chartcard h3{display:flex;justify-content:space-between;align-items:center}
+  .chartbox{width:100%;height:260px}
+  .chartcard.wide{grid-column:1/-1}.chartcard.wide .chartbox{height:300px}
+  .nodata{height:260px;display:flex;align-items:center;justify-content:center;color:var(--muted);
+    font-size:13px;border:1px dashed var(--line);border-radius:10px;text-align:center;padding:12px}
+  .vchip{font-size:11px;font-weight:600;padding:2px 9px;border-radius:20px;border:1px solid var(--line);white-space:nowrap}
+  .v-ok{color:var(--good);border-color:var(--good)}.v-hist{color:var(--warn);border-color:var(--warn)}
+  .v-na{color:var(--muted)}.v-unres{color:var(--err);border-color:var(--err)}
+  .statepanel{padding:40px;text-align:center;color:var(--muted)}
+  .statepanel .big{font-size:15px;color:var(--text);margin-bottom:6px;font-weight:600}
+  /* bilingual turn */
+  .dt-turn{display:grid;grid-template-columns:96px 110px 1fr 1fr;gap:10px;padding:9px 0;border-top:1px solid var(--line);align-items:start}
+  .dt-turn .col-h{font-size:11px;text-transform:uppercase;letter-spacing:.03em;color:var(--muted);font-weight:600}
+  @media (max-width:720px){.dt-turn{grid-template-columns:1fr}}
   /* dashboard */
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin-bottom:16px}
   .metric{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px;box-shadow:var(--shadow)}
@@ -137,6 +160,7 @@
   <div id="main">
     <div id="topbar">
       <button class="ghost sm" id="ham" onclick="toggleNav()">☰</button>
+      <button class="ghost sm" id="collapse" onclick="toggleRail()" title="Collapse sidebar">⇔</button>
       <h1 id="ptitle">Dashboard</h1>
       <span id="livepill" class="chip" style="margin-left:auto"></span>
     </div>
@@ -177,11 +201,21 @@ async function doLogout(){ try{await api("/logout",{method:"POST"})}catch(e){} M
 
 /* ---------- nav / layout ---------- */
 const NAV2=[
-  ["dashboard","Dashboard","📊"],["containers","Containers","🐳"],["queue","Queue","🧵"],
+  ["dashboard","Dashboard","📊"],["analytics","Analytics","📈"],["containers","Containers","🐳"],["queue","Queue","🧵"],
   ["capacity","Capacity","⏱️"],["recordings","Recordings","🎙️"],["models","Models","🧠"],
   ["scorecard","Scorecard","✅"],["summary","Summary","📝"],["webhooks","Webhooks","🔔"],
   ["keys","API Keys","🔑"],["admins","Admins","👥"]
 ];
+/* Lazy-load the vendored (pinned, self-hosted) ECharts only when a chart view is first opened. */
+let _echartsP=null;
+function loadECharts(){
+  if(window.echarts) return Promise.resolve(window.echarts);
+  if(_echartsP) return _echartsP;
+  _echartsP=new Promise((res,rej)=>{ const s=document.createElement("script");
+    s.src="/admin/vendor/echarts-5.5.1.min.js"; s.onload=()=>res(window.echarts);
+    s.onerror=()=>rej(new Error("Could not load the charting library")); document.head.appendChild(s); });
+  return _echartsP;
+}
 let cur="dashboard", timers=[];
 function clearTimers(){timers.forEach(t=>clearInterval(t));timers=[]}
 function renderNav(){
@@ -190,10 +224,15 @@ function renderNav(){
 }
 function toggleNav(force){const s=el("side"),sc=el("scrim");const open=force===undefined?!s.classList.contains("open"):force;
   s.classList.toggle("open",open);sc.classList.toggle("open",open)}
+function toggleRail(){ const on=el("shell").classList.toggle("rail");
+  try{ localStorage.setItem("asr_rail",on?"1":"0"); }catch(e){}
+  // charts need a resize when the content width changes
+  setTimeout(()=>{ (window._charts||[]).forEach(c=>{try{c.resize()}catch(e){}}); },260); }
 function go(k){ cur=k; clearTimers(); toggleNav(false); el("detail").innerHTML="";
+  if(typeof _disposeCharts==="function") _disposeCharts();   // free any analytics charts when leaving
   document.querySelectorAll(".navitem").forEach(t=>t.classList.toggle("active",t.dataset.k===k));
   const t=NAV2.find(n=>n[0]===k); el("ptitle").textContent=t?t[1]:"";
-  ({dashboard:viewDashboard,containers:viewContainers,queue:viewQueue,capacity:viewCapacity,
+  ({dashboard:viewDashboard,analytics:viewAnalyticsDash,containers:viewContainers,queue:viewQueue,capacity:viewCapacity,
     recordings:viewRecordings,models:viewModels,scorecard:viewScorecard,
     summary:viewSummary,webhooks:viewWebhooks,keys:viewKeys,admins:viewAdmins}[k])();
 }
@@ -316,6 +355,143 @@ async function toggleAutoscale(){
   }catch(e){
     const d=_errDetail(e); msg.className="err"; msg.textContent="✗ "+d; el("conc_auto").checked=!on; toast(d,true);
   }
+}
+
+/* ---------- analytics (B2): charts over the vendored ECharts ---------- */
+let anFrom="", anTo="";
+function _themeColors(){ const s=getComputedStyle(document.documentElement);
+  return {text:s.getPropertyValue("--text").trim(),muted:s.getPropertyValue("--muted").trim(),
+    line:s.getPropertyValue("--line").trim(),panel2:s.getPropertyValue("--panel2").trim(),
+    accent:s.getPropertyValue("--accent").trim(),good:s.getPropertyValue("--good").trim(),
+    warn:s.getPropertyValue("--warn").trim(),err:s.getPropertyValue("--err").trim()}; }
+function _anPreset(kind){ const [f,t]=_presetRange(kind); anFrom=f;anTo=t;
+  if(el("anFrom"))el("anFrom").value=f; if(el("anTo"))el("anTo").value=t; loadAnalytics(); }
+function _anSyncHl(){ let match=""; for(const k of ['all','today','7d','30d','month']){ const [f,t]=_presetRange(k); if(f===anFrom&&t===anTo){match=k;break;} }
+  for(const k of ['all','today','7d','30d','month']){ const e=el('an_'+k); if(e) e.classList.toggle('active',k===match); } }
+function anApply(){ anFrom=el("anFrom").value||""; anTo=el("anTo").value||""; loadAnalytics(); }
+function viewAnalyticsDash(){
+  if(!anFrom&&!anTo){ const [f,t]=_presetRange('30d'); anFrom=f; anTo=t; }   // default: last 30d
+  el("view").innerHTML=`<div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+      <h2 style="margin:0">Analytics</h2>
+      <div class="fbar">
+        <span class="muted" style="font-size:12px;font-weight:600">📅 (IST)</span>
+        <span class="rpill" id="an_today" onclick="_anPreset('today')">Today</span>
+        <span class="rpill" id="an_7d" onclick="_anPreset('7d')">7d</span>
+        <span class="rpill" id="an_30d" onclick="_anPreset('30d')">30d</span>
+        <span class="rpill" id="an_month" onclick="_anPreset('month')">Month</span>
+        <span class="rpill" id="an_all" onclick="_anPreset('all')">All</span>
+        <span class="fdiv"></span>
+        <input id="anFrom" type="date" style="width:auto;padding:6px 9px" onchange="anApply()">
+        <span class="muted">→</span>
+        <input id="anTo" type="date" style="width:auto;padding:6px 9px" onchange="anApply()">
+        <button class="ghost sm" onclick="loadAnalytics()">↻ Refresh</button>
+      </div>
+    </div>
+    <p class="muted" style="font-size:12px;margin:8px 0 0">Day buckets are IST. Charts show <b>no data</b> when a metric is unavailable — distinct from a real zero. Resource usage is a current snapshot; historical time-series is not retained.</p>
+  </div>
+  <div id="an_body"><div class="statepanel"><span class="spin"></span> Loading analytics…</div></div>`;
+  el("anFrom").value=anFrom; el("anTo").value=anTo;
+  loadAnalytics();
+}
+window._charts=[];
+function _disposeCharts(){ (window._charts||[]).forEach(c=>{try{c.dispose()}catch(e){}}); window._charts=[]; }
+function _noData(block){ const r=block&&block.reason==="query_unavailable"?"Metric unavailable":"No data in range";
+  return `<div class="nodata">${r}</div>`; }
+function _cardHtml(id,title,chip){ return `<div class="chartcard" id="wrap_${id}"><h3>${title}${chip?`<span class="vchip ${chip.cls}">${chip.txt}</span>`:""}</h3><div id="ch_${id}"></div></div>`; }
+async function loadAnalytics(){
+  _anSyncHl();
+  const qs=new URLSearchParams({tz:"Asia/Kolkata"});
+  if(anFrom)qs.set("date_from",anFrom); if(anTo)qs.set("date_to",anTo);
+  let a; try{ a=await api("/analytics?"+qs.toString()); }
+  catch(e){ el("an_body").innerHTML=`<div class="statepanel"><div class="big">Could not load analytics</div><div>${esc(_errDetail(e))}</div><button class="ghost sm" style="margin-top:10px" onclick="loadAnalytics()">Retry</button></div>`; return; }
+  let ec; try{ ec=await loadECharts(); }
+  catch(e){ el("an_body").innerHTML=`<div class="statepanel"><div class="big">Charts unavailable</div><div>${esc(e.message)}</div></div>`; return; }
+  _disposeCharts();
+  el("an_body").innerHTML=`<div class="chartgrid">
+    ${_cardHtml("thru","Throughput (recordings / day)")}
+    ${_cardHtml("status","Status")}
+    ${_cardHtml("proc","Processing time (s)")}
+    ${_cardHtml("stages","Avg stage time (s)")}
+    ${_cardHtml("lang","Languages")}
+    ${_cardHtml("engine","Engine / model usage")}
+    ${_cardHtml("trans","Translation completeness")}
+    ${_cardHtml("transc","Transcription completeness")}
+    ${_cardHtml("wh","Webhook delivery")}
+    ${_cardHtml("qa","Avg QA score")}
+    ${_cardHtml("res","Resource usage (now)")}
+  </div>`;
+  const C=_themeColors(); const t=window._charts;
+  const base={textStyle:{color:C.text},grid:{left:44,right:16,top:28,bottom:28},
+    tooltip:{trigger:"item",backgroundColor:C.panel2,borderColor:C.line,textStyle:{color:C.text}},
+    legend:{textStyle:{color:C.muted},top:0}};
+  const mk=(id,opt)=>{ const box=el("ch_"+id); if(!box)return; box.className="chartbox";
+    const c=ec.init(box,null,{renderer:"canvas"}); c.setOption(opt); t.push(c); };
+  const na=(id,block)=>{ const box=el("ch_"+id); if(box){ box.outerHTML=_noData(block); } };
+  const ok=b=>b&&b.available;
+  const axis=(cat)=>({xAxis:{type:"category",data:cat,axisLabel:{color:C.muted},axisLine:{lineStyle:{color:C.line}}},
+                     yAxis:{type:"value",axisLabel:{color:C.muted},splitLine:{lineStyle:{color:C.line}}}});
+
+  // throughput — stacked bars by status
+  (function(){ const b=a.throughput; const W=el("wrap_thru"); if(W)W.classList.add("wide");
+    if(!ok(b))return na("thru",b);
+    const series=Object.entries(b.series).map(([st,data],i)=>({name:st,type:"bar",stack:"s",
+      data,itemStyle:{color:_PALETTE[i%_PALETTE.length]}}));
+    mk("thru",{...base,tooltip:{trigger:"axis",backgroundColor:C.panel2,borderColor:C.line,textStyle:{color:C.text}},
+      ...axis(b.days),series}); })();
+  // status pie
+  (function(){ const b=a.status; if(!ok(b))return na("status",b);
+    mk("status",{...base,series:[{type:"pie",radius:["42%","70%"],data:b.items.map((x,i)=>({name:x.label,value:x.count,itemStyle:{color:_PALETTE[i%_PALETTE.length]}})),label:{color:C.muted}}]}); })();
+  // processing seconds — summary bars
+  (function(){ const b=a.processing_seconds; if(!ok(b))return na("proc",b);
+    mk("proc",{...base,tooltip:{trigger:"axis",backgroundColor:C.panel2,borderColor:C.line,textStyle:{color:C.text}},
+      ...axis(["avg","p50","p90","max"]),series:[{type:"bar",data:[b.avg,b.p50,b.p90,b.max],
+      itemStyle:{color:C.accent}}]}); })();
+  // stage timings
+  (function(){ const b=a.stage_timings; if(!ok(b)||!b.avg||!Object.keys(b.avg).length)return na("stages",b);
+    const ks=Object.keys(b.avg); mk("stages",{...base,tooltip:{trigger:"axis",backgroundColor:C.panel2,borderColor:C.line,textStyle:{color:C.text}},
+      ...axis(ks),series:[{type:"bar",data:ks.map(k=>b.avg[k]),itemStyle:{color:C.good}}]}); })();
+  // languages
+  (function(){ const b=a.languages; if(!ok(b))return na("lang",b);
+    mk("lang",{...base,tooltip:{trigger:"axis",backgroundColor:C.panel2,borderColor:C.line,textStyle:{color:C.text}},
+      ...axis(b.items.map(x=>x.label)),series:[{type:"bar",data:b.items.map(x=>x.count),itemStyle:{color:C.accent}}]}); })();
+  // engines
+  (function(){ const b=a.engines; if(!ok(b))return na("engine",b);
+    mk("engine",{...base,tooltip:{trigger:"axis",backgroundColor:C.panel2,borderColor:C.line,textStyle:{color:C.text}},
+      ...axis(b.items.map(x=>x.label)),series:[{type:"bar",data:b.items.map(x=>x.count),itemStyle:{color:_PALETTE[4]}}]}); })();
+  // translation completeness (+ note that 'complete' == automated checks only)
+  (function(){ const b=a.trans=a.translation; if(!ok(b))return na("trans",b);
+    mk("trans",{...base,series:[{type:"pie",radius:"68%",data:[
+      {name:"Complete (automated)",value:b.complete,itemStyle:{color:C.good}},
+      {name:"Incomplete",value:b.incomplete,itemStyle:{color:C.err}},
+      {name:"Unknown",value:b.unknown,itemStyle:{color:C.muted}}],label:{color:C.muted}}]}); })();
+  // transcription completeness
+  (function(){ const b=a.transcription; if(!ok(b))return na("transc",b);
+    mk("transc",{...base,series:[{type:"pie",radius:"68%",data:[
+      {name:"Complete",value:b.complete,itemStyle:{color:C.good}},
+      {name:"Incomplete",value:b.incomplete,itemStyle:{color:C.err}},
+      {name:"Unknown",value:b.unknown,itemStyle:{color:C.muted}}],label:{color:C.muted}}]}); })();
+  // webhooks
+  (function(){ const b=a.webhooks; if(!ok(b))return na("wh",b);
+    mk("wh",{...base,series:[{type:"pie",radius:["42%","70%"],data:b.items.map(x=>({name:x.label,value:x.count,
+      itemStyle:{color:/fail|error/i.test(x.label)?C.err:/deliver|sent|done/i.test(x.label)?C.good:C.warn}})),label:{color:C.muted}}]}); })();
+  // qa score — single stat (gauge)
+  (function(){ const b=a.qa_score; if(!ok(b))return na("qa",b);
+    mk("qa",{...base,series:[{type:"gauge",min:0,max:100,progress:{show:true},axisLine:{lineStyle:{width:10}},
+      detail:{valueAnimation:true,formatter:"{value}",color:C.text,fontSize:26},
+      data:[{value:Math.round(b.avg)}],title:{show:false},pointer:{show:false}}]}); })();
+  // resources — current VRAM / RAM; historical explicitly unavailable
+  (function(){ const b=a.resources; const box=el("ch_res"); if(!box)return;
+    const g=(b.current&&b.current.gpu&&b.current.gpu[0])||null, ram=(b.current&&b.current.ram)||null;
+    if(!g&&!ram){ return na("res",{reason:"query_unavailable"}); }
+    const data=[]; if(g)data.push({name:"GPU VRAM",value:g.mem_pct}); if(ram)data.push({name:"System RAM",value:ram.used_pct});
+    box.className="chartbox";
+    const c=ec.init(box,null,{renderer:"canvas"}); c.setOption({...base,tooltip:{trigger:"axis",backgroundColor:C.panel2,borderColor:C.line,textStyle:{color:C.text}},
+      ...axis(data.map(d=>d.name)),yAxis:{type:"value",max:100,axisLabel:{color:C.muted,formatter:"{value}%"},splitLine:{lineStyle:{color:C.line}}},
+      series:[{type:"bar",data:data.map(d=>({value:d.value,itemStyle:{color:d.value>=90?C.err:d.value>=70?C.warn:C.good}})),barWidth:"46%"}]});
+    window._charts.push(c);
+    const W=el("wrap_res"); if(W&&!W.querySelector(".hist-note")) W.insertAdjacentHTML("beforeend",
+      `<div class="hist-note muted" style="font-size:11px;margin-top:6px">Snapshot only — historical resource usage is not retained.</div>`); })();
 }
 
 /* ---------- containers: stack ops ---------- */
@@ -546,6 +722,7 @@ async function loadTasks(){
         <td class="muted" style="font-size:11px">${esc(t.callback_result||"—")}</td>
         <td class="muted" style="font-size:11px">${fdate(t.created_at)}</td>
         <td><div class="actions">
+          <button class="sm" onclick="viewRecordingDetail('${t.task_id}')" title="Native + English + diagnostics">Detail</button>
           <button class="sm" onclick="viewTranscriptData('${t.task_id}')">Transcript</button>
           <button class="sm" style="background:var(--accent2)" onclick="viewSummaryData('${t.task_id}')">Summary</button>
           <button class="sm" style="background:var(--accent2)" onclick="viewAnalyticsData('${t.task_id}')">Analytics</button>
@@ -571,6 +748,56 @@ function _detailShell(title,inner){
   el("detail").scrollIntoView({behavior:"smooth"});
 }
 function _list(a){ return (a&&a.length)? "<ul style='margin:4px 0'>"+a.map(x=>`<li>${esc(x)}</li>`).join("")+"</ul>" : '<span class="muted">—</span>'; }
+/* B3: rich recording detail — native vs validated-English vs unresolved. Lazy-loads /tasks/{id}/detail. */
+function _valChip(v){ if(!v) return ""; const cls={automated_checks_passed:"v-ok",unvalidated_historical:"v-hist",
+  validation_unavailable:"v-na"}[v.code]||"v-na"; return `<span class="vchip ${cls}" title="Validation reflects automated checks only, never human review">${esc(v.label)}</span>`; }
+async function viewRecordingDetail(id){
+  el("detail").innerHTML=`<div class="card"><div class="statepanel"><span class="spin"></span> Loading detail…</div></div>`;
+  el("detail").scrollIntoView({behavior:"smooth"});
+  let d; try{ d=await api(`/tasks/${id}/detail`); }
+  catch(e){ return _detailShell(`Detail — ${esc(id)}`,`<p class="err">Could not load detail: ${esc(_errDetail(e))}</p>`); }
+  if(d.status&&d.status!=="done"){ return _detailShell(`Detail — ${esc(d.filename||id)}`,
+    `<p class="muted">This recording is <b>${esc(d.status)}</b>${d.stage?` (${esc(d.stage)})`:""}${d.error?` — ${esc(d.error)}`:""}. Detail appears once transcription finishes.</p>`); }
+  const turns=d.turns||[];
+  const fmtLabel={v1:"V1",v2_legacy:"V2 (legacy)",v2_corrected:"V2 (validated assembly)"}[d.format]||esc(d.format||"?");
+  const unresolved=turns.filter(t=>t.unresolved_translation).length;
+  const meta=[`<span class="chip">${fmtLabel}</span>`,
+    `<span class="chip">source: ${esc(d.translation_source||"—")}</span>`,
+    `<span class="chip">lang ${esc(d.language||"?")}${d.target_language?" → "+esc(d.target_language):""}</span>`,
+    d.duration_seconds!=null?`<span class="chip">${_fmtT(d.duration_seconds)} audio</span>`:"",
+    d.processing_seconds!=null?`<span class="chip">${d.processing_seconds}s processing</span>`:"",
+    _valChip(d.translation_validation),
+    unresolved?`<span class="vchip v-unres">${unresolved} unresolved translation${unresolved===1?"":"s"}</span>`:""
+  ].filter(Boolean).join(" ");
+  const roleOf=s=>{ const r=d.roles||{}; return r.agent===s?" (Agent)":r.customer===s?" (Customer)":""; };
+  const header=`<div class="dt-turn" style="border-top:0">
+    <span class="col-h">Time</span><span class="col-h">Speaker</span>
+    <span class="col-h">Native</span><span class="col-h">English${d.translation_validated?" ✓":""}</span></div>`;
+  const rows=turns.map(t=>{
+    const warns=(t.quality_warnings||[]).length?`<div class="muted" style="font-size:11px;margin-top:3px">⚠ ${esc((t.quality_warnings||[]).join(", "))}</div>`:"";
+    const engBadges=[t.language?`<span class="chip">${esc(t.language)}</span>`:"",
+      t.asr_engine?`<span class="chip">${esc(t.asr_engine)}</span>`:"",
+      t.has_overlap?`<span class="chip" style="color:var(--warn)">overlap</span>`:""].filter(Boolean).join(" ");
+    const engCol=t.unresolved_translation
+      ? `<span class="vchip v-unres">Unresolved translation</span>`
+      : (t.english?esc(t.english):`<span class="muted">—</span>`);
+    return `<div class="dt-turn">
+      <span class="muted" style="font-size:11px;font-variant-numeric:tabular-nums">${_fmtT(t.start)}–${_fmtT(t.end)}</span>
+      <span><b style="font-size:12px">${esc(t.speaker||"?")}</b><span class="muted" style="font-size:11px">${esc(roleOf(t.speaker))}</span><div style="margin-top:4px">${engBadges}</div></span>
+      <span>${t.native?esc(t.native):'<span class="muted">—</span>'}</span>
+      <span>${engCol}${warns}</span></div>`;}).join("");
+  const comp=d.completeness&&(d.completeness.transcription||d.completeness.translation)?`
+    <div class="row" style="margin-top:12px">
+      <div><label>Transcription</label><div>${d.completeness.transcription&&d.completeness.transcription.complete===false?'<span class="vchip v-unres">incomplete</span>':'<span class="vchip v-ok">complete</span>'}</div></div>
+      <div><label>Translation</label><div>${d.completeness.translation&&d.completeness.translation.complete===false?'<span class="vchip v-unres">incomplete</span>':'<span class="vchip v-ok">complete</span>'}</div></div>
+    </div>`:"";
+  const warnBlock=(d.warnings&&d.warnings.length)?`<label style="margin-top:12px">Pipeline warnings</label>${_list(d.warnings)}`:"";
+  _detailShell(`Detail — ${esc(d.filename||id)}`, `
+    <div style="margin-bottom:10px">${meta}</div>
+    <p class="muted" style="font-size:12px;margin:0 0 8px">Native is the as-transcribed text; English is the translation. “${esc((d.translation_validation||{}).label||"")}” — validation reflects automated checks only.</p>
+    <div style="max-height:60vh;overflow:auto">${header}${rows||'<p class="muted">No turns.</p>'}</div>
+    ${comp}${warnBlock}`);
+}
 const _PALETTE=["#5b8cff","#3ecf8e","#f0b429","#ff6b6b","#a78bfa","#22d3ee"];
 function _fmtT(s){s=Math.max(0,Math.floor(s||0));const m=Math.floor(s/60),ss=s%60;return (m<10?"0":"")+m+":"+(ss<10?"0":"")+ss;}
 function _seek(t){const a=el("adm-audio"); if(a){ try{ a.currentTime=t; a.play(); }catch(e){} }}
@@ -824,8 +1051,14 @@ async function createAdmin(){ try{ await api("/admins",{method:"POST",body:JSON.
   toast("admin added"); viewAdmins(); }catch(e){ toast(e.message.replace(/^"|"$/g,""),true) } }
 async function delAdmin(id,email){ if(!confirm("Delete admin "+email+"?"))return; try{ await api(`/admins/${id}`,{method:"DELETE"}); toast("deleted"); viewAdmins(); }catch(e){ toast(e.message.replace(/^"|"$/g,""),true) } }
 
+/* keep analytics charts crisp on viewport changes (debounced) */
+let _rsz=null;
+window.addEventListener("resize",()=>{ clearTimeout(_rsz);
+  _rsz=setTimeout(()=>{ (window._charts||[]).forEach(c=>{try{c.resize()}catch(e){}}); },180); });
+
 /* ---------- boot ---------- */
 (async function(){
+  try{ if(localStorage.getItem("asr_rail")==="1") el("shell").classList.add("rail"); }catch(e){}
   try{ const s=await fetch(API+"/status").then(r=>r.json());
     if(!s.configured){ el("loginhint").textContent="No admin exists yet. Set ADMIN_EMAIL + ADMIN_PASSWORD in the server .env, then restart to seed the first admin."; }
   }catch(e){}

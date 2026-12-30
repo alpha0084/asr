@@ -8,15 +8,39 @@ import secrets
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 
-from . import admin_auth, db, dockerctl, jobs, metrics, public, settings, webhooks
+from . import admin_auth, admin_ratelimit, db, dockerctl, jobs, metrics, public, settings, webhooks
 from .settings import K_MODELS, K_SCORECARD, K_SCORECARD_VERSION, K_SUMMARY, K_WEBHOOK
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# ---- secret masking (S1): never return a stored plaintext secret; never overwrite a secret with its
+# mask. The STORED secret is untouched unless the caller explicitly replaces or removes it, so webhook
+# HMAC signing stays byte-identical (Rhymecall compatibility) and no secret is ever rotated by display.
+_SECRET_MASK = "••••••••"          # shown in place of a set secret; also the "unchanged" sentinel on write
+_ABSENT = object()
+
+
+def _mask_secret(s) -> str:
+    return _SECRET_MASK if s else ""
+
+
+def _resolve_secret(incoming, current: str) -> str:
+    """Decide the stored secret from a write. `incoming`:
+      _ABSENT / None / the mask → UNCHANGED (keep current, never store the mask);
+      ""                        → EXPLICITLY REMOVED;
+      any other string          → EXPLICITLY REPLACED."""
+    if incoming is _ABSENT or incoming is None or incoming == _SECRET_MASK:
+        return current or ""
+    if incoming == "":
+        return ""
+    return incoming
+
 
 router = APIRouter(prefix="/admin/api", tags=["Admin"])
 
@@ -51,10 +75,19 @@ def status():
 
 
 @router.post("/login", summary="Admin login (email + password) → session token + cookie")
-def login(body: LoginBody, response: Response):
+def login(body: LoginBody, request: Request, response: Response):
+    # S2: bounded login rate-limit keyed by (email, trusted client IP). Temporary lockout only; this
+    # guards ONLY the admin login — the Tasks API / X-API-Key auth is untouched.
+    key = admin_ratelimit.rl_key(body.email, admin_ratelimit.client_ip(request))
+    allowed, retry_after = admin_ratelimit.check(key)
+    if not allowed:
+        raise HTTPException(429, "too many failed login attempts — try again later",
+                            headers={"Retry-After": str(retry_after)})
     res = admin_auth.login(body.email, body.password)
     if not res:
+        admin_ratelimit.record_failure(key)
         raise HTTPException(401, "invalid email or password")
+    admin_ratelimit.record_success(key)
     # httponly cookie for the browser UI; token also returned for API clients.
     response.set_cookie("admin_session", res["token"], httponly=True, samesite="lax", max_age=12 * 3600)
     return {"token": res["token"], "user": {"email": res["email"], "name": res["name"]}}
@@ -308,14 +341,19 @@ def put_summary(summary: dict = Body(..., embed=True)):
 # ---------------------------------------------------------------- config: webhook
 @router.get("/settings/webhook", dependencies=_ADMIN, summary="Global webhook config")
 def get_webhook():
-    return settings.webhook()
+    w = settings.webhook()
+    return {**w, "secret": _mask_secret(w.get("secret")), "secret_set": bool(w.get("secret"))}
 
 
 @router.put("/settings/webhook", dependencies=_ADMIN, summary="Update global webhook config")
 def put_webhook(webhook: dict = Body(..., embed=True)):
     cur = settings.webhook()
-    db.set_setting(K_WEBHOOK, {**cur, **webhook})
-    return settings.webhook()
+    incoming = {**webhook}
+    secret = _resolve_secret(incoming.pop("secret", _ABSENT), cur.get("secret") or "")
+    merged = {**cur, **incoming, "secret": secret}     # mask never overwrites the stored secret
+    db.set_setting(K_WEBHOOK, merged)
+    w = settings.webhook()
+    return {**w, "secret": _mask_secret(w.get("secret")), "secret_set": bool(w.get("secret"))}
 
 
 # ---------------------------------------------------------------- X-API-Keys
@@ -325,7 +363,11 @@ class KeyBody(BaseModel):
 
 @router.get("/keys", dependencies=_ADMIN, summary="List issued API keys (no secrets)")
 def list_keys():
-    return db.list_api_keys()
+    rows = db.list_api_keys()
+    for r in rows:                                     # never expose a key's stored webhook secret
+        r["webhook_secret_set"] = bool(r.get("webhook_secret"))
+        r["webhook_secret"] = _mask_secret(r.get("webhook_secret"))
+    return rows
 
 
 @router.post("/keys", dependencies=_ADMIN, summary="Create an API key (secret shown once)")
@@ -347,7 +389,7 @@ def revoke_key(kid: str):
 
 class KeyWebhookBody(BaseModel):
     url: str = ""
-    secret: str = ""
+    secret: str | None = None        # None/absent = unchanged; "" = remove; mask = unchanged; else replace
     events: list = []
 
 
@@ -355,7 +397,10 @@ class KeyWebhookBody(BaseModel):
             summary="Set a key's webhook target (routes that environment's results)")
 def set_key_webhook(kid: str, body: KeyWebhookBody):
     events = [e for e in (body.events or []) if e] or ["transcribed", "summarized", "analyzed"]
-    if not db.set_key_webhook(kid, body.url.strip(), body.secret.strip(), events):
+    cur = db.key_webhook(kid) or {}
+    incoming = _ABSENT if body.secret is None else body.secret
+    secret = _resolve_secret(incoming, cur.get("secret") or "")   # mask never overwrites the stored secret
+    if not db.set_key_webhook(kid, body.url.strip(), secret, events):
         raise HTTPException(404, "key not found")
     return {"ok": True}
 
@@ -389,6 +434,223 @@ def get_task(tid: str):
     if not job:
         raise HTTPException(404, "task not found")
     return public.public_result(job)
+
+
+# translation_validated reflects AUTOMATED checks ONLY — never human verification. UI copy per code:
+_VALIDATION_LABELS = {
+    "automated_checks_passed": "Automated checks passed",
+    "unvalidated_historical": "Unvalidated historical translation",
+    "validation_unavailable": "Validation unavailable",
+}
+
+
+def _v1_engine(r: dict) -> str:
+    """Which engine produced a V1 recording. V1 used Gemini AND Whisper, so NEVER assume whisper — read
+    the stored provenance; fall back to 'unknown' rather than guessing."""
+    if (r.get("engine") or "").strip().lower() == "gemini" or r.get("gemini_model"):
+        return "gemini"
+    p = r.get("params") or {}
+    if p.get("whisper_model") or p.get("asr_backend"):
+        return "whisper"
+    engines = {(t.get("asr_engine") or "").strip().lower() for t in (r.get("turns") or [])}
+    engines.discard("")
+    if engines and engines <= {"gemini"}:
+        return "gemini"
+    if any("whisper" in e for e in engines):
+        return "whisper"
+    return "unknown"                                       # provenance absent → honest unknown, not a guess
+
+
+def _translation_validation(r: dict, is_v2: bool, corrected: bool) -> dict:
+    """Resolve the validation code + UI label. 'Automated checks passed' is claimed ONLY for corrected V2
+    (the validated-assembly format); historical/legacy translations are 'unvalidated'; when no translation
+    was requested there is nothing to validate."""
+    tgt = str(r.get("target_language") or "").strip()
+    has_translation = bool(tgt) or bool(str(r.get("full_text_translated") or "").strip())
+    if corrected:
+        code = "automated_checks_passed"                  # validated-assembly format (B automated checks)
+    elif has_translation:
+        code = "unvalidated_historical"                   # V1 or legacy V2: no automated validation ran
+    else:
+        code = "validation_unavailable"                   # no translation requested → nothing to validate
+    return {"code": code, "label": _VALIDATION_LABELS[code], "automated_only": True}
+
+
+def _recording_detail(job: dict) -> dict:
+    """ADMIN-ONLY rich detail for the dashboard. Reads the stored result_json directly (NOT the public
+    serializer) so internal native + V2 diagnostic fields are visible to admins — these are never exposed
+    through public_result/webhook_result. Handles all three stored formats defensively:
+      - V1 (no pipeline_version): `text` is already English; there is no separate native. Engine is Gemini
+        OR Whisper depending on how the call was routed — attributed from stored metadata, never assumed.
+      - V2 legacy (pre-A): `text` is NATIVE, `text_translated` is English; English is NOT validated.
+      - V2 corrected (post-A): `text` is English, `text_native` holds native; English is validated-assembled.
+    Historical translations are NOT labelled 'validated' when that information is unavailable."""
+    r = job.get("result") or {}
+    turns_in = r.get("turns") or []
+    is_v2 = r.get("pipeline_version") == "v2"
+    corrected = ("full_text_native" in r) or any("text_native" in (t or {}) for t in turns_in)
+    fmt = "v1" if not is_v2 else ("v2_corrected" if corrected else "v2_legacy")
+
+    def _native(t):
+        if corrected:
+            return t.get("text_native", "")
+        return t.get("text", "") if is_v2 else ""          # legacy V2 text == native; V1 has no separate native
+    def _english(t):
+        if corrected:
+            return t.get("text", "")
+        return t.get("text_translated", "") if is_v2 else t.get("text", "")   # V1 text is English
+
+    turns = [{
+        "speaker": t.get("speaker"), "role": public._turn_role(r, t.get("speaker")),
+        "start": round(t.get("start", 0) or 0, 2), "end": round(t.get("end", 0) or 0, 2),
+        "native": _native(t), "english": _english(t),
+        "unresolved_translation": any(("translation_unresolved" in w or "translation_deferred" in w)
+                                      for w in (t.get("quality_warnings") or [])),
+        "language": t.get("language"), "asr_engine": t.get("asr_engine"),
+        "asr_status": t.get("asr_status"), "quality_warnings": t.get("quality_warnings") or [],
+        "has_overlap": t.get("has_overlap"),
+    } for t in turns_in]
+
+    return {
+        "task_id": job.get("id"), "status": job.get("status"), "stage": job.get("stage"),
+        "error": job.get("error"), "filename": r.get("filename"), "format": fmt,
+        "language": r.get("language"), "language_profile": r.get("language_profile"),
+        "target_language": r.get("target_language"),
+        "duration_seconds": r.get("duration_seconds"), "processing_seconds": r.get("elapsed_seconds"),
+        "roles": r.get("roles", {}) or {}, "speaker_roles": r.get("speaker_roles"),
+        "role_assignment_source": r.get("role_assignment_source"),
+        "speakers": (r.get("stats") or {}).get("per_speaker", {}),
+        "turns": turns,
+        "full_text_english": (r.get("full_text") if (corrected or not is_v2) else r.get("full_text_translated", "")),
+        "full_text_native": (r.get("full_text_native") if corrected else (r.get("full_text") if is_v2 else None)),
+        # E1/A: only CORRECTED V2 has validated-assembly English; never claim 'validated' otherwise.
+        "translation_validated": corrected,
+        "translation_source": ("v2_validated_assembly" if corrected
+                               else ("v2_legacy_unvalidated" if is_v2 else f"v1_{_v1_engine(r)}")),
+        # controlled validation vocabulary (automated checks only) — single source of truth for UI copy.
+        "translation_validation": _translation_validation(r, is_v2, corrected),
+        "completeness": ({"transcription": r.get("transcription") or {},
+                          "translation": r.get("translation") or {}} if is_v2 else {}),
+        "warnings": r.get("warnings", []) or [],
+        "model_attempts": r.get("model_attempts", []) or [],
+        "batch_stats": r.get("batch_stats", []) or [],
+        "performance": r.get("performance", {}) or {},
+        "stage_timings": (r.get("params") or {}).get("stage_timings", {}),
+        "summary": r.get("summary", {}) or {}, "analytics": r.get("analytics", {}) or {},
+        "summary_status": job.get("summary_status"), "analytics_status": job.get("analytics_status"),
+        "acquisition": {k: job.get(k) for k in
+                        ("ingest_status", "ingest_failure_category", "audio_bytes", "local_path")
+                        if job.get(k) is not None},
+        "no_speech": bool(r.get("no_speech", False)),
+    }
+
+
+@router.get("/tasks/{tid}/detail", dependencies=_ADMIN,
+            summary="Rich ADMIN-ONLY recording detail (native + English + V2 diagnostics)")
+def get_task_detail(tid: str):
+    job = jobs.get_job(tid)
+    if not job:
+        raise HTTPException(404, "task not found")
+    return _recording_detail(job)
+
+
+def _pairs(rows):
+    """[(label, count), …] → [{label, count}] (drops the availability concern to the caller)."""
+    return [{"label": (r[0] if r[0] is not None else "unknown"), "count": int(r[1])} for r in (rows or [])]
+
+
+def _tri(rows):
+    """A 'true'/'false'/NULL completeness grouping → {complete, incomplete, unknown}."""
+    d = {"complete": 0, "incomplete": 0, "unknown": 0}
+    for val, cnt in [(r[0], r[1]) for r in (rows or [])]:
+        key = "complete" if val == "true" else ("incomplete" if val == "false" else "unknown")
+        d[key] += int(cnt)
+    return d
+
+
+def _shape_analytics(raw: dict, stage_timings: dict, resources: dict) -> dict:
+    """Pure shaper: DB aggregate rows → chart-ready series. Every block carries `available` so the UI
+    distinguishes genuine 'no data' from a real zero. Never fabricates a series."""
+    def block(key, builder):
+        rows = raw.get(key)
+        if rows is None:
+            return {"available": False, "reason": "query_unavailable"}
+        if not rows:
+            return {"available": False, "reason": "no_data"}
+        return {"available": True, **builder(rows)}
+
+    # throughput: pivot (day, status, count) → ordered days × per-status counts
+    def _throughput(rows):
+        days, statuses, cell = [], [], {}
+        for d, st, c in rows:
+            if d not in cell:
+                cell[d] = {}
+                days.append(d)
+            st = st or "unknown"
+            if st not in statuses:
+                statuses.append(st)
+            cell[d][st] = int(c)
+        days.sort()
+        series = {st: [cell[d].get(st, 0) for d in days] for st in statuses}
+        totals = [sum(cell[d].values()) for d in days]
+        return {"days": days, "series": series, "totals": totals}
+
+    def _proc(rows):
+        n, avg, mn, mx, p50, p90 = rows[0]
+        if not n:
+            return {"available": False, "reason": "no_data"}   # overwrites the available:True above
+        return {"count": int(n), "avg": float(avg or 0), "min": float(mn or 0), "max": float(mx or 0),
+                "p50": float(p50 or 0), "p90": float(p90 or 0)}
+
+    def _stage_cov(rows):
+        summ, anal = {}, {}
+        for s, a, c in rows:
+            summ[s or "none"] = summ.get(s or "none", 0) + int(c)
+            anal[a or "none"] = anal.get(a or "none", 0) + int(c)
+        return {"summary": summ, "analytics": anal}
+
+    def _qa(rows):
+        avg, n = rows[0]
+        if not n:
+            return {"available": False, "reason": "no_data"}
+        return {"avg": float(avg or 0), "n": int(n)}
+
+    return {
+        "throughput": block("throughput", _throughput),
+        "status": block("status", lambda r: {"items": _pairs(r)}),
+        "languages": block("languages", lambda r: {"items": _pairs(r)}),
+        "pipeline": block("pipeline", lambda r: {"items": _pairs(r)}),
+        "engines": block("engines", lambda r: {"items": _pairs(r)}),
+        "translation": block("translation", lambda r: _tri(r)),
+        "transcription": block("transcription", lambda r: _tri(r)),
+        "stage_coverage": block("stage_cov", _stage_cov),
+        "processing_seconds": block("proc", _proc),
+        "webhooks": block("webhooks", lambda r: {"items": _pairs(r)}),
+        "qa_score": block("qa_score", _qa),
+        # stage timings come from the runs table (own helper); resources are a CURRENT snapshot only —
+        # we do not persist a resource time series, so historical is explicitly unavailable, not zero.
+        "stage_timings": ({"available": True, **stage_timings} if stage_timings.get("samples")
+                          else {"available": False, "reason": "no_data"}),
+        "resources": {"available": True, "current": resources, "historical_available": False},
+    }
+
+
+@router.get("/analytics", dependencies=_ADMIN,
+            summary="Aggregated analytics for the dashboard (throughput/languages/completeness/…)")
+def analytics(date_from: str = "", date_to: str = "", tz: str = "Asia/Kolkata"):
+    raw = db.analytics_aggregates(date_from.strip() or None, date_to.strip() or None, tz=tz or "Asia/Kolkata")
+    try:
+        st = db.stage_timing_stats()
+    except Exception:
+        st = {"samples": 0, "avg": {}}
+    try:
+        snap = metrics.snapshot()
+        resources = {"gpu": snap.get("gpu"), "ram": snap.get("ram"),
+                     "models": snap.get("models"), "workers": snap.get("workers")}
+    except Exception:
+        resources = {}
+    return {"range": {"date_from": date_from or None, "date_to": date_to or None, "tz": tz},
+            **_shape_analytics(raw, st, resources)}
 
 
 @router.get("/tasks/{tid}/runs", dependencies=_ADMIN,
