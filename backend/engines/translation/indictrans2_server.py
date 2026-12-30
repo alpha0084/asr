@@ -84,7 +84,11 @@ class Translator:
         self._model = None
         self._tok = None
         self._ip = None
-        self._gpu_lock = threading.Lock()   # SERIALIZE GPU inference (one generate at a time)
+        self._ip_factory = None             # rebuilds a clean IndicProcessor after an exception (S8)
+        # S8: ONE reentrant lock serializes the WHOLE request — the shared IndicProcessor keeps internal
+        # preprocess/postprocess queue state, so overlapping requests corrupt it and hang. RLock so the
+        # per-batch _generate_batch can re-acquire it without self-deadlock.
+        self._lock = threading.RLock()
         self.ready = False
 
     def load(self) -> None:
@@ -97,7 +101,8 @@ class Translator:
         model = AutoModelForSeq2SeqLM.from_pretrained(
             MODEL_ID, revision=REVISION, trust_remote_code=True, torch_dtype=torch.float16)
         self._model = model.to("cuda").half().eval()
-        self._ip = IndicProcessor(inference=True)
+        self._ip_factory = lambda: IndicProcessor(inference=True)
+        self._ip = self._ip_factory()
         self._warmup()
         self.ready = True                                 # readiness flips ONLY after a successful warm-up
 
@@ -124,7 +129,7 @@ class Translator:
         Callers guarantee the batch is within MAX_TOKENS (S2) — no truncation here."""
         import torch
         inputs = self._encode(texts, src_lang, tgt_lang, tensors=True).to("cuda")
-        with self._gpu_lock, torch.inference_mode():       # serialize GPU + inference_mode
+        with self._lock, torch.inference_mode():           # reentrant under the request lock (S8)
             gen = self._model.generate(**inputs, use_cache=True, min_length=0, max_length=MAX_GEN_LEN,
                                        num_beams=NUM_BEAMS, num_return_sequences=1)
         decoded = self._tok.batch_decode(gen, skip_special_tokens=True, clean_up_tokenization_spaces=True)
@@ -177,13 +182,44 @@ class Translator:
                     out[k] = self._translate_one(pieces[k], src_lang, tgt_lang)
         return out
 
+    @staticmethod
+    def _blank(items: list[dict]) -> list[dict]:
+        """All items blank (→ unresolved upstream) — used when a queued request expires before inference."""
+        return [{"i": it.get("i"), "text": ""} for it in items]
+
     def translate_items(self, items: list[dict], tgt_lang: str) -> list[dict]:
-        """items: [{i, text, src_lang}] → [{i, text}] index-aligned, ordering preserved (reconciliation #13).
-        Each item is split into pieces; pieces are GROUPED BY SOURCE LANGUAGE across the WHOLE request (#4)
-        so each batch is single-src for IndicProcessor, translated, then re-joined per item. A per-request
-        GPU-time deadline bounds total occupancy (GPU-timeout safety)."""
+        """S8: serialize the ENTIRE request under ONE lock (the shared IndicProcessor's pre/post queue state
+        is NOT concurrency-safe). The deadline starts at request ARRIVAL (before waiting for the lock); lock
+        acquisition is bounded by the remaining deadline; the deadline is rechecked after acquiring — a
+        request that expired while queued does NOT begin inference. The lock is released on every path, and
+        the processor is rebuilt after an exception so the next request starts from clean state."""
         import time as _time
+        if not items:
+            return []
         deadline = (_time.monotonic() + REQUEST_DEADLINE_S) if REQUEST_DEADLINE_S > 0 else None
+        remaining = (deadline - _time.monotonic()) if deadline is not None else None
+        if remaining is not None and remaining <= 0:
+            return self._blank(items)                      # already expired on arrival
+        if not self._lock.acquire(timeout=(remaining if remaining is not None else -1)):
+            return self._blank(items)                      # couldn't get the lock in time → don't infer
+        try:
+            if deadline is not None and _time.monotonic() > deadline:
+                return self._blank(items)                  # expired WHILE queued → skip inference entirely
+            return self._translate_locked(items, tgt_lang, deadline)
+        except Exception:
+            if self._ip_factory is not None:               # exception may have left pre/post queue state
+                try:
+                    self._ip = self._ip_factory()          # dirty — rebuild a CLEAN processor for the next request
+                except Exception:
+                    pass
+            raise
+        finally:
+            self._lock.release()                           # released on success, exception, and deadline paths
+
+    def _translate_locked(self, items: list[dict], tgt_lang: str, deadline) -> list[dict]:
+        """The full request body — runs ONLY while self._lock is held. Splits each item into pieces, groups
+        pieces by SOURCE LANGUAGE across the WHOLE request (#4) so each batch is single-src for
+        IndicProcessor, translates, and re-joins per item in the original order (#13)."""
         flat: list[str] = []
         spans: list[tuple] = []                           # (i, src_lang, start, count)
         for it in items:
