@@ -653,6 +653,92 @@ def analytics(date_from: str = "", date_to: str = "", tz: str = "Asia/Kolkata"):
             **_shape_analytics(raw, st, resources)}
 
 
+def _block(rows, builder):
+    """Availability wrapper (Step 3: never fabricate). None → query unavailable; [] → no data."""
+    if rows is None:
+        return {"available": False, "reason": "query_unavailable"}
+    if not rows:
+        return {"available": False, "reason": "no_data"}
+    return {"available": True, **builder(rows)}
+
+
+def _shape_v2_status(raw: dict, live: dict) -> dict:
+    """Pure shaper: V2-accurate status from live queue state + DB aggregates. Reports the DEPLOYED pipeline
+    truthfully — EFFECTIVE worker count (not V1's saved WORKER_CONCURRENCY), transcription vs end-to-end
+    throughput, an overnight clearance estimate from MEASURED processing time, real engine/translation/
+    admission stats — and marks anything unmeasured unavailable rather than inventing it."""
+    # EFFECTIVE workers: the live concurrency / V2 ceiling actually in force — NOT `workers` (V1 saved).
+    effective = live.get("live_concurrency") or live.get("effective_ceiling") or 0
+    queued = (live.get("counts") or {}).get("queued", 0)
+
+    def _series(rows):
+        return {"days": [r[0] for r in rows], "counts": [int(r[1]) for r in rows]}
+
+    # overnight clearance estimate ONLY when we have a measured avg processing time + a positive worker count.
+    proc = raw.get("proc")
+    avg_s = float(proc[0][1]) if (proc and proc[0] and proc[0][0]) else None
+    if avg_s and effective > 0 and queued >= 0:
+        est = {"available": True, "queued": queued, "effective_workers": effective,
+               "avg_processing_seconds": avg_s,
+               "estimated_hours": round(queued * avg_s / effective / 3600.0, 2)}
+    else:
+        est = {"available": False, "reason": "no_measured_processing_time" if not avg_s else "no_workers",
+               "queued": queued, "effective_workers": effective}
+
+    def _tr_complete(rows):
+        d = {"complete": 0, "incomplete": 0, "unknown": 0, "missing_turns": 0}
+        for c, n, miss in rows:
+            key = "complete" if c == "true" else ("incomplete" if c == "false" else "unknown")
+            d[key] += int(n); d["missing_turns"] += int(miss or 0)
+        return d
+
+    def _count1(rows):
+        return {"count": int(rows[0][0] or 0)}
+
+    def _admission(rows):
+        r = rows[0]
+        return {"skipped_gpu_admission": int(r[0] or 0), "asr_admission_retries": int(r[1] or 0),
+                "wait_durations": "unavailable_not_persisted"}   # honest: wait times aren't stored
+
+    return {
+        # effective vs configured — makes the V1-saved-setting discrepancy explicit.
+        "workers": {"effective": effective, "configured_baseline": live.get("configured_baseline"),
+                    "effective_ceiling": live.get("effective_ceiling"),
+                    "v1_saved_setting": live.get("workers"),
+                    "pipeline_version": live.get("pipeline_version")},
+        "queue": live.get("counts") or {},
+        "throughput": {
+            "transcription": _block(raw.get("throughput_transcribe"), _series),
+            "end_to_end": _block(raw.get("throughput_e2e"), _series),
+            "note": "transcription = transcribe runs; end_to_end = recordings fully done incl. analytics",
+        },
+        "overnight_clearance_estimate": est,
+        "engine_usage": {
+            "asr": _block(raw.get("asr_engines"), lambda r: {"items": _pairs(r)}),       # Core / Whisper
+            "translation": _block(raw.get("tr_engines"), lambda r: {"items": _pairs(r)}),  # IndicTrans2/Qwen/fallback
+        },
+        "translation": _block(raw.get("tr_complete"), _tr_complete),
+        "unresolved_turns": _block(raw.get("unresolved_turns"), _count1),
+        "qwen_fallback_turns": _block(raw.get("fallback_turns"), _count1),
+        "gpu_admission": _block(raw.get("admission_events"), _admission),
+        # QA score is a scorecard metric — explicitly NOT transcription accuracy (which we do not measure in prod).
+        "quality_note": "QA scorecard scores are a measured compliance indicator, NOT transcription/translation "
+                        "accuracy; accuracy requires human-referenced evaluation and is not computed in production.",
+    }
+
+
+@router.get("/v2-status", dependencies=_ADMIN,
+            summary="V2-accurate status: effective workers, throughput, engine/translation/admission stats")
+def v2_status(date_from: str = "", date_to: str = "", tz: str = "Asia/Kolkata"):
+    raw = db.v2_metrics(date_from.strip() or None, date_to.strip() or None, tz=tz or "Asia/Kolkata")
+    try:
+        live = jobs.queue_status()
+    except Exception:
+        live = {}
+    return {"range": {"date_from": date_from or None, "date_to": date_to or None, "tz": tz},
+            **_shape_v2_status(raw, live)}
+
+
 @router.get("/tasks/{tid}/runs", dependencies=_ADMIN,
             summary="Version history: every transcribe/summary/analytics run for this recording")
 def task_runs(tid: str):

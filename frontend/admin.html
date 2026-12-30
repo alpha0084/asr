@@ -163,6 +163,7 @@
       <button class="ghost sm" id="collapse" onclick="toggleRail()" title="Collapse sidebar">⇔</button>
       <h1 id="ptitle">Dashboard</h1>
       <span id="livepill" class="chip" style="margin-left:auto"></span>
+      <span id="tzpill" class="rpill" onclick="toggleTZ()" title="Toggle IST / UTC for day-bucketed views">IST</span>
     </div>
     <div id="content"><div id="view"></div><div id="detail"></div></div>
   </div>
@@ -201,11 +202,17 @@ async function doLogout(){ try{await api("/logout",{method:"POST"})}catch(e){} M
 
 /* ---------- nav / layout ---------- */
 const NAV2=[
-  ["dashboard","Dashboard","📊"],["analytics","Analytics","📈"],["containers","Containers","🐳"],["queue","Queue","🧵"],
+  ["dashboard","Dashboard","📊"],["v2status","V2 Status","🧩"],["analytics","Analytics","📈"],["containers","Containers","🐳"],["queue","Queue","🧵"],
   ["capacity","Capacity","⏱️"],["recordings","Recordings","🎙️"],["models","Models","🧠"],
   ["scorecard","Scorecard","✅"],["summary","Summary","📝"],["webhooks","Webhooks","🔔"],
   ["keys","API Keys","🔑"],["admins","Admins","👥"]
 ];
+/* Global timezone for day-bucketed views (IST default, UTC toggle). Analytics + V2 Status honour it. */
+let TZ = (function(){ try{ return localStorage.getItem("asr_tz")||"Asia/Kolkata"; }catch(e){ return "Asia/Kolkata"; } })();
+function setTZ(z){ TZ=z; try{ localStorage.setItem("asr_tz",z); }catch(e){}
+  const v=el("tzpill"); if(v) v.textContent = z==="UTC"?"UTC":"IST";
+  if(cur==="analytics") loadAnalytics(); if(cur==="v2status") loadV2Status(); }
+function toggleTZ(){ setTZ(TZ==="UTC"?"Asia/Kolkata":"UTC"); }
 /* Lazy-load the vendored (pinned, self-hosted) ECharts only when a chart view is first opened. */
 let _echartsP=null;
 function loadECharts(){
@@ -232,7 +239,7 @@ function go(k){ cur=k; clearTimers(); toggleNav(false); el("detail").innerHTML="
   if(typeof _disposeCharts==="function") _disposeCharts();   // free any analytics charts when leaving
   document.querySelectorAll(".navitem").forEach(t=>t.classList.toggle("active",t.dataset.k===k));
   const t=NAV2.find(n=>n[0]===k); el("ptitle").textContent=t?t[1]:"";
-  ({dashboard:viewDashboard,analytics:viewAnalyticsDash,containers:viewContainers,queue:viewQueue,capacity:viewCapacity,
+  ({dashboard:viewDashboard,v2status:viewV2Status,analytics:viewAnalyticsDash,containers:viewContainers,queue:viewQueue,capacity:viewCapacity,
     recordings:viewRecordings,models:viewModels,scorecard:viewScorecard,
     summary:viewSummary,webhooks:viewWebhooks,keys:viewKeys,admins:viewAdmins}[k])();
 }
@@ -357,6 +364,61 @@ async function toggleAutoscale(){
   }
 }
 
+/* ---------- V2 Status (Step 3): accurate-to-deployed-pipeline metrics ---------- */
+function _av(block, render){
+  // availability-aware renderer: distinguishes 'unavailable' / 'no data' from a real value (never faked)
+  if(!block || block.available!==true)
+    return `<span class="muted">${block&&block.reason==="query_unavailable"?"metric unavailable":"no data"}</span>`;
+  return render(block);
+}
+function viewV2Status(){
+  el("view").innerHTML=`<div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+      <h2 style="margin:0">V2 Status <span class="muted" style="font-size:12px">— accurate to the deployed pipeline</span></h2>
+      <div class="fbar">
+        <span class="rpill" id="v2_7d" onclick="_v2Preset('7d')">7d</span>
+        <span class="rpill" id="v2_30d" onclick="_v2Preset('30d')">30d</span>
+        <span class="rpill" id="v2_all" onclick="_v2Preset('all')">All</span>
+        <button class="ghost sm" onclick="loadV2Status()">↻ Refresh</button>
+      </div>
+    </div>
+    <p class="muted" style="font-size:12px;margin:8px 0 0">Day buckets use the global ${TZ==="UTC"?"UTC":"IST"} toggle. Unmeasured metrics show <b>no data</b>/<b>unavailable</b> — never fabricated.</p>
+  </div>
+  <div id="v2_body"><div class="statepanel"><span class="spin"></span> Loading V2 status…</div></div>`;
+  loadV2Status();
+}
+let v2From="", v2To="";
+function _v2Preset(k){ const [f,t]=_presetRange(k); v2From=f; v2To=t; loadV2Status(); }
+async function loadV2Status(){
+  const qs=new URLSearchParams({tz:TZ}); if(v2From)qs.set("date_from",v2From); if(v2To)qs.set("date_to",v2To);
+  let d; try{ d=await api("/v2-status?"+qs.toString()); }
+  catch(e){ if(el("v2_body")) el("v2_body").innerHTML=`<div class="statepanel"><div class="big">Could not load V2 status</div><div>${esc(_errDetail(e))}</div><button class="ghost sm" style="margin-top:10px" onclick="loadV2Status()">Retry</button></div>`; return; }
+  if(!el("v2_body")) return;
+  const w=d.workers||{}, est=d.overnight_clearance_estimate||{}, tr=d.translation||{}, ga=d.gpu_admission||{};
+  const engItems=b=>_av(b,x=>x.items.map(i=>`<span class="chip">${esc(i.label)} · ${i.count}</span>`).join(" "));
+  const series=b=>_av(b,x=>`<b>${x.counts.reduce((a,c)=>a+c,0)}</b> over ${x.days.length}d`);
+  el("v2_body").innerHTML=`<div class="grid">
+    <div class="metric"><div class="lbl">Effective workers</div><div class="big">${w.effective??"—"}</div>
+      <div class="sub">pipeline ${esc(w.pipeline_version||"?")} · ceiling ${w.effective_ceiling??"—"} · <span title="V1's saved setting, shown for contrast">V1 saved: ${w.v1_saved_setting??"—"}</span></div></div>
+    <div class="metric"><div class="lbl">Queue</div><div class="big">${(d.queue||{}).queued??"—"}</div><div class="sub">${(d.queue||{}).running??0} running</div></div>
+    <div class="metric"><div class="lbl">Overnight clearance</div><div class="big">${est.available?est.estimated_hours+" h":"—"}</div>
+      <div class="sub">${est.available?`${est.queued} queued · ${est.avg_processing_seconds}s/rec · ${est.effective_workers}w`:"no measured processing time yet"}</div></div>
+    <div class="metric"><div class="lbl">Throughput</div><div class="big" style="font-size:16px">transcription ${series(d.throughput&&d.throughput.transcription)}</div>
+      <div class="sub">end-to-end ${series(d.throughput&&d.throughput.end_to_end)}</div></div>
+  </div>
+  <div class="card"><h3>ASR engine usage (Core / Whisper)</h3><div>${engItems(d.engine_usage&&d.engine_usage.asr)}</div></div>
+  <div class="card"><h3>Translation engine (IndicTrans2 / Qwen / fallback)</h3><div>${engItems(d.engine_usage&&d.engine_usage.translation)}</div>
+    <div style="margin-top:10px" class="fbar">
+      <span class="vchip ${tr.available?"v-ok":"v-na"}">${tr.available?`complete ${tr.complete} · incomplete ${tr.incomplete} · missing turns ${tr.missing_turns}`:"translation stats: no data"}</span>
+      <span class="vchip v-unres">unresolved turns: ${_av(d.unresolved_turns,x=>x.count)}</span>
+      <span class="chip">Qwen-fallback turns: ${_av(d.qwen_fallback_turns,x=>x.count)}</span>
+    </div></div>
+  <div class="card"><h3>GPU admission</h3>
+    ${ga.available?`<span class="chip">skipped (gpu_admission): ${ga.skipped_gpu_admission}</span> <span class="chip">ASR admission retries: ${ga.asr_admission_retries}</span>
+      <div class="muted" style="font-size:11px;margin-top:6px">Wait durations: ${esc(ga.wait_durations||"")} (not persisted — not shown rather than guessed)</div>`:'<span class="muted">no data</span>'}</div>
+  <div class="card" style="border-left:3px solid var(--warn)"><div class="muted" style="font-size:12px">${esc(d.quality_note||"")}</div></div>`;
+}
+
 /* ---------- analytics (B2): charts over the vendored ECharts ---------- */
 let anFrom="", anTo="";
 function _themeColors(){ const s=getComputedStyle(document.documentElement);
@@ -401,7 +463,7 @@ function _noData(block){ const r=block&&block.reason==="query_unavailable"?"Metr
 function _cardHtml(id,title,chip){ return `<div class="chartcard" id="wrap_${id}"><h3>${title}${chip?`<span class="vchip ${chip.cls}">${chip.txt}</span>`:""}</h3><div id="ch_${id}"></div></div>`; }
 async function loadAnalytics(){
   _anSyncHl();
-  const qs=new URLSearchParams({tz:"Asia/Kolkata"});
+  const qs=new URLSearchParams({tz:TZ});
   if(anFrom)qs.set("date_from",anFrom); if(anTo)qs.set("date_to",anTo);
   let a; try{ a=await api("/analytics?"+qs.toString()); }
   catch(e){ el("an_body").innerHTML=`<div class="statepanel"><div class="big">Could not load analytics</div><div>${esc(_errDetail(e))}</div><button class="ghost sm" style="margin-top:10px" onclick="loadAnalytics()">Retry</button></div>`; return; }

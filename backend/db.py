@@ -712,6 +712,72 @@ def analytics_aggregates(date_from=None, date_to=None, tz: str = "Asia/Kolkata")
     return out
 
 
+def v2_metrics(date_from=None, date_to=None, tz: str = "Asia/Kolkata") -> dict:
+    """V2-architecture metrics for the dashboard (accurate to the DEPLOYED pipeline). Each block runs
+    independently and degrades to None on error, so the UI can tell 'no data' / 'unavailable' from a real
+    zero and NEVER fabricate. Engine usage is counted per-TURN from result_json (Core/Whisper on asr_engine,
+    IndicTrans2/Qwen/fallback on the internal translation_engine); completeness/unresolved/fallback and
+    GPU-admission events come from the stored result. Admission WAIT TIMES are not persisted → not returned."""
+    where, params = _recordings_where(date_from, date_to, None, None)
+    v2_only = (where + " AND " if where else "WHERE ") + "result_json->>'pipeline_version' = 'v2'"
+    out: dict = {}
+
+    def _q(key, sql, args):
+        try:
+            with _conn() as c, c.cursor() as cur:
+                cur.execute(sql, args)
+                out[key] = cur.fetchall()
+        except Exception:
+            out[key] = None
+
+    # per-TURN ASR engine usage (Indic-Transcribe Core / Whisper) — unnest turns[].asr_engine
+    _q("asr_engines",
+       f"SELECT COALESCE(t->>'asr_engine','unknown') AS eng, count(*) FROM recordings r, "
+       f"jsonb_array_elements(r.result_json->'turns') t {v2_only} GROUP BY eng ORDER BY count(*) DESC",
+       list(params))
+    # per-TURN translation engine (indictrans2 / ollama_qwen / ollama_qwen_fallback / passthrough) — the
+    # INTERNAL translation_engine field (never public). Shows real IndicTrans2 vs Qwen vs fallback split.
+    _q("tr_engines",
+       f"SELECT COALESCE(t->>'translation_engine','unknown') AS eng, count(*) FROM recordings r, "
+       f"jsonb_array_elements(r.result_json->'turns') t {v2_only} GROUP BY eng ORDER BY count(*) DESC",
+       list(params))
+    # translation completeness at the recording level + total missing English turns
+    _q("tr_complete",
+       f"SELECT (r.result_json->'translation'->>'complete') AS c, count(*), "
+       f"COALESCE(sum((r.result_json->'translation'->>'missing')::int),0) "
+       f"FROM recordings r {v2_only} AND r.result_json->'translation' IS NOT NULL GROUP BY c", list(params))
+    # unresolved speech turns (English missing for a transcribed turn) across the window
+    _q("unresolved_turns",
+       f"SELECT count(*) FROM recordings r, jsonb_array_elements(r.result_json->'turns') t {v2_only} "
+       f"AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(t->'quality_warnings') w "
+       f"WHERE w LIKE '%%unresolved%%')", list(params))
+    # Qwen-fallback recoveries (IndicTrans2 reject → Qwen) at the turn level
+    _q("fallback_turns",
+       f"SELECT count(*) FROM recordings r, jsonb_array_elements(r.result_json->'turns') t {v2_only} "
+       f"AND t->>'translation_engine' = 'ollama_qwen_fallback'", list(params))
+    # GPU-admission events (counts only — wait DURATIONS are not persisted, so not reported/fabricated)
+    _q("admission_events",
+       f"SELECT "
+       f"count(*) FILTER (WHERE EXISTS (SELECT 1 FROM jsonb_array_elements_text(r.result_json->'warnings') w "
+       f"  WHERE w LIKE '%%gpu_admission%%')) AS skipped, "
+       f"count(*) FILTER (WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(r.result_json->'turns') t2, "
+       f"  jsonb_array_elements_text(t2->'quality_warnings') w WHERE w LIKE '%%admission_retry%%')) AS retried "
+       f"FROM recordings r {v2_only}", list(params))
+    # processing seconds (for the overnight clearance estimate) — count + avg + median
+    _q("proc",
+       f"SELECT count(*), round(avg(x)::numeric,1), round(percentile_cont(0.5) WITHIN GROUP (ORDER BY x)::numeric,1) "
+       f"FROM (SELECT (r.result_json->>'elapsed_seconds')::float AS x FROM recordings r {v2_only} "
+       f"AND r.result_json->>'elapsed_seconds' IS NOT NULL) s", list(params))
+    # throughput split: transcription runs vs end-to-end (recordings fully done incl. analytics) per local day
+    _q("throughput_transcribe",
+       f"SELECT to_char((created_at AT TIME ZONE %s)::date,'YYYY-MM-DD') d, count(*) FROM runs "
+       f"WHERE run_type='transcribe' GROUP BY d ORDER BY d", [tz])
+    _q("throughput_e2e",
+       f"SELECT to_char((updated_at AT TIME ZONE %s)::date,'YYYY-MM-DD') d, count(*) FROM recordings "
+       f"WHERE status='done' AND analytics_status='done' GROUP BY d ORDER BY d", [tz])
+    return out
+
+
 def stage_timing_stats(limit: int = 200) -> dict:
     """Average per-stage wall seconds over the most recent transcribe runs (capacity profiling).
     Reads result->params->stage_timings written by the pipeline."""
