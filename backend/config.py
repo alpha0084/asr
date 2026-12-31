@@ -257,6 +257,8 @@ V2_ML_FOOD_CUES = os.getenv("V2_ML_FOOD_CUES", "").strip()   # comma-separated M
 # its span to the other speaker; AND an INDEPENDENT voice comparison does NOT favour its own label by
 # more than VOICE_MAX_COS. Turns under MIN_DUR_S are not voice-tested → kept. Ownership uncertain /
 # evidence missing → keep both. Thresholds configurable, NOT validated.
+# Role correction from explicit evidence: the one speaker who says they are calling FROM a company is the AGENT.
+V2_ROLE_INTRO_EVIDENCE = _flag("V2_ROLE_INTRO_EVIDENCE")
 V2_DEDUPE_OVERLAP_TURNS = _flag("V2_DEDUPE_OVERLAP_TURNS")
 V2_DEDUPE_OVERLAP_MIN = float(os.getenv("V2_DEDUPE_OVERLAP_MIN", "0.5"))
 V2_DEDUPE_WORD_MIN = float(os.getenv("V2_DEDUPE_WORD_MIN", "0.8"))

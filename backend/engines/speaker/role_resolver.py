@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
+from ... import config
 from .. import _env
 
 ROLES = {"AGENT", "CUSTOMER", "IVR", "OTHER", "UNKNOWN"}
@@ -133,6 +135,52 @@ def _build_request(turns, spk):
     return _SYSTEM_MULTI, _dialogue_prompt(turns, spk), 400
 
 
+# --- V2_ROLE_INTRO_EVIDENCE (default off) -------------------------------------------------------------
+# The role LLM sometimes labels a speaker CUSTOMER although that speaker says "my name is X and I'm calling
+# from <company>". That sentence is direct evidence, so it may correct the LLM, but only when exactly ONE
+# speaker says it early in the call and the other side never talks like the company. Otherwise the LLM's
+# answer stands. Never uses speaker order, speaker ids or talk time. English text only.
+_INTRO_WITHIN_S = 120.0
+_INTRO = re.compile(
+    r"\b(?:i am|i'm|im|this is|it's|my name is|myself|we are|we're)\b[^.?!]{0,45}?\b(?:calling|speaking|contacting)"
+    r"(?: (?:you|to you|sir|ma'am|madam|here|this side))?,? (?:from|on behalf of) "
+    r"(?!(?:the )?(?:india|kerala|dubai|tamil|home|here|there|my|this number|your)\b)(?=[a-z])", re.I)
+_INTRO_NOT = re.compile(
+    r"\b(?:not|never|who|are you|you are|you're|why)\b[^.?!]{0,25}\b(?:calling|speaking|contacting)\b", re.I)
+_COMPANY_TALK = re.compile(
+    r"\b(?:our (?:company|platform|website|services?|team|experts?|clients?|market)|we (?:provide|offer|help|deal)"
+    r"|introduce (?:our|my|the|you)|introduct(?:ion|ory) call|interactive call|company providing|here to help"
+    r"|this call is (?:just |actually )?(?:regarding|for)|(?:have|had) (?:you|any)[^.?!]{0,30}(?:experience|trad|invest)"
+    r"|experiences? in|investment platform|trading platform|opportunit\w+|i spoke (?:to|with) you"
+    r"|i (?:will|can|'ll) (?:send|share|explain|guide)|(?:my|a) colleague|remember me"
+    r"|(?:calling|speaking|talking|contacting|reaching)[^.?!]{0,15} (?:from|regarding|(?:on )?behalf))\b", re.I)
+
+
+def _introducer(turns, roles):
+    """The single speaker who introduces themselves as calling from a company, or None when nobody does,
+    several do, or another speaker also talks like the company (duplicated or mis-split speech)."""
+    intro, company = set(), set()
+    for t in turns:
+        text, s = t.get("text_translated") or t.get("text") or "", t.get("speaker")
+        if float(t.get("start") or 0.0) <= _INTRO_WITHIN_S and _INTRO.search(text) and not _INTRO_NOT.search(text):
+            intro.add(s)
+        if _COMPANY_TALK.search(text):
+            company.add(s)
+    if len(intro) != 1:
+        return None
+    s = next(iter(intro))
+    return s if s in roles and not (company - {s}) else None
+
+
+def apply_intro_evidence(turns, roles) -> dict:
+    """Correct CUSTOMER/UNKNOWN -> AGENT for the introducer; a speaker the LLM had called AGENT instead
+    becomes CUSTOMER. IVR, OTHER and UNKNOWN on the other side are never upgraded or guessed."""
+    s = _introducer(turns, roles)
+    if s is None or roles[s] not in ("CUSTOMER", "UNKNOWN"):
+        return roles
+    return {k: "AGENT" if k == s else ("CUSTOMER" if v == "AGENT" else v) for k, v in roles.items()}
+
+
 def resolve_roles(turns, speakers=None) -> dict:
     """turns: [{speaker, text, text_translated?, start?, end?}]. Returns
     {speakerRoles:{id:ROLE}, assignmentSource, confidence}."""
@@ -158,6 +206,8 @@ def resolve_roles(turns, speakers=None) -> dict:
                 roles[s] = role if role in ROLES else "UNKNOWN"
         for s in spk:                                     # anything the model skipped -> UNKNOWN
             roles.setdefault(s, "UNKNOWN")
+        if config.V2_ROLE_INTRO_EVIDENCE:
+            roles = apply_intro_evidence(turns, roles)
         return {"speakerRoles": roles, "assignmentSource": "llm_inferred", "confidence": None}
     except Exception:
         # never fail the pipeline on role resolution — leave roles UNKNOWN, flagged by source
