@@ -4,6 +4,23 @@
 **Status:** implemented + CPU-tested on the Mac; **NOT deployed**. Deployment requires independent GPU
 quality validation (A0–A5 on identical audio) and explicit approval.
 
+> ## Revision 3 — candidate `2726fc6` (for the GPU window)
+> Box's 99-call CPU validation of `0483dc7`: ringing-to-speaker **256→25s**, duplicate audio
+> **1281→0s**, baseline equivalence **99/99**, candidate E confirmed — but a new critical defect:
+> ~35s (3 calls) / 13s (4 historical) of **quiet-speaker audio present in the exclusive diarization
+> output disappeared during chunk construction**.
+> **Root cause:** `_clamp_to_speech` in the playground (candidate-E) chunker could pull a chunk bound
+> INSIDE the diarized interval when VAD missed a quiet speaker (or caught only a neighbour's edge bleed)
+> → real speaker audio trimmed. **Fix:** a coverage invariant (`_enforce_coverage`, both chunkers) — the
+> diarized interval is always fully covered; clamping may trim only the PADDING, never the interval;
+> chunk kept within the ASR limit by trimming padding back toward the interval. Quiet speech / short
+> greetings / first words preserved; zero cross-speaker duplication maintained. New diagnostic
+> `coverage_loss()` → runner warning `chunk_coverage_loss_s:<n>` flags any unexplained loss per recording.
+> Short-overlap recovery stays default-OFF; role resolver / models / language guard unchanged.
+> Tests: `test_v2_speech_preservation.py` (6) + corrected playground-chunking test; full CPU 55 +
+> candidate_arms green, contract 14/14. **Validate A2 (exclusive) on the affected calls — expect
+> `chunk_coverage_loss_s` ~0 and the ~35s/13s restored with duplicate audio still 0.**
+
 > ## Revision 2 — resolves the CPU NO-GO on `0dca827`
 > Production is **`V2_CANDIDATE=E` = playground chunker + core LID + indictrans2** (not the config.py
 > `speaker_v2` defaults), so Rev-1 corrections mostly hit the wrong path. Fixes (commit `5f19b1b`):
