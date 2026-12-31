@@ -70,6 +70,55 @@ def _clamp_padding(lo, hi, g_start, g_end, spk, raw, strict):
     return lo, hi
 
 
+def _enforce_coverage(lo, hi, g_start, g_end, hard_max):
+    """SPEECH-PRESERVATION INVARIANT (P0-A): clamping (padding / VAD speech / strict boundaries) may only
+    trim the PADDING around a chunk — it must NEVER pull a bound inside the diarized speaker interval
+    [g_start, g_end]. A quiet speaker whose speech is below VAD threshold otherwise gets clamped away and
+    disappears. So the diarized interval is always fully covered; then we keep within the ASR input limit
+    by trimming padding back toward the interval, never into it."""
+    lo = min(lo, g_start)
+    hi = max(hi, g_end)
+    if hi - lo > hard_max:
+        excess = (hi - lo) - hard_max
+        cut = min(g_start - lo, excess)       # give back the leading pad first
+        lo += cut
+        excess -= cut
+        hi -= min(hi - g_end, excess)         # then the trailing pad — never below g_end
+    return lo, hi
+
+
+def _covered(st, en, intervals):
+    """Length of [st,en] covered by the union of `intervals` (each clipped to [st,en])."""
+    clipped = sorted((max(st, a), min(en, b)) for a, b in intervals if b > st and a < en)
+    total, cur = 0.0, None
+    for a, b in clipped:
+        if cur is None or a > cur[1]:
+            if cur:
+                total += cur[1] - cur[0]
+            cur = [a, b]
+        else:
+            cur[1] = max(cur[1], b)
+    if cur:
+        total += cur[1] - cur[0]
+    return total
+
+
+def coverage_loss(diar_segments, chunks) -> float:
+    """Invariant check (P0-A): seconds of diarized speaker audio NOT covered by any same-speaker chunk.
+    0.0 means chunk construction dropped no detected speech. Any positive value is unexplained loss
+    between the (exclusive) diarization intervals and the submitted chunks — surfaced as a warning."""
+    by_spk: dict = {}
+    for c in chunks:
+        by_spk.setdefault(c.speaker, []).append((c.start, c.end))
+    lost = 0.0
+    for s in diar_segments:
+        st, en = s["start"], s["end"]
+        if en <= st:
+            continue
+        lost += max(0.0, (en - st) - _covered(st, en, by_spk.get(s["speaker"], [])))
+    return round(lost, 2)
+
+
 def _presplit(segs, pref_max):
     """Split any segment longer than pref_max into consecutive <=pref_max pieces."""
     out = []
@@ -175,11 +224,8 @@ def chunk_speakers_playground(diar_segments, duration, *, speech_segments=None, 
         lo = max(0.0, g_start - pad)
         hi = min(duration or g_end, g_end + pad)
         lo, hi = _clamp_padding(lo, hi, g_start, g_end, spk, raw, strict_boundaries)
-        lo, hi = _clamp_to_speech(lo, hi, speech_segments)   # keep the chunk on detected speech
-        if hi - lo > hard_max:                          # padding must never push past the Core input limit
-            hi = lo + hard_max
-        if hi <= lo:                                    # never drop a short utterance — fall back to its span
-            lo, hi = g_start, g_end
+        lo, hi = _clamp_to_speech(lo, hi, speech_segments)   # trim PADDING onto detected speech...
+        lo, hi = _enforce_coverage(lo, hi, g_start, g_end, hard_max)  # ...but never the speaker interval
         has_ov = any(s["speaker"] != spk and _overlaps((g_start, g_end), (s["start"], s["end"]))
                      for s in raw)
         chunks.append(Chunk(chunk_id=f"chunk_{idx:03d}", speaker=spk,
@@ -281,8 +327,7 @@ def chunk_speakers(diar_segments, duration, *, merge_gap=MERGE_GAP_S, pad=PAD_S,
         lo = max(0.0, g_start - pad)
         hi = min(duration or g_end, g_end + pad)
         lo, hi = _clamp_padding(lo, hi, g_start, g_end, spk, raw, strict_boundaries)
-        if hi <= lo:                                # P0-A/P2: never drop a short utterance to clamping —
-            lo, hi = g_start, g_end                 # fall back to its own span
+        lo, hi = _enforce_coverage(lo, hi, g_start, g_end, hard_max)  # never trim the speaker interval
         has_ov = any(s["speaker"] != spk and _overlaps((g_start, g_end), (s["start"], s["end"]))
                      for s in raw)
         chunks.append(Chunk(chunk_id=f"chunk_{idx:03d}", speaker=spk,

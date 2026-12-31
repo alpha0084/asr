@@ -60,11 +60,21 @@ def test_quietest_cut_without_audio_is_deterministic():
     ck(_quietest_cut(None, None, 10.0, 28.0) == 28.0, "no audio → fixed fallback cut (search_hi)")
 
 
-def test_clamps_to_detected_speech():
-    # chunk's diarized span is 0..2 but VAD only found speech 0.3..1.6 → bounds pull in, no silence padding
-    diar = [seg(0.0, 2.0, "A")]
-    pg = chunk_speakers_playground(diar, 10.0, speech_segments=[(0.3, 1.6)])
-    ck(pg[0].start >= 0.3 - 1e-6 and pg[0].end <= 1.6 + 1e-6, f"clamped to speech: {pg[0].start},{pg[0].end}")
+def test_padding_clamps_to_speech_but_interval_preserved():
+    # Padding beyond the diarized interval is trimmed to detected speech (no silence annexed), but the
+    # diarized interval itself is ALWAYS fully covered — clamping may only remove padding (Rev-3 fix).
+    diar = [seg(2.0, 4.0, "A")]
+    pg = chunk_speakers_playground(diar, 10.0, speech_segments=[(2.0, 4.0)])  # speech == the turn only
+    ck(pg[0].start >= 2.0 - 0.21 and pg[0].start <= 2.0 + 1e-6, f"leading pad trimmed to speech: {pg[0].start}")
+    ck(pg[0].end <= 4.0 + 0.21 and pg[0].end >= 4.0 - 1e-6, f"trailing pad trimmed to speech: {pg[0].end}")
+
+
+def test_quiet_edges_of_a_turn_are_not_trimmed():
+    # diarized turn 2..4, but VAD only detects the loud MIDDLE 2.5..3.5 — the quiet edges must NOT be
+    # clamped away (that was the ~35s production speech-loss defect).
+    diar = [seg(2.0, 4.0, "A")]
+    pg = chunk_speakers_playground(diar, 10.0, speech_segments=[(2.5, 3.5)])
+    ck(pg[0].start <= 2.0 and pg[0].end >= 4.0, f"whole diarized turn kept, quiet edges intact: {pg[0].start},{pg[0].end}")
 
 
 def test_short_utterance_not_dropped():

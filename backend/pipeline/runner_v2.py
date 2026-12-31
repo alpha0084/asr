@@ -502,6 +502,12 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     else:
         chunks = chunk_speakers(chunk_segments, duration, strict_boundaries=_use_exclusive,
                                 pause_aware=config.V2_PAUSE_AWARE_SPLIT, waveform=waveform, sr=sr)
+    # P0-A invariant: chunk construction must cover every diarized interval it was given — flag any
+    # unexplained speech loss between the (exclusive) diarization and the submitted chunks.
+    from .speaker_chunker import coverage_loss
+    _cov_loss = coverage_loss(chunk_segments, chunks)
+    if _cov_loss > 0.5:
+        warnings_v2.append(f"chunk_coverage_loss_s:{_cov_loss}")
 
     stage("Transcribing")
     _t = time.time()
