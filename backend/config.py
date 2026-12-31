@@ -197,6 +197,12 @@ def _flag(name: str) -> bool:
 # P0-A: build ASR chunks from pyannote EXCLUSIVE (non-overlapping) diarization so no audio interval is
 # transcribed under two speaker IDs; the regular diarization is kept for overlap diagnostics.
 V2_EXCLUSIVE_DIARIZATION = _flag("V2_EXCLUSIVE_DIARIZATION")
+# P2: exclusive diarization drops the non-dominant speaker during overlaps, which can delete a GENUINE
+# short backchannel (acknowledgement/interruption). When > 0, re-insert regular-diarization segments up
+# to this length that the exclusive partition dropped, as their own short chunks — bounding the
+# re-duplicated audio to short spans. Default 0 = off (do not blindly restore overlaps); the dropped
+# count is MEASURED regardless so Box can size genuine-vs-duplicate before enabling.
+V2_EXCLUSIVE_KEEP_SHORT_OVERLAP_S = float(os.getenv("V2_EXCLUSIVE_KEEP_SHORT_OVERLAP_S", "0"))
 # P0-B: drop confirmed ringback/tone intervals that carry NO detected speech before chunking (tone + VAD
 # together — never a blanket VAD-only hard filter; no fixed-duration trim).
 V2_RINGBACK_SUPPRESS = _flag("V2_RINGBACK_SUPPRESS")
@@ -206,6 +212,10 @@ V2_TONE_BAND_LOW_HZ = float(os.getenv("V2_TONE_BAND_LOW_HZ", "380"))
 V2_TONE_BAND_HIGH_HZ = float(os.getenv("V2_TONE_BAND_HIGH_HZ", "480"))
 V2_TONE_BAND_ENERGY_MIN = float(os.getenv("V2_TONE_BAND_ENERGY_MIN", "0.6"))   # ≥60% energy in-band
 V2_TONE_FLATNESS_MAX = float(os.getenv("V2_TONE_FLATNESS_MAX", "0.25"))        # peaky, not noise-like
+# Ringback has a cadence (tone · silence · tone …). Bridge detected tones across an intervening gap up
+# to this long WHEN the gap carries no VAD speech, so a ring region is removed as ONE block instead of
+# leaving the inter-ring silences as separate segments (which fragments into extra hallucinated turns).
+V2_RING_MAX_BRIDGE_S = float(os.getenv("V2_RING_MAX_BRIDGE_S", "6.0"))
 # P0-C: don't route a short/uncertain turn to the English engine purely because the speaker's inherited
 # language is English on a non-English-primary call — fall back to auto language detection instead.
 V2_SHORT_TURN_LANG_GUARD = _flag("V2_SHORT_TURN_LANG_GUARD")

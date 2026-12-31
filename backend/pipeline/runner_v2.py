@@ -475,6 +475,15 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         _overlap_lost = round(sum(max(0.0, o["end"] - o["start"]) for o in diar.overlapping_speech), 2)
         if _overlap_lost > 0:
             warnings_v2.append(f"exclusive_diarization_overlap_reassigned_s:{_overlap_lost}")
+        # P2: measure short utterances the exclusive partition dropped (genuine-vs-duplicate sizing), and
+        # optionally recover short backchannels (bounded re-duplication) when configured. MEASURED always.
+        from ..engines.speaker.diarization import recover_short_overlaps
+        chunk_segments, _dropped_short, _recovered_short = recover_short_overlaps(
+            chunk_segments, diar.segments, config.V2_EXCLUSIVE_KEEP_SHORT_OVERLAP_S)
+        if _dropped_short:
+            warnings_v2.append(f"exclusive_short_overlap_dropped:{_dropped_short}")
+        if _recovered_short:
+            warnings_v2.append(f"exclusive_short_overlap_recovered:{_recovered_short}")
     # P0-B: VAD speech intervals (computed once; also reused by playground chunking + ringback).
     _speech_iv = vad.speech_intervals(waveform, sr) if (config.V2_RINGBACK_SUPPRESS
                      or config.candidate_config()["chunk_mode"] == "playground") else None
@@ -486,8 +495,10 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     _segments_modified = _use_exclusive or config.V2_RINGBACK_SUPPRESS
     if config.candidate_config()["chunk_mode"] == "playground":
         from .speaker_chunker import chunk_speakers_playground
+        # P0-A applies to the PRODUCTION path too (candidate E uses playground): strict boundaries when
+        # the exclusive partition drives chunking, so padding can't reintroduce the residual overlap.
         chunks = chunk_speakers_playground(chunk_segments, duration, speech_segments=_speech_iv,
-                                           waveform=waveform, sr=sr)
+                                           waveform=waveform, sr=sr, strict_boundaries=_use_exclusive)
     else:
         chunks = chunk_speakers(chunk_segments, duration, strict_boundaries=_use_exclusive,
                                 pause_aware=config.V2_PAUSE_AWARE_SPLIT, waveform=waveform, sr=sr)

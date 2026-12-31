@@ -82,6 +82,23 @@ def _overlaps_speech(start, end, speech):
     return any(e > start and s < end for s, e in (speech or []))
 
 
+def _bridge_no_speech(ring, speech, max_gap):
+    """Merge consecutive ring spans across an intervening gap when that gap carries NO VAD speech and is
+    <= max_gap — so a tone·silence·tone ring cadence becomes ONE region to remove, not several (which
+    would leave the inter-ring silences as separate fragments → extra hallucinated turns)."""
+    if not ring:
+        return []
+    ring = sorted(ring)
+    out = [list(ring[0])]
+    for s, e in ring[1:]:
+        gap_s, gap_e = out[-1][1], s
+        if gap_e - gap_s <= max_gap and not _overlaps_speech(gap_s, gap_e, speech):
+            out[-1][1] = max(out[-1][1], e)       # bridge: swallow the silent gap into the ring region
+        else:
+            out.append([s, e])
+    return [(round(s, 3), round(e, 3)) for s, e in out]
+
+
 def suppress_ringback(diar_segments, waveform, sr, speech_intervals):
     """Remove CONFIRMED-ring spans (tonal AND no VAD speech) from diar segments before chunking.
 
@@ -97,6 +114,8 @@ def suppress_ringback(diar_segments, waveform, sr, speech_intervals):
         ring = [(s, e) for (s, e) in tones if not _overlaps_speech(s, e, speech_intervals)]
         if not ring:
             return list(diar_segments), 0.0
+        # bridge the ring cadence (tone·silence·tone) into whole regions so we don't fragment it
+        ring = _bridge_no_speech(ring, speech_intervals, config.V2_RING_MAX_BRIDGE_S)
         out = []
         removed = 0.0
         for seg in diar_segments:
