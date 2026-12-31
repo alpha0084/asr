@@ -475,12 +475,18 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         _overlap_lost = round(sum(max(0.0, o["end"] - o["start"]) for o in diar.overlapping_speech), 2)
         if _overlap_lost > 0:
             warnings_v2.append(f"exclusive_diarization_overlap_reassigned_s:{_overlap_lost}")
+    # P0-B: VAD speech intervals (computed once; also reused by playground chunking + ringback).
+    _speech_iv = vad.speech_intervals(waveform, sr) if (config.V2_RINGBACK_SUPPRESS
+                     or config.candidate_config()["chunk_mode"] == "playground") else None
+    if config.V2_RINGBACK_SUPPRESS:
+        from . import toneguard
+        chunk_segments, _ring_removed = toneguard.suppress_ringback(chunk_segments, waveform, sr, _speech_iv)
+        if _ring_removed > 0:
+            warnings_v2.append(f"ringback_suppressed_s:{_ring_removed}")
+    _segments_modified = _use_exclusive or config.V2_RINGBACK_SUPPRESS
     if config.candidate_config()["chunk_mode"] == "playground":
         from .speaker_chunker import chunk_speakers_playground
-        # playground chunking clamps to real VAD speech INTERVALS (seconds). Compute them here — the gate
-        # above only produced (seconds, count); passing that count as intervals was the M1 crash.
-        speech_segs = vad.speech_intervals(waveform, sr)
-        chunks = chunk_speakers_playground(chunk_segments, duration, speech_segments=speech_segs,
+        chunks = chunk_speakers_playground(chunk_segments, duration, speech_segments=_speech_iv,
                                            waveform=waveform, sr=sr)
     else:
         chunks = chunk_speakers(chunk_segments, duration, strict_boundaries=_use_exclusive)
@@ -663,9 +669,9 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     for t in turns:
         t["role"] = roles_map.get(t["speaker"], "UNKNOWN")
 
-    # P0-A: talk-time must share the chunks' basis — compute it from the exclusive (non-overlapping)
-    # segments when those drove chunking, so a speaker's seconds aren't double-counted across overlaps.
-    _talk_src = chunk_segments if _use_exclusive else diar.segments
+    # P0-A/P0-B: talk-time must share the chunks' basis — use the segments that actually drove chunking
+    # (exclusive partition and/or ringback-suppressed) so seconds aren't double-counted or inflated by ring.
+    _talk_src = chunk_segments if _segments_modified else diar.segments
     stats = assemble.talk_stats(
         [{"start": s["start"], "end": s["end"], "speaker": s["speaker"]} for s in _talk_src],
         duration)
