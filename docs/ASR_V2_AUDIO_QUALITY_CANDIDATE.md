@@ -4,6 +4,23 @@
 **Status:** implemented + CPU-tested on the Mac; **NOT deployed**. Deployment requires independent GPU
 quality validation (A0–A5 on identical audio) and explicit approval.
 
+> ## Revision 2 — resolves the CPU NO-GO on `0dca827`
+> Production is **`V2_CANDIDATE=E` = playground chunker + core LID + indictrans2** (not the config.py
+> `speaker_v2` defaults), so Rev-1 corrections mostly hit the wrong path. Fixes (commit `5f19b1b`):
+>
+> | Box finding | Root cause | Fix | Proof (CPU) |
+> |---|---|---|---|
+> | ringback turns 75→**106** | removing only tonal frames left inter-ring silences as separate fragments → extra hallucinated turns | bridge tones across no-speech gaps (`V2_RING_MAX_BRIDGE_S=6`) → remove the whole ring region as one block; never bridge across speech | `test_ring_cadence_not_fragmented`, `test_ring_bridge_respects_speech_gap` |
+> | pause-aware **no effect** | flag only touched `speaker_v2`; production uses the playground splitter, which ALREADY quiet-cuts | confirmed production quiet-cuts; integration test proves it, and that the splitter choice changes boundaries | `test_production_splitter_quiet_vs_fixed` |
+> | duplicate audio 353→**13s** residual | `strict_boundaries` wasn't passed to the playground chunker | `chunk_speakers_playground(strict_boundaries=…)` wired on the production path | `test_playground_strict_removes_cross_speaker_overlap` |
+> | short-utterance retention 94%→**74%** | exclusive partition drops the non-dominant speaker in overlaps (genuine backchannels) | MEASURE dropped shorts (`exclusive_short_overlap_dropped:N`); optional bounded recovery `V2_EXCLUSIVE_KEEP_SHORT_OVERLAP_S` restores only SHORT backchannels; `hi<=lo` fallback stops strict clamping zeroing a short turn | `test_short_overlap_drop_is_measured`, `test_short_overlap_recovered_when_enabled`, `test_long_overlap_not_recovered` |
+>
+> New switches/diagnostics: `V2_EXCLUSIVE_KEEP_SHORT_OVERLAP_S` (default 0 = measure only, no restore),
+> `V2_RING_MAX_BRIDGE_S` (6s). Warnings: `exclusive_short_overlap_dropped/recovered`, `ringback_suppressed_s`.
+> **Candidate head is now `5f19b1b`** (code) — the branch head includes this handover doc.
+> Role resolver still unchanged (P4). Measure false-ring DURATION + short-drop COUNTS on CPU/chunk level
+> before GPU validation; hallucinated-word counts still need GPU.
+
 Every correction is behind an **independent config switch, default OFF**, so the branch's default
 behaviour is byte-identical to `25760d2` (experiment A0). Enable per arm with env vars.
 
