@@ -14,8 +14,9 @@ from dataclasses import dataclass, field
 @dataclass
 class DiarResult:
     speakers: list[str]
-    segments: list[dict]                       # [{speaker, start, end}] (internal key)
+    segments: list[dict]                       # [{speaker, start, end}] (internal key; may overlap)
     overlapping_speech: list[dict] = field(default_factory=list)  # [{start, end, speakers:[...]}]
+    exclusive_segments: list[dict] | None = None  # non-overlapping partition (community-1), or None
 
 
 def _overlaps(a, b) -> bool:
@@ -34,12 +35,47 @@ def _find_overlaps(segs):
     return out
 
 
+def _norm(segs):
+    return [{"speaker": s["speaker"], "start": round(s["start"], 3), "end": round(s["end"], 3)}
+            for s in segs]
+
+
+def recover_short_overlaps(exclusive, regular, max_s):
+    """P2: the exclusive partition assigns overlaps to ONE speaker, deleting the other speaker's
+    audio there — which can drop a GENUINE short backchannel. Returns
+    (segments, dropped_count, recovered_count):
+      - dropped_count: short (<= max_s, or <= 2s for the measurement when max_s<=0) regular segments the
+        exclusive partition does NOT cover with the SAME speaker — MEASURED always, so Box can quantify
+        how many short utterances the exclusive mode removed (genuine vs duplicate).
+      - when max_s > 0, those dropped shorts are re-inserted as their own chunks (bounded re-duplication
+        of only short spans), and recovered_count reflects them; otherwise segments == exclusive and
+        recovered_count == 0 (do not blindly restore overlaps)."""
+    if not exclusive:
+        return list(regular), 0, 0
+    measure_max = max_s if max_s > 0 else 2.0
+
+    def _ov(a, b):
+        return a["start"] < b["end"] and b["start"] < a["end"]
+
+    dropped = []
+    for r in regular:
+        if (r["end"] - r["start"]) > measure_max:
+            continue
+        if any(e["speaker"] == r["speaker"] and _ov(e, r) for e in exclusive):
+            continue                                  # already represented by the same speaker
+        dropped.append(r)
+    if max_s > 0:
+        recov = [dict(r) for r in dropped if (r["end"] - r["start"]) <= max_s]
+        return list(exclusive) + recov, len(dropped), len(recov)
+    return list(exclusive), len(dropped), 0
+
+
 def diarize(waveform, sr, num_speakers=None) -> DiarResult:
-    from ...pipeline.diarize import diarize as _v1_diarize   # reuse the working pyannote call
-    segs = _v1_diarize(waveform, sr, num_speakers=num_speakers)   # [{start,end,speaker}] sorted
+    from ...pipeline.diarize import diarize_both   # reuse the working pyannote call (one run, both outputs)
+    segs, exclusive = diarize_both(waveform, sr, num_speakers=num_speakers)  # [{start,end,speaker}] sorted
     speakers = sorted({s["speaker"] for s in segs})
     # Keep the INTERNAL key "speaker" (what chunker/profile/talk_stats all expect) — the
     # external spec's "speakerId" naming is applied only where the result is serialized.
-    out_segs = [{"speaker": s["speaker"], "start": round(s["start"], 3), "end": round(s["end"], 3)}
-                for s in segs]
-    return DiarResult(speakers=speakers, segments=out_segs, overlapping_speech=_find_overlaps(segs))
+    return DiarResult(speakers=speakers, segments=_norm(segs),
+                      overlapping_speech=_find_overlaps(segs),
+                      exclusive_segments=(_norm(exclusive) if exclusive else None))

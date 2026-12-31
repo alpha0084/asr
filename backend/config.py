@@ -195,6 +195,41 @@ V2_UNRESOLVED_MATERIAL_RATIO = float(os.getenv("V2_UNRESOLVED_MATERIAL_RATIO", "
 # is an UNCONTROLLED difference in the current candidate — expose it as an INDEPENDENT, default-OFF option
 # so Core-English vs Whisper-English can be compared on identical segments. Default off ⇒ routing unchanged.
 V2_ENGLISH_ON_CORE = os.getenv("V2_ENGLISH_ON_CORE", "").strip().lower() in ("1", "true", "yes", "on")
+
+# --- Audio-quality corrections (fix/asr-v2-audio-quality). Each is an INDEPENDENT switch, default OFF
+# so the default path reproduces 25760d2 exactly (experiment A0). The Box enables them per A/B arm. ---
+def _flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+# P0-A: build ASR chunks from pyannote EXCLUSIVE (non-overlapping) diarization so no audio interval is
+# transcribed under two speaker IDs; the regular diarization is kept for overlap diagnostics.
+V2_EXCLUSIVE_DIARIZATION = _flag("V2_EXCLUSIVE_DIARIZATION")
+# P2: exclusive diarization drops the non-dominant speaker during overlaps, which can delete a GENUINE
+# short backchannel (acknowledgement/interruption). When > 0, re-insert regular-diarization segments up
+# to this length that the exclusive partition dropped, as their own short chunks — bounding the
+# re-duplicated audio to short spans. Default 0 = off (do not blindly restore overlaps); the dropped
+# count is MEASURED regardless so Box can size genuine-vs-duplicate before enabling.
+V2_EXCLUSIVE_KEEP_SHORT_OVERLAP_S = float(os.getenv("V2_EXCLUSIVE_KEEP_SHORT_OVERLAP_S", "0"))
+# P0-B: drop confirmed ringback/tone intervals that carry NO detected speech before chunking (tone + VAD
+# together — never a blanket VAD-only hard filter; no fixed-duration trim).
+V2_RINGBACK_SUPPRESS = _flag("V2_RINGBACK_SUPPRESS")
+# ~400–450 Hz call-progress tones; a frame is "tonal" when its energy concentrates in this band and it is
+# spectrally peaky (low flatness). Env-tunable for other telephony tone plans.
+V2_TONE_BAND_LOW_HZ = float(os.getenv("V2_TONE_BAND_LOW_HZ", "380"))
+V2_TONE_BAND_HIGH_HZ = float(os.getenv("V2_TONE_BAND_HIGH_HZ", "480"))
+V2_TONE_BAND_ENERGY_MIN = float(os.getenv("V2_TONE_BAND_ENERGY_MIN", "0.6"))   # ≥60% energy in-band
+V2_TONE_FLATNESS_MAX = float(os.getenv("V2_TONE_FLATNESS_MAX", "0.25"))        # peaky, not noise-like
+# Ringback has a cadence (tone · silence · tone …). Bridge detected tones across an intervening gap up
+# to this long WHEN the gap carries no VAD speech, so a ring region is removed as ONE block instead of
+# leaving the inter-ring silences as separate segments (which fragments into extra hallucinated turns).
+V2_RING_MAX_BRIDGE_S = float(os.getenv("V2_RING_MAX_BRIDGE_S", "6.0"))
+# P0-C: don't route a short/uncertain turn to the English engine purely because the speaker's inherited
+# language is English on a non-English-primary call — fall back to auto language detection instead.
+V2_SHORT_TURN_LANG_GUARD = _flag("V2_SHORT_TURN_LANG_GUARD")
+# P0-D: pre-split over-long single-speaker runs at the QUIETEST instant (reuse the playground quiet-cut)
+# instead of a fixed boundary, so cuts avoid landing mid-word. Respects speaker boundaries + the ASR limit.
+V2_PAUSE_AWARE_SPLIT = _flag("V2_PAUSE_AWARE_SPLIT")
 # A recording whose REQUIRED primary engine couldn't be GPU-admitted (transient shortage) is bounded-
 # requeued this many times before becoming an explicit error — prevents an infinite requeue loop while
 # letting it wait for memory to free (never substitutes a secondary engine for the primary).

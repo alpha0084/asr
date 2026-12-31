@@ -32,6 +32,15 @@ def _supported(code: str) -> bool:
     return bool(code) and code != UNKNOWN and code in SUPPORTED_LANGS
 
 
+def _short_turn_guard() -> bool:
+    """P0-C flag, read live so it can be toggled per A/B arm. Default off ⇒ routing unchanged."""
+    try:
+        from ... import config
+        return bool(config.V2_SHORT_TURN_LANG_GUARD)
+    except Exception:
+        return False
+
+
 def _slice(waveform, start_s, end_s):
     return waveform[int(start_s * _SR):int(end_s * _SR)]
 
@@ -129,6 +138,17 @@ def segment_language(detector, chunk_audio, *, profile: LanguageProfile | None =
             if r.code in seen:
                 return r
             # confident but out-of-profile vs a KNOWN call -> treat as misdetection, fall to context
+    # Context fallback — reached by a SHORT turn (dur < _MIN_SEG_S, chunk LID skipped) or an UNCERTAIN
+    # one (chunk LID unknown/out-of-profile). P0-C: do NOT route to the English engine purely because the
+    # speaker's inherited language is English on a non-English-primary call — that mis-sends short Indic
+    # turns to Whisper-English. Fall back to automatic detection (UNKNOWN → router auto), which still
+    # recognises a genuine short English phrase. Genuine English-primary calls keep English (no forcing).
+    ctx = spk_langs[0] if spk_langs else (profile.primary if (profile and profile.primary != UNKNOWN)
+                                          else None)
+    if _short_turn_guard() and ctx == "en":
+        call_primary = profile.primary if profile else UNKNOWN
+        if call_primary != "en":
+            return LanguageResult(code=UNKNOWN, source="short_turn_autodetect")
     if spk_langs:
         return LanguageResult(code=spk_langs[0], source="context")
     if profile and profile.primary != UNKNOWN:

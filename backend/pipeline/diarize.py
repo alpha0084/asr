@@ -44,11 +44,21 @@ def _get_pipeline(device: str):
     return _pipeline
 
 
-def diarize(waveform, sr, num_speakers: int | None = None, device: str | None = None) -> list:
-    """Return [{start, end, speaker}] sorted by start time.
+def _turns_from(annotation) -> list:
+    turns = [
+        {"start": seg.start, "end": seg.end, "speaker": spk}
+        for seg, _, spk in annotation.itertracks(yield_label=True)
+    ]
+    turns.sort(key=lambda t: t["start"])
+    return turns
 
-    Feeds an in-memory waveform dict (not a file path) so pyannote never touches
-    torchcodec. num_speakers pins the count (e.g. 2 for a 1:1 call) if known.
+
+def diarize_both(waveform, sr, num_speakers: int | None = None, device: str | None = None):
+    """Run the pyannote pipeline ONCE and return (regular_turns, exclusive_turns).
+
+    `exclusive_turns` is pyannote community-1's non-overlapping diarization (each instant assigned to at
+    most one speaker) when the installed pipeline exposes it, else None. Both are [{start,end,speaker}]
+    sorted by start. Kept as one call so the expensive GPU step isn't run twice.
     """
     import torch
 
@@ -62,13 +72,18 @@ def diarize(waveform, sr, num_speakers: int | None = None, device: str | None = 
     with suppress_stderr():
         output = pipe({"waveform": wf, "sample_rate": sr}, **kwargs)
 
-    # pyannote 4.x returns DiarizeOutput(.speaker_diarization: Annotation);
-    # older versions return an Annotation directly.
-    annotation = getattr(output, "speaker_diarization", output)
+    # pyannote 4.x returns DiarizeOutput(.speaker_diarization: Annotation) and, on community-1, an
+    # .exclusive_speaker_diarization Annotation; older versions return an Annotation directly.
+    regular = getattr(output, "speaker_diarization", output)
+    exclusive = getattr(output, "exclusive_speaker_diarization", None)
+    return _turns_from(regular), (_turns_from(exclusive) if exclusive is not None else None)
 
-    turns = [
-        {"start": seg.start, "end": seg.end, "speaker": spk}
-        for seg, _, spk in annotation.itertracks(yield_label=True)
-    ]
-    turns.sort(key=lambda t: t["start"])
-    return turns
+
+def diarize(waveform, sr, num_speakers: int | None = None, device: str | None = None) -> list:
+    """Return [{start, end, speaker}] sorted by start time (regular, possibly-overlapping diarization).
+
+    Feeds an in-memory waveform dict (not a file path) so pyannote never touches
+    torchcodec. num_speakers pins the count (e.g. 2 for a 1:1 call) if known.
+    """
+    regular, _ = diarize_both(waveform, sr, num_speakers=num_speakers, device=device)
+    return regular
