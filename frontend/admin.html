@@ -186,6 +186,10 @@ async function api(path,opts={}){
 }
 function el(id){return document.getElementById(id)}
 function esc(s){return (s??"").toString().replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+// jsq: safe to drop inside a SINGLE-QUOTED JS string that itself sits in a double-quoted HTML attribute
+// (onclick="fn('...')"). esc() does NOT escape ' or \, so a value like o'brien@x.com broke out of the
+// JS string → stored XSS. Escape \ and ' for the JS layer, then esc() for the HTML-attribute layer.
+function jsq(s){return esc((s??"").toString().replace(/\\/g,"\\\\").replace(/'/g,"\\'"));}
 function toast(msg,bad){const t=document.createElement("div");t.className="toast";
   t.style.borderLeftColor=bad?"var(--err)":"var(--good)";t.textContent=msg;
   document.body.appendChild(t);setTimeout(()=>t.remove(),2800)}
@@ -616,10 +620,10 @@ async function loadContainers(){
       <td>${cpu}</td><td>${mem}</td><td>${c.restarts||0}</td>
       <td class="muted" style="font-size:11px">${esc(c.image||"")}</td>
       <td style="white-space:nowrap">
-        <button class="sm" onclick="ctAction('${svc}','restart')">Restart</button>
-        ${c.service!=="app"?`<button class="sm" onclick="ctAction('${svc}','stop')">Stop</button>`:""}
-        ${c.status!=="running"?`<button class="sm" onclick="ctAction('${svc}','start')">Start</button>`:""}
-        <button class="sm" onclick="ctLogs('${svc}')">Logs</button>
+        <button class="sm" onclick="ctAction('${jsq(svc)}','restart')">Restart</button>
+        ${c.service!=="app"?`<button class="sm" onclick="ctAction('${jsq(svc)}','stop')">Stop</button>`:""}
+        ${c.status!=="running"?`<button class="sm" onclick="ctAction('${jsq(svc)}','start')">Start</button>`:""}
+        <button class="sm" onclick="ctLogs('${jsq(svc)}')">Logs</button>
       </td></tr>`;
   }).join("") : `<tr><td colspan="8" class="muted">no containers</td></tr>`;
 }
@@ -877,21 +881,25 @@ async function loadTasks(){
         <td class="muted" style="font-size:11px">${esc(t.callback_result||"—")}</td>
         <td class="muted" style="font-size:11px">${fdate(t.created_at)}</td>
         <td><div class="actions">
-          <button class="sm" onclick="viewRecordingDetail('${t.task_id}')" title="Native + English + diagnostics">Detail</button>
-          <button class="sm" onclick="viewTranscriptData('${t.task_id}')">Transcript</button>
-          <button class="sm" style="background:var(--accent2)" onclick="viewSummaryData('${t.task_id}')">Summary</button>
-          <button class="sm" style="background:var(--accent2)" onclick="viewAnalyticsData('${t.task_id}')">Analytics</button>
+          <button class="sm" onclick="viewRecordingDetail('${jsq(t.task_id)}')" title="Native + English + diagnostics">Detail</button>
+          <button class="sm" onclick="viewTranscriptData('${jsq(t.task_id)}')">Transcript</button>
+          <button class="sm" style="background:var(--accent2)" onclick="viewSummaryData('${jsq(t.task_id)}')">Summary</button>
+          <button class="sm" style="background:var(--accent2)" onclick="viewAnalyticsData('${jsq(t.task_id)}')">Analytics</button>
           ${summarized
-            ? `<button class="sm ghost" onclick="rerun('${t.task_id}','summary')">Re-summarize</button>`
-            : `<button class="sm ghost" onclick="rerun('${t.task_id}','summary')" ${done?"":"disabled"} title="${done?'Generate the summary':'Transcription not finished yet'}">Summarize</button>`}
+            ? `<button class="sm ghost" onclick="rerun('${jsq(t.task_id)}','summary')">Re-summarize</button>`
+            : `<button class="sm ghost" onclick="rerun('${jsq(t.task_id)}','summary')" ${done?"":"disabled"} title="${done?'Generate the summary':'Transcription not finished yet'}">Summarize</button>`}
           ${analyzed
-            ? `<button class="sm ghost" onclick="rerun('${t.task_id}','analytics')">Re-analyze</button>`
-            : `<button class="sm ghost" onclick="rerun('${t.task_id}','analytics')" ${done?"":"disabled"} title="${done?'Run the analytics':'Transcription not finished yet'}">Analyze</button>`}
-          <button class="sm warn" onclick="rerun('${t.task_id}','transcribe')" ${done?"":"disabled"} title="${done?'Transcribe again':'Wait for the first transcription to finish'}">Re-transcribe</button>
-          <button class="sm danger" onclick="del('${t.task_id}')">Delete</button>
+            ? `<button class="sm ghost" onclick="rerun('${jsq(t.task_id)}','analytics')">Re-analyze</button>`
+            : `<button class="sm ghost" onclick="rerun('${jsq(t.task_id)}','analytics')" ${done?"":"disabled"} title="${done?'Run the analytics':'Transcription not finished yet'}">Analyze</button>`}
+          <button class="sm warn" onclick="rerun('${jsq(t.task_id)}','transcribe')" ${done?"":"disabled"} title="${done?'Transcribe again':'Wait for the first transcription to finish'}">Re-transcribe</button>
+          <button class="sm danger" onclick="del('${jsq(t.task_id)}')">Delete</button>
         </div></td></tr>`;}).join("")+`</table></div>`;
 }
-async function rerun(id,stage){ try{ await api(`/tasks/${id}/rerun?stage=${stage}`,{method:"POST"}); toast(`re-run ${stage} queued`); loadTasks(); }catch(e){ toast(e.message,true) } }
+const _RERUN_MSG={transcribe:"Re-transcribe this recording? This overwrites the current transcript, summary and analytics.",
+  summary:"Re-generate the summary? This overwrites the current summary.",
+  analytics:"Re-run analytics? This overwrites the current scorecard."};
+async function rerun(id,stage){ if(!confirm(_RERUN_MSG[stage]||`Re-run ${stage}? This overwrites the current result.`)) return;
+  try{ await api(`/tasks/${id}/rerun?stage=${stage}`,{method:"POST"}); toast(`re-run ${stage} queued`); loadTasks(); }catch(e){ toast(e.message,true) } }
 async function del(id){ if(!confirm("Delete this recording and its files?"))return;
   try{ await api(`/tasks/${id}`,{method:"DELETE"}); toast("deleted"); loadTasks(); }catch(e){ toast(e.message,true) } }
 
@@ -918,7 +926,7 @@ async function viewRecordingDetail(id){
   try{ [d, full] = await Promise.all([api(`/tasks/${id}/detail`), api(`/tasks/${id}`).catch(()=>null)]); }
   catch(e){ el("view").innerHTML=`<div class="card"><button class="ghost sm" onclick="backToRecordings()">← Back</button>
     <div class="statepanel"><div class="big">Could not load this recording</div><div>${esc(_errDetail(e))}</div>
-    <button class="ghost sm" style="margin-top:10px" onclick="viewRecordingDetail('${esc(id)}')">Retry</button></div></div>`; return; }
+    <button class="ghost sm" style="margin-top:10px" onclick="viewRecordingDetail('${jsq(id)}')">Retry</button></div></div>`; return; }
   const back=`<button class="ghost sm" onclick="backToRecordings()">← Back to recordings</button>`;
   if(d.status&&d.status!=="done"){ el("view").innerHTML=`<div class="card">${back}
     <h2 style="margin:10px 0">${esc(d.filename||id)}</h2>
@@ -966,9 +974,9 @@ async function viewRecordingDetail(id){
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
         ${back}
         <div class="fbar">
-          <button class="sm ghost" onclick="viewHistory('${esc(id)}')">History</button>
-          <button class="sm warn" onclick="rerun('${esc(id)}','summary')">Re-summarize</button>
-          <button class="sm warn" onclick="rerun('${esc(id)}','analytics')">Re-analyze</button>
+          <button class="sm ghost" onclick="viewHistory('${jsq(id)}')">History</button>
+          <button class="sm warn" onclick="rerun('${jsq(id)}','summary')">Re-summarize</button>
+          <button class="sm warn" onclick="rerun('${jsq(id)}','analytics')">Re-analyze</button>
         </div>
       </div>
       <h2 style="margin:10px 0 6px">${esc(d.filename||id)}</h2>
@@ -1097,7 +1105,7 @@ async function viewHistory(id){
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">${_rtBadge(r.run_type)}
         <span class="muted" style="font-size:11px">${esc((r.created_at||"").replace("T"," ").slice(0,19))}</span>
         <b style="font-size:13px">${metric}</b><span class="muted" style="font-size:11px">${r.processing_seconds!=null?r.processing_seconds+"s":""}</span>
-        <button class="sm ghost" style="margin-left:auto" onclick="viewRun('${r.run_id}')">View output</button></div>
+        <button class="sm ghost" style="margin-left:auto" onclick="viewRun('${jsq(r.run_id)}')">View output</button></div>
       ${pstr?`<div class="muted" style="font-size:11px;margin-top:3px">${pstr}</div>`:""}</div>`;}).join("");
   _detailShell(`History — ${esc(id)} · ${runs.length} runs`,`<p class="muted" style="font-size:12px;margin:0 0 6px">Every stage execution, newest first, with the exact parameters used.</p>${rows}`);
 }
@@ -1212,10 +1220,11 @@ async function loadWebLog(){ const evs=await api("/webhooks?limit=100");
     evs.map(e=>`<tr><td class="muted" style="font-size:11px">${esc((e.updated_at||e.created_at||"").replace("T"," ").slice(0,19))}</td>
     <td>${esc(e.task_id)}</td><td>${esc(e.event_type)}</td><td>${badge(e.status)}</td><td>${e.attempts}</td>
     <td class="err" style="font-size:11px">${esc(e.last_error||"")}</td>
-    <td><button class="sm ghost" onclick="refire('${e.id}')">Re-fire</button></td></tr>`).join("")+`</table></div>`
+    <td><button class="sm ghost" onclick="refire('${jsq(e.id)}')">Re-fire</button></td></tr>`).join("")+`</table></div>`
     :`<p class="muted">No webhook deliveries yet.</p>`;
 }
-async function refire(id){ try{ await api(`/webhooks/${id}/redeliver`,{method:"POST"}); toast("re-fire queued"); setTimeout(loadWebLog,800); }catch(e){ toast(e.message,true) } }
+async function refire(id){ if(!confirm("Re-send this webhook event to the configured listener?")) return;
+  try{ await api(`/webhooks/${id}/redeliver`,{method:"POST"}); toast("re-fire queued"); setTimeout(loadWebLog,800); }catch(e){ toast(e.message,true) } }
 
 /* ---------- api keys (one per environment, each with its own webhook) ---------- */
 const KW_EVENTS=["transcribed","summarized","analyzed"];
@@ -1237,11 +1246,11 @@ function keyCard(k){
     <label>Listener URL</label><input id="kw_url_${k.id}" value="${esc(k.webhook_url||'')}" placeholder="https://<env>.rhymecall.../integrations/asr/webhook">
     <label style="margin-top:8px">Signing secret (HMAC-SHA256, sent as X-ASR-Signature)</label><input id="kw_sec_${k.id}" value="${esc(k.webhook_secret||'')}" placeholder="this environment's secret">
     <label style="margin-top:8px">Fire on</label><div>${KW_EVENTS.map(e=>`<label style="display:inline-block;margin-right:14px"><input type="checkbox" class="kwev_${k.id}" value="${e}" ${ev.includes(e)?"checked":""} style="width:auto"> ${e}</label>`).join("")}</div>
-    <button class="sm" style="margin-top:10px" onclick="saveKeyWebhook('${k.id}')">Save webhook</button></div>`;
+    <button class="sm" style="margin-top:10px" onclick="saveKeyWebhook('${jsq(k.id)}')">Save webhook</button></div>`;
   return `<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
     <div><b>${esc(k.label)}</b> <span class="muted" style="font-size:12px">${esc(k.prefix)}… · ${fdate(k.created_at)}</span>
       ${k.revoked_at?'<span class="badge b-err">revoked</span>':'<span class="badge b-done">active</span>'}</div>
-    ${k.revoked_at?"":`<button class="sm danger" onclick="revokeKey('${k.id}')">Revoke</button>`}</div>${wh}</div>`;
+    ${k.revoked_at?"":`<button class="sm danger" onclick="revokeKey('${jsq(k.id)}')">Revoke</button>`}</div>${wh}</div>`;
 }
 async function createKey(){ try{ const r=await api("/keys",{method:"POST",body:JSON.stringify({label:el("k_label").value})});
   el("newkey").innerHTML=`<div class="card" style="border-color:var(--good);margin-top:12px"><b>Copy this key now — it won't be shown again:</b><pre>${esc(r.key)}</pre><span class="muted" style="font-size:12px">Put this in that environment's <code>ASR_API_KEY</code>, then set its webhook below.</span></div>`;
@@ -1264,7 +1273,7 @@ async function viewAdmins(){ const list=await api("/admins");
     ${list.map(a=>`<tr><td><b>${esc(a.name||"—")}</b></td><td>${esc(a.email)}${ME&&ME.email===a.email?' <span class="chip">you</span>':""}</td>
       <td class="muted" style="font-size:11px">${fdate(a.created_at)}</td>
       <td class="muted" style="font-size:11px">${a.last_login?fdate(a.last_login):"never"}</td>
-      <td>${ME&&ME.email===a.email?"":`<button class="sm danger" onclick="delAdmin('${a.id}','${esc(a.email)}')">Delete</button>`}</td></tr>`).join("")}</table></div></div>`;
+      <td>${ME&&ME.email===a.email?"":`<button class="sm danger" onclick="delAdmin('${jsq(a.id)}','${jsq(a.email)}')">Delete</button>`}</td></tr>`).join("")}</table></div></div>`;
 }
 async function createAdmin(){ try{ await api("/admins",{method:"POST",body:JSON.stringify({name:el("a_name").value,email:el("a_email").value,password:el("a_pw").value})});
   toast("admin added"); viewAdmins(); }catch(e){ toast(e.message.replace(/^"|"$/g,""),true) } }
