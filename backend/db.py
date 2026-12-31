@@ -66,6 +66,9 @@ _DDL = [
         request_params JSONB)""",
     "ALTER TABLE recordings ADD COLUMN IF NOT EXISTS request_params JSONB",
     "CREATE INDEX IF NOT EXISTS idx_rec_status ON recordings(status, created_at)",
+    # Performance (analytics date-range scans): a plain created_at btree so the sargable tz-aware
+    # date filter does an index range scan instead of a full-table JSONB scan. Additive index only.
+    "CREATE INDEX IF NOT EXISTS idx_rec_created ON recordings(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_rec_sumq ON recordings(summary_status)",
     "CREATE INDEX IF NOT EXISTS idx_rec_anaq ON recordings(analytics_status)",
     # Durable recording ingestion (Strategy A) — all additive & nullable. When ingest_status is
@@ -222,18 +225,33 @@ def load_one(tid: str) -> dict | None:
     return _row_to_job(r) if r else None
 
 
-def _recordings_where(date_from=None, date_to=None, status=None, search=None):
+def _recordings_where(date_from=None, date_to=None, status=None, search=None, tz=None):
     """Filters for the admin recordings list → (WHERE sql, params). created_at date range is
     inclusive (YYYY-MM-DD both ends); `status` matches the status column, except the special
     value 'no_speech' which matches recordings the VAD gate found blank; `search` is a
-    case-insensitive substring match on filename or task id."""
+    case-insensitive substring match on filename or task id.
+
+    tz: when given, the day boundaries are interpreted in that timezone — the LOCAL date of
+    created_at is compared, so an IST/UTC filter selects IST/UTC days (matching the day buckets +
+    the tz-aware UI timestamps). When None, the legacy UTC-instant comparison is used (unchanged)."""
     clauses, params = [], []
     if date_from:
-        clauses.append("created_at >= %s")
-        params.append(date_from)                                  # midnight of date_from
+        if tz:
+            # SARGABLE tz-aware lower bound: the UTC instant of local-midnight(date_from) in tz, compared
+            # against the raw created_at column so the created_at index is still used (no function on the
+            # column → fast), while the boundary honours the selected timezone.
+            clauses.append("created_at >= (%s::date::timestamp AT TIME ZONE %s)")
+            params += [date_from, tz]
+        else:
+            clauses.append("created_at >= %s")
+            params.append(date_from)                              # midnight of date_from
     if date_to:
-        clauses.append("created_at < (%s::date + interval '1 day')")  # whole of date_to included
-        params.append(date_to)
+        if tz:
+            clauses.append("created_at < ((%s::date + interval '1 day')::timestamp AT TIME ZONE %s)")
+            params += [date_to, tz]
+        else:
+            clauses.append("created_at < (%s::date + interval '1 day')")  # whole of date_to included
+            params.append(date_to)
     if status:
         if status == "no_speech":
             clauses.append("(result_json->>'no_speech') = 'true'")
@@ -688,8 +706,8 @@ def analytics_aggregates(date_from=None, date_to=None, tz: str = "Asia/Kolkata")
     """Windowed aggregates for the admin Analytics view. Each block runs independently; a block that
     fails (missing column/old data) degrades to None so the endpoint never 500s and the UI can tell
     'no data' apart from 'zero'. created_at is TIMESTAMPTZ; day buckets are in `tz` (IST by default).
-    The date range filters on created_at (same inclusive semantics as the recordings list)."""
-    where, params = _recordings_where(date_from, date_to, None, None)
+    The date range filters on created_at IN THE SELECTED TZ (local-day boundaries, tz-aware)."""
+    where, params = _recordings_where(date_from, date_to, None, None, tz=tz)
     out: dict = {}
 
     def _q(key, sql, args):
@@ -753,7 +771,7 @@ def v2_metrics(date_from=None, date_to=None, tz: str = "Asia/Kolkata") -> dict:
     zero and NEVER fabricate. Engine usage is counted per-TURN from result_json (Core/Whisper on asr_engine,
     IndicTrans2/Qwen/fallback on the internal translation_engine); completeness/unresolved/fallback and
     GPU-admission events come from the stored result. Admission WAIT TIMES are not persisted → not returned."""
-    where, params = _recordings_where(date_from, date_to, None, None)
+    where, params = _recordings_where(date_from, date_to, None, None, tz=tz)
     v2_only = (where + " AND " if where else "WHERE ") + "result_json->>'pipeline_version' = 'v2'"
     out: dict = {}
 
@@ -803,23 +821,43 @@ def v2_metrics(date_from=None, date_to=None, tz: str = "Asia/Kolkata") -> dict:
        f"SELECT count(*), round(avg(x)::numeric,1), round(percentile_cont(0.5) WITHIN GROUP (ORDER BY x)::numeric,1) "
        f"FROM (SELECT (r.result_json->>'elapsed_seconds')::float AS x FROM recordings r {v2_only} "
        f"AND r.result_json->>'elapsed_seconds' IS NOT NULL) s", list(params))
-    # throughput split: transcription runs vs end-to-end (recordings fully done incl. analytics) per local day
+    # throughput split: transcription runs vs end-to-end (recordings fully done incl. analytics) per local
+    # day — now RESPECTS the selected date range (tz-aware local-day bounds), previously it ignored it.
+    def _day_range(col):
+        # sargable tz-aware instant bounds (same approach as _recordings_where) — index-friendly.
+        cl, ar = [], []
+        if date_from:
+            cl.append(f"{col} >= (%s::date::timestamp AT TIME ZONE %s)"); ar += [date_from, tz]
+        if date_to:
+            cl.append(f"{col} < ((%s::date + interval '1 day')::timestamp AT TIME ZONE %s)"); ar += [date_to, tz]
+        return (" AND " + " AND ".join(cl) if cl else ""), ar
+    _tw, _ta = _day_range("created_at")
     _q("throughput_transcribe",
        f"SELECT to_char((created_at AT TIME ZONE %s)::date,'YYYY-MM-DD') d, count(*) FROM runs "
-       f"WHERE run_type='transcribe' GROUP BY d ORDER BY d", [tz])
+       f"WHERE run_type='transcribe'{_tw} GROUP BY d ORDER BY d", [tz] + _ta)
+    _ew, _ea = _day_range("updated_at")
     _q("throughput_e2e",
        f"SELECT to_char((updated_at AT TIME ZONE %s)::date,'YYYY-MM-DD') d, count(*) FROM recordings "
-       f"WHERE status='done' AND analytics_status='done' GROUP BY d ORDER BY d", [tz])
+       f"WHERE status='done' AND analytics_status='done'{_ew} GROUP BY d ORDER BY d", [tz] + _ea)
+    # RECENT V2 processing time (last 50 V2 recordings, range-independent) — drives the overnight
+    # clearance estimate so it reflects CURRENT performance, not a stale all-time average.
+    _q("proc_recent",
+       "SELECT count(*), round(avg(x)::numeric,1), round(percentile_cont(0.5) WITHIN GROUP (ORDER BY x)::numeric,1) "
+       "FROM (SELECT (result_json->>'elapsed_seconds')::float AS x FROM recordings "
+       "WHERE result_json->>'pipeline_version'='v2' AND result_json->>'elapsed_seconds' IS NOT NULL "
+       "ORDER BY created_at DESC LIMIT 50) s", [])
     return out
 
 
-def stage_timing_stats(limit: int = 200) -> dict:
+def stage_timing_stats(limit: int = 200, v2_only: bool = False) -> dict:
     """Average per-stage wall seconds over the most recent transcribe runs (capacity profiling).
-    Reads result->params->stage_timings written by the pipeline."""
+    Reads result->params->stage_timings written by the pipeline. v2_only restricts to V2 runs so a
+    V2 capacity estimate is never computed from V1 timings (the two pipelines time very differently)."""
+    v2f = " AND result->>'pipeline_version'='v2'" if v2_only else ""
     with _conn() as c, c.cursor() as cur:
         cur.execute("SELECT result->'params'->'stage_timings' FROM runs "
-                    "WHERE run_type='transcribe' AND result->'params'->'stage_timings' IS NOT NULL "
-                    "ORDER BY created_at DESC LIMIT %s", (limit,))
+                    "WHERE run_type='transcribe' AND result->'params'->'stage_timings' IS NOT NULL"
+                    f"{v2f} ORDER BY created_at DESC LIMIT %s", (limit,))
         rows = [r[0] for r in cur.fetchall() if r[0]]
     agg: dict = {}
     for t in rows:

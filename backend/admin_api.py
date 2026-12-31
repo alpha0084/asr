@@ -216,8 +216,10 @@ def clear_failed():
 # ---------------------------------------------------------------- capacity profiling
 @router.get("/capacity/timings", dependencies=_ADMIN,
             summary="Average per-stage wall timings over recent transcribe runs")
-def capacity_timings(limit: int = 200):
-    return db.stage_timing_stats(limit=min(max(limit, 1), 2000))
+def capacity_timings(limit: int = 200, v2_only: bool = True):
+    # Default V2-only: the deployed pipeline is V2 and V1 timings must never drive a V2 capacity
+    # estimate. Pass v2_only=false to inspect all/V1 runs.
+    return db.stage_timing_stats(limit=min(max(limit, 1), 2000), v2_only=v2_only)
 
 
 # ---------------------------------------------------------------- autoscale ceiling
@@ -727,7 +729,7 @@ def _shape_analytics(raw: dict, stage_timings: dict, resources: dict) -> dict:
 def analytics(date_from: str = "", date_to: str = "", tz: str = "Asia/Kolkata"):
     raw = db.analytics_aggregates(date_from.strip() or None, date_to.strip() or None, tz=tz or "Asia/Kolkata")
     try:
-        st = db.stage_timing_stats()
+        st = db.stage_timing_stats(v2_only=True)   # V2 capacity must not be computed from V1 timings
     except Exception:
         st = {"samples": 0, "avg": {}}
     try:
@@ -761,12 +763,18 @@ def _shape_v2_status(raw: dict, live: dict) -> dict:
     def _series(rows):
         return {"days": [r[0] for r in rows], "counts": [int(r[1]) for r in rows]}
 
-    # overnight clearance estimate ONLY when we have a measured avg processing time + a positive worker count.
-    proc = raw.get("proc")
+    # overnight clearance estimate from RECENT V2 performance (last-50 window, range-independent) so it
+    # reflects current throughput — not a stale all-time average. Falls back to the range proc if the
+    # recent window is empty. Needs a measured avg + a positive worker count, else marked unavailable.
+    proc_recent = raw.get("proc_recent")
+    _basis = "recent_v2_last_50"
+    proc = proc_recent if (proc_recent and proc_recent[0] and proc_recent[0][0]) else raw.get("proc")
+    if proc is not raw.get("proc_recent"):
+        _basis = "selected_range"
     avg_s = float(proc[0][1]) if (proc and proc[0] and proc[0][0]) else None
     if avg_s and effective > 0 and queued >= 0:
         est = {"available": True, "queued": queued, "effective_workers": effective,
-               "avg_processing_seconds": avg_s,
+               "avg_processing_seconds": avg_s, "basis": _basis,
                "estimated_hours": round(queued * avg_s / effective / 3600.0, 2)}
     else:
         est = {"available": False, "reason": "no_measured_processing_time" if not avg_s else "no_workers",
