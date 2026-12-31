@@ -5,6 +5,7 @@ conditions hold, so genuine repeated phrases, backchannels and true simultaneous
   1. >= OVERLAP_MIN of the short turn overlaps ONE longer turn of the OTHER speaker;
   2. >= WORD_MIN of the short turn's words occur IN ORDER in that longer turn;
   3. the exclusive speaker track gives >= EXCL_MIN of the short turn's span to the other speaker;
+  (turns under V2_DEDUPE_MIN_WORDS words are always kept: a short reply can be genuine)
   4. an INDEPENDENT voice comparison does NOT favour the short turn's OWN label by > VOICE_MAX_COS.
 Turns shorter than MIN_DUR_S are not voice-tested → kept. Ownership uncertain / voice evidence missing
 → keep both (never drop). Never uses global exclusive diarization. Pure; records rejection reasons.
@@ -36,6 +37,11 @@ def _word_order_ratio(short_words, long_words):
                 break
             k += 1
     return matched / len(short_words)
+
+
+def _words(text):
+    """Words without surrounding punctuation or case, so 'Okay,' and 'okay' compare equal."""
+    return [w for w in (x.strip(".,?!\"'\u0964").lower() for x in (text or "").split()) if w]
 
 
 def _excl_other_fraction(turn, exclusive, other_speaker):
@@ -98,7 +104,8 @@ def reconcile_duplicates(turns, exclusive_segments=None, voice_favor_own=None):
     for i in order:
         s = turns[i]
         sd = s["end"] - s["start"]
-        if sd < min_dur:                                  # under the voice-tested floor → keep
+        s_words = _words(s.get("text"))
+        if sd < min_dur or len(s_words) < config.V2_DEDUPE_MIN_WORDS:   # voice-test floor / short reply → keep
             continue
         for j, l in enumerate(turns):
             if i == j or j in drop_ids or l["speaker"] == s["speaker"] or (l["end"] - l["start"]) <= sd:
@@ -108,7 +115,7 @@ def reconcile_duplicates(turns, exclusive_segments=None, voice_favor_own=None):
             reasons["overlap_frac"] = round(c1, 3)
             if c1 < ov_min:
                 continue
-            c2 = _word_order_ratio((s.get("text") or "").split(), (l.get("text") or "").split())
+            c2 = _word_order_ratio(s_words, _words(l.get("text")))
             reasons["word_order_frac"] = round(c2, 3)
             if c2 < wd_min:
                 continue
