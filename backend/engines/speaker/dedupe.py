@@ -48,6 +48,36 @@ def _excl_other_fraction(turn, exclusive, other_speaker):
     return cov / dur
 
 
+def _cosine(a, b):
+    import math
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a)) or 1e-9
+    nb = math.sqrt(sum(y * y for y in b)) or 1e-9
+    return dot / (na * nb)
+
+
+def make_voice_margin(embed_turn, centroids):
+    """P1: build the INDEPENDENT voice_favor_own(turn) -> cosine margin by which the turn's voiceprint
+    favours its OWN assigned speaker over the best OTHER speaker. `embed_turn(turn)` embeds the turn's
+    audio with the ALREADY-LOADED diarization voice model (box/GPU — no new model); `centroids` maps
+    speaker label -> voiceprint (pyannote's per-speaker embedding we currently discard). Returns None for
+    a turn when its own or the comparison centroid is missing, or the embedding fails → caller keeps it
+    (uncertain). Overlap makes attribution less reliable, so the caller also gates on min-duration."""
+    def margin(turn):
+        own = centroids.get(turn.get("speaker"))
+        others = [v for k, v in centroids.items() if k != turn.get("speaker")]
+        if own is None or not others:
+            return None
+        try:
+            emb = embed_turn(turn)
+        except Exception:
+            return None
+        if emb is None:
+            return None
+        return _cosine(emb, own) - max(_cosine(emb, o) for o in others)
+    return margin
+
+
 def reconcile_duplicates(turns, exclusive_segments=None, voice_favor_own=None):
     """Return (kept_turns, dropped). voice_favor_own(turn) -> cosine margin by which the turn favours its
     OWN speaker label, or None when the embedding is unavailable. A turn is dropped only if all four
