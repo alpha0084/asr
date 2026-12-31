@@ -641,7 +641,8 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     try:
         _tr_est, _fallback_admit = _translate_admission(gpu_slot)
         with gpu_slot(est_vram_mb=_tr_est, label="translate"):
-            tr_info = _translate_turns(turns, fallback_admit=_fallback_admit) or tr_info
+            tr_info = _translate_turns(turns, fallback_admit=_fallback_admit,
+                                       default_lang=getattr(profile, "primary", None)) or tr_info
     except GpuAdmissionError as e:
         log.warning("V2 translation GPU admission REJECTED: %s", e, exc_info=True)   # full exception
         warnings_v2.append("translation_skipped:gpu_admission")
@@ -794,20 +795,35 @@ def _reject_reason(w: str) -> str:
     return parts[-1] if len(parts) > 1 else "unresolved"
 
 
-def _translate_turns(turns, fallback_admit=None) -> dict:
+def _translate_turns(turns, fallback_admit=None, default_lang=None) -> dict:
     """Attach text_translated via the translation router. English passes through; the non-English engine is
     config-selected (Arm E = IndicTrans2 with Qwen recovery). Failures leave text_translated empty with a
     turn warning. Returns {required, translated, transient}; native text is ALWAYS preserved.
 
     fallback_admit (F4): an optional GPU-admission context-manager FACTORY the router wraps around the Qwen
-    recovery call so the fallback is admitted under QWEN's estimate (not IndicTrans2's), reentrantly."""
+    recovery call so the fallback is admitted under QWEN's estimate (not IndicTrans2's), reentrantly.
+    default_lang: the recording's dominant language — the source-language fallback when a turn's own LID is
+    unknown. Previously hardcoded 'ml', which translated English/Hindi turns AS Malayalam source and
+    corrupted their meaning; now we use the turn's code, then the recording primary, then 'ml' only as a
+    last resort when nothing is known."""
     from ..engines.translation.base import TranslationItem
     from ..engines.translation.router import translate_items
+    from ..engines.language.base import UNKNOWN
+
+    def _src_lang(t):
+        code = (t.get("language") or "").strip().lower()
+        if code and code != UNKNOWN:
+            return code                                   # the turn's own detected language wins
+        d = (default_lang or "").strip().lower()
+        if d and d != UNKNOWN:
+            return d                                      # else the recording's dominant language
+        return "ml"                                       # last resort only (Malayalam-dominant calls)
+
     items, idx = [], []
     for i, t in enumerate(turns):
         if t["text"].strip():
             items.append(TranslationItem(i=len(items), text=t["text"],
-                                         src_lang=(t.get("language") or "ml"), speaker=t["speaker"]))
+                                         src_lang=_src_lang(t), speaker=t["speaker"]))
             idx.append(i)
     if not items:
         return {"required": 0, "translated": 0, "transient": False}
