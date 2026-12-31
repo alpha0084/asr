@@ -112,6 +112,18 @@ def test_talk_time_loses_only_the_dropped_spans():
     assert dedupe.without_dropped(segs, []) == segs
 
 
+def test_missing_no_or_number_keeps_the_turn():
+    ex = [dict(speaker="A", start=0.0, end=9.0)]
+    def dropped(short, long):
+        t = [dict(speaker="A", start=0.0, end=9.0, text=long), dict(speaker="B", start=1.0, end=3.0, text=short)]
+        return len(dedupe.reconcile_duplicates(t, exclusive_segments=ex, voice_favor_own=lambda x: -0.5)[1])
+    assert dropped("are you available in whatsapp sir? No.", "okay are you available in whatsapp sir") == 0
+    assert dropped("are you available in whatsapp sir? No.", "no no sorry are you available in whatsapp sir thank you so much bye bye") == 0
+    assert dropped("please send it before today 500", "please send it before today") == 0
+    assert dropped("\u0905\u092d\u0940 \u092c\u093e\u0924 \u0915\u0930 \u0938\u0915\u0924\u0947 \u0928\u0939\u0940\u0902", "\u0905\u092d\u0940 \u092c\u093e\u0924 \u0915\u0930 \u0938\u0915\u0924\u0947 \u0939\u0948\u0902") == 0
+    assert dropped("no I am not interested", "sir no I am not interested today") == 1
+
+
 if __name__ == "__main__":
     for n, f in sorted(globals().items()):
         if n.startswith("test_") and callable(f):

@@ -39,12 +39,28 @@ def _word_order_ratio(short_words, long_words):
     return matched / len(short_words)
 
 
-def _phrase_ratio(short_words, long_words):
-    """_word_order_ratio inside the best single stretch of the longer turn (half as long again as the short
+def _best_stretch(short_words, long_words):
+    """(ratio, stretch): _word_order_ratio inside the best single stretch of the longer turn (half as long again as the short
     one). A long turn contains most common words somewhere; only a compact repeat is the same speech."""
     span = len(short_words) + max(1, len(short_words) // 2)
-    return max((_word_order_ratio(short_words, long_words[k:k + span])
-                for k in range(max(1, len(long_words) - len(short_words) + 1))), default=0.0)
+    stretches = [long_words[k:k + span] for k in range(max(1, len(long_words) - len(short_words) + 1))]
+    return max(((_word_order_ratio(short_words, s), s) for s in stretches), key=lambda r: r[0])
+
+
+# Words whose loss changes the meaning. A turn holding one that the kept turn lacks is never dropped.
+_NEGATION = frozenset(
+    "no not never none nothing cannot can't don't doesn't didn't won't isn't aren't wasn't wouldn't shouldn't "
+    "nahi nahin \u0928\u0939\u0940\u0902 \u0928\u0939\u0940 \u0928\u093e \u092e\u0924 "                    # Hindi
+    "\u0d07\u0d32\u0d4d\u0d32 \u0d05\u0d32\u0d4d\u0d32 \u0d35\u0d47\u0d23\u0d4d\u0d1f "                   # Malayalam
+    "\u0b87\u0bb2\u0bcd\u0bb2 \u0b87\u0bb2\u0bcd\u0bb2\u0bc8 \u0bb5\u0bc7\u0ba3\u0bcd\u0b9f\u0bbe\u0bae\u0bcd "  # Tamil
+    "\u09a8\u09be \u09a8\u09c7\u0987"                                                          # Bengali
+    .split())
+
+
+def _meaning_lost(short_words, long_words):
+    """True when the shorter turn has a negation or a number that the longer turn does not contain (in the matched stretch)."""
+    have = set(long_words)
+    return any(w not in have and (w in _NEGATION or any(c.isdigit() for c in w)) for w in short_words)
 
 
 def _words(text):
@@ -123,9 +139,11 @@ def reconcile_duplicates(turns, exclusive_segments=None, voice_favor_own=None):
             reasons["overlap_frac"] = round(c1, 3)
             if c1 < ov_min:
                 continue
-            c2 = _phrase_ratio(s_words, _words(l.get("text")))
+            c2, stretch = _best_stretch(s_words, _words(l.get("text")))
             reasons["word_order_frac"] = round(c2, 3)
             if c2 < wd_min:
+                continue
+            if _meaning_lost(s_words, stretch):   # "...sir? No." is an answer, not a repeat
                 continue
             c3 = _excl_other_fraction(s, exclusive_segments, l["speaker"])
             reasons["excl_other_frac"] = round(c3, 3)
