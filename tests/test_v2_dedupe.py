@@ -44,8 +44,8 @@ def _dup_case():
 
 def test_all_conditions_plus_voice_drops_duplicate():
     turns, excl = _dup_case()
-    # voice margin 0.0 ≤ 0.10 → does NOT favour its own label → eligible to drop
-    kept, dropped = dedupe.reconcile_duplicates(turns, excl, voice_favor_own=lambda t: 0.0)
+    # voice margin -0.2 → clearly favours the OTHER label → eligible to drop
+    kept, dropped = dedupe.reconcile_duplicates(turns, excl, voice_favor_own=lambda t: -0.2)
     ck(len(dropped) == 1 and dropped[0]["speaker"] == "B", f"the duplicate B turn is dropped: {dropped}")
     ck(all(x["speaker"] == "A" for x in kept), "only the owning A turn remains")
 
@@ -67,7 +67,7 @@ def test_different_words_backchannel_kept():
     turns = [_t("A", 0.0, 6.0, "hello how are you doing today"),
              _t("B", 2.0, 3.0, "mm hmm yes")]               # overlapping backchannel, DIFFERENT words
     excl = [{"speaker": "A", "start": 0.0, "end": 6.0}]
-    kept, dropped = dedupe.reconcile_duplicates(turns, excl, voice_favor_own=lambda t: 0.0)
+    kept, dropped = dedupe.reconcile_duplicates(turns, excl, voice_favor_own=lambda t: -0.2)
     ck(not dropped, "a backchannel with different words is not a duplicate → kept")
 
 
@@ -76,7 +76,7 @@ def test_no_time_overlap_repeated_phrase_kept():
     turns = [_t("A", 0.0, 3.0, "how are you"),
              _t("B", 10.0, 11.0, "how are you")]
     excl = [{"speaker": "A", "start": 0.0, "end": 3.0}, {"speaker": "B", "start": 10.0, "end": 11.0}]
-    kept, dropped = dedupe.reconcile_duplicates(turns, excl, voice_favor_own=lambda t: 0.0)
+    kept, dropped = dedupe.reconcile_duplicates(turns, excl, voice_favor_own=lambda t: -0.2)
     ck(not dropped, "repeated phrase with no time overlap is kept")
 
 
@@ -84,14 +84,14 @@ def test_sub_half_second_turn_kept():
     turns = [_t("A", 0.0, 6.0, "hello how are you doing today"),
              _t("B", 2.0, 2.4, "how are you")]              # 0.4s < MIN_DUR → not voice-tested
     excl = [{"speaker": "A", "start": 0.0, "end": 6.0}]
-    kept, dropped = dedupe.reconcile_duplicates(turns, excl, voice_favor_own=lambda t: 0.0)
+    kept, dropped = dedupe.reconcile_duplicates(turns, excl, voice_favor_own=lambda t: -0.2)
     ck(not dropped, "sub-0.5s turn is never dropped (not voice-tested)")
 
 
 def test_exclusive_ownership_required():
     turns, _ = _dup_case()
     excl_b = [{"speaker": "B", "start": 2.0, "end": 3.0}]   # exclusive gives B's span to B → not owned by A
-    kept, dropped = dedupe.reconcile_duplicates(turns, excl_b, voice_favor_own=lambda t: 0.0)
+    kept, dropped = dedupe.reconcile_duplicates(turns, excl_b, voice_favor_own=lambda t: -0.2)
     ck(not dropped, "if the exclusive track does NOT give the span to the other speaker → keep")
 
 
