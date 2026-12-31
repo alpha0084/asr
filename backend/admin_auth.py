@@ -49,12 +49,17 @@ def hash_api_key(key: str) -> str:
 
 
 # ---------------------------------------------------------------- admin users
-def create_admin(email: str, password: str, name: str = "") -> dict:
+def create_admin(email: str, password: str, name: str = "", is_bootstrap: bool = False) -> dict:
     email = (email or "").strip().lower()
     if not email or "@" not in email:
         raise ValueError("a valid email is required")
-    if len(password or "") < 6:
-        raise ValueError("password must be at least 6 characters")
+    # S4 password policy on the portal create path. Bootstrap stays tolerant (min 6) so an existing
+    # deployment's seeded ADMIN_PASSWORD is never locked out by a raised floor.
+    min_len = 6 if is_bootstrap else config.ADMIN_PASSWORD_MIN_LEN
+    if len(password or "") < min_len:
+        raise ValueError(f"password must be at least {min_len} characters")
+    if not is_bootstrap and (password or "").isdigit():
+        raise ValueError("password must not be only digits")
     if db.get_admin_by_email(email):
         raise ValueError("an admin with that email already exists")
     uid = uuid.uuid4().hex[:12]
@@ -73,7 +78,7 @@ def bootstrap():
     pw = os.getenv("ADMIN_PASSWORD", "").strip()
     if pw:
         try:
-            create_admin(config.ADMIN_EMAIL, pw, "Administrator")
+            create_admin(config.ADMIN_EMAIL, pw, "Administrator", is_bootstrap=True)
         except ValueError:
             pass
 
@@ -84,10 +89,12 @@ def login(email: str, password: str) -> dict | None:
     if not user or not verify_password(password, user.get("password_hash", "")):
         return None
     token = secrets.token_urlsafe(32)
+    csrf = secrets.token_urlsafe(32)            # S3: double-submit CSRF token bound to this session
     _sessions[token] = {"exp": time.time() + _SESSION_TTL, "id": user["id"],
-                        "email": user["email"], "name": user.get("name") or user["email"]}
+                        "email": user["email"], "name": user.get("name") or user["email"], "csrf": csrf}
     db.set_admin_last_login(user["id"], _now())
-    return {"token": token, "email": user["email"], "name": user.get("name") or user["email"]}
+    return {"token": token, "csrf": csrf,
+            "email": user["email"], "name": user.get("name") or user["email"]}
 
 
 def logout(token: str):

@@ -119,6 +119,7 @@
   @keyframes indeter{0%{left:-40%}100%{left:100%}}
   .proc{border:1px solid var(--accent);background:color-mix(in srgb,var(--accent) 8%,transparent);border-radius:11px;padding:10px 12px;margin-bottom:8px}
   .dot-live{width:8px;height:8px;border-radius:50%;background:var(--good);display:inline-block;animation:pulse 1.4s infinite}
+  .dot-stale{width:8px;height:8px;border-radius:50%;background:var(--warn);display:inline-block}
   @keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
   .adm-turn{display:flex;gap:10px;padding:7px 8px;border-top:1px solid var(--line);border-radius:7px;transition:background .15s}
   .stat{display:inline-block;margin-right:18px;font-size:13px}.stat b{font-size:18px;display:block}
@@ -174,8 +175,11 @@
 
 <script>
 const API="/admin/api";
+// S3: read the readable CSRF companion cookie so mutating requests can echo it in a header.
+function _csrfToken(){ const m=document.cookie.match(/(?:^|;\s*)admin_csrf=([^;]+)/); return m?decodeURIComponent(m[1]):""; }
 async function api(path,opts={}){
-  const r=await fetch(API+path,{credentials:"same-origin",headers:{"Content-Type":"application/json"},...opts});
+  const headers={"Content-Type":"application/json","X-CSRF-Token":_csrfToken(),...(opts.headers||{})};
+  const r=await fetch(API+path,{credentials:"same-origin",...opts,headers});
   if(r.status===401){ showLogin(); throw new Error("unauthorized"); }
   if(!r.ok){ const t=await r.text(); throw new Error(t||r.status); }
   return r.status===204?null:r.json();
@@ -305,8 +309,9 @@ async function viewDashboard(){
     </div>`;
   await refreshMetrics(); timers.push(setInterval(refreshMetrics,3000));
 }
+function _markStale(){ const p=el("livepill"); if(p) p.innerHTML=`<span class="dot-stale"></span> stale — reconnecting`; }
 async function refreshMetrics(){
-  let m; try{ m=await api("/metrics"); }catch(e){ return; }
+  let m; try{ m=await api("/metrics"); }catch(e){ _markStale(); return; }
   el("livepill").innerHTML=`<span class="dot-live"></span> live`;
   // GPU
   const g=(m.gpu&&m.gpu[0])||null;
@@ -1042,7 +1047,7 @@ async function viewTranscriptData(id){
       <span class="badge" style="background:${c}22;color:${c};border-color:${c};min-width:96px;text-align:center">${esc(t.speaker)}${esc(roleOf(t.speaker))}</span>
       <span style="flex:1">${esc(t.text)}${tr}</span></div>`;}).join("");
   _detailShell(`Transcript — ${esc(res.filename||id)}`, `
-    <audio id="adm-audio" controls preload="none" src="/api/jobs/${esc(id)}/audio" style="width:100%;margin:0 0 12px"></audio>
+    <audio id="adm-audio" controls preload="none" src="/admin/api/tasks/${esc(id)}/audio" style="width:100%;margin:0 0 12px"></audio>
     <div style="margin-bottom:10px">${bars}<span class="muted" style="font-size:12px">${turns.length} turns · ${Object.keys(cmap).length} speakers · lang ${esc(res.language||"?")}${res.translated_to?" → "+esc(res.translated_to):""} · plays &amp; auto-scrolls; click ▶ to jump</span></div>
     <div id="adm-turns" style="position:relative;max-height:58vh;overflow:auto">${rows}</div>`);
   _syncTranscript();

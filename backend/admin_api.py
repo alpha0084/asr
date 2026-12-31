@@ -43,7 +43,29 @@ def _resolve_secret(incoming, current: str) -> str:
     return incoming
 
 
-router = APIRouter(prefix="/admin/api", tags=["Admin"])
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+_CSRF_EXEMPT = {"/admin/api/login"}
+
+
+def _csrf_guard(request: Request):
+    """S3 double-submit CSRF: cookie-authenticated mutating requests must echo the session's CSRF
+    token in X-CSRF-Token. Safe methods and login are exempt; Bearer-token API clients (no ambient
+    cookie, so not a browser-CSRF vector) are exempt too. Does not authenticate — require_admin still
+    runs; this only blocks forged cross-site writes that ride the session cookie."""
+    if request.method in _SAFE_METHODS or request.url.path in _CSRF_EXEMPT:
+        return
+    if request.headers.get("authorization", "").lower().startswith("bearer "):
+        return
+    cookie = request.cookies.get("admin_session")
+    if not cookie:
+        return                      # no cookie session → require_admin will 401 it anyway
+    sess = admin_auth._session(cookie)
+    sent = request.headers.get("x-csrf-token", "")
+    if not sess or not sent or not secrets.compare_digest(sent, sess.get("csrf", "")):
+        raise HTTPException(403, "CSRF token missing or invalid")
+
+
+router = APIRouter(prefix="/admin/api", tags=["Admin"], dependencies=[Depends(_csrf_guard)])
 
 _ADMIN = [Depends(admin_auth.require_admin)]
 
@@ -89,15 +111,24 @@ def login(body: LoginBody, request: Request, response: Response):
         admin_ratelimit.record_failure(key)
         raise HTTPException(401, "invalid email or password")
     admin_ratelimit.record_success(key)
-    # httponly cookie for the browser UI; token also returned for API clients.
-    response.set_cookie("admin_session", res["token"], httponly=True, samesite="lax", max_age=12 * 3600)
-    return {"token": res["token"], "user": {"email": res["email"], "name": res["name"]}}
+    # S4-hardened session cookie (httponly, SameSite=strict, Secure in HTTPS deploys). The CSRF
+    # token rides a readable (non-httponly) companion cookie so the SPA can echo it in a header.
+    from .config import ADMIN_COOKIE_SECURE, ADMIN_COOKIE_SAMESITE
+    ttl = 12 * 3600
+    csrf = res.get("csrf", "")
+    response.set_cookie("admin_session", res["token"], httponly=True, secure=ADMIN_COOKIE_SECURE,
+                        samesite=ADMIN_COOKIE_SAMESITE, max_age=ttl)
+    response.set_cookie("admin_csrf", csrf, httponly=False, secure=ADMIN_COOKIE_SECURE,
+                        samesite=ADMIN_COOKIE_SAMESITE, max_age=ttl)
+    return {"token": res["token"], "csrf": csrf,
+            "user": {"email": res["email"], "name": res["name"]}}
 
 
 @router.post("/logout", dependencies=_ADMIN, summary="Log out (invalidate session)")
 def logout(response: Response, me: dict = Depends(admin_auth.require_admin)):
     admin_auth.logout(me["token"])
     response.delete_cookie("admin_session")
+    response.delete_cookie("admin_csrf")
     return {"ok": True}
 
 

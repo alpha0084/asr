@@ -309,9 +309,12 @@ def task_full_result(tid: str):
 # ============================================================================
 # INTERNAL  (used by the admin panel — no public web UI)
 # ============================================================================
-@app.get("/api/jobs/{jid}/audio", include_in_schema=False)
+@app.get("/api/jobs/{jid}/audio", include_in_schema=False,
+         dependencies=[Depends(admin_auth.require_admin)])
 def job_audio(jid: str):
-    """Serve the original recording for playback in the admin transcript view."""
+    """Serve the original recording for playback in the admin transcript view.
+    S7: now admin-session gated (previously unauthenticated). The dashboard's own
+    /admin/api/tasks/{id}/audio is preferred; this remains for backward compatibility."""
     job = jobs.get_job(jid)
     path = (job.get("result") or {}).get("input") if job else None
     if not path or not os.path.exists(path):

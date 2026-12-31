@@ -101,11 +101,13 @@ def test_state_is_bounded():
 
 
 # ---- login endpoint integration ----
-def _login(email="admin@x", ok=True, peer="127.0.0.1", headers=None):
+def _login(email="admin@x", ok=True, peer="127.0.0.1", headers=None, cookies=None):
+    cookies = cookies if cookies is not None else []
+    resp = types.SimpleNamespace(set_cookie=lambda *a, **k: cookies.append((a, k)))
     with mock.patch.object(admin_api.admin_auth, "login",
-                           return_value=({"token": "t", "email": email, "name": "A"} if ok else None)):
+                           return_value=({"token": "t", "csrf": "csrf-tok", "email": email, "name": "A"} if ok else None)):
         return admin_api.login(admin_api.LoginBody(email=email, password="pw"),
-                               _req(peer, headers), types.SimpleNamespace(set_cookie=lambda *a, **k: None))
+                               _req(peer, headers), resp)
 
 
 def test_login_locks_after_repeated_failures_then_429():
@@ -124,9 +126,17 @@ def test_login_locks_after_repeated_failures_then_429():
 
 def test_login_success_resets_and_sets_cookie():
     rl.reset()
-    out = _login(ok=True, headers={"cf-connecting-ip": "203.0.113.1"})
+    cookies = []
+    out = _login(ok=True, headers={"cf-connecting-ip": "203.0.113.1"}, cookies=cookies)
     ck(out["token"] == "t", "successful login returns the token")
     ck(rl.rl_key("admin@x", "203.0.113.1") not in rl._fails, "success cleared any prior failures")
+    # S3/S4: session + CSRF cookies, both SameSite-hardened; session stays httponly, CSRF is readable
+    names = {a[0]: k for a, k in cookies}
+    ck("admin_session" in names and "admin_csrf" in names, f"both cookies set: {list(names)}")
+    ck(names["admin_session"].get("httponly") is True, "session cookie httponly")
+    ck(names["admin_csrf"].get("httponly") is False, "csrf cookie readable by the SPA")
+    ck(names["admin_session"].get("samesite") == "strict", "session cookie SameSite=strict")
+    ck(out["csrf"] == "csrf-tok", "csrf token returned to the SPA")
 
 
 if __name__ == "__main__":

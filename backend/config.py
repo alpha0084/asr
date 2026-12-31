@@ -68,6 +68,14 @@ API_KEY = os.getenv("API_KEY", "").strip()
 # added from the portal — the portal supports multiple email/password logins.
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "admin@asr.local").strip().lower()
 
+# --- Admin session cookie hardening (S4). Secure defaults; set ADMIN_COOKIE_SECURE=1 in any
+# HTTPS deployment (the production tunnel). Kept default-off so plain-HTTP box access still works;
+# SameSite=strict blunts CSRF on its own and the double-submit CSRF token (S3) is always enforced.
+ADMIN_COOKIE_SECURE = os.getenv("ADMIN_COOKIE_SECURE", "0").lower() in ("1", "true", "yes")
+ADMIN_COOKIE_SAMESITE = os.getenv("ADMIN_COOKIE_SAMESITE", "strict").strip().lower()
+# Minimum admin password length enforced on create/seed (S4 password policy).
+ADMIN_PASSWORD_MIN_LEN = int(os.getenv("ADMIN_PASSWORD_MIN_LEN", "10"))
+
 # --- Global webhook default (admin can still change it live; the live value is
 # persisted in the DB. These .env values are the fallback default so the webhook
 # stays configured even if settings are ever reset). ---
