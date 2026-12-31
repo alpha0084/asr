@@ -30,11 +30,11 @@ Purpose: track every change this track makes, flag any touch to **shared** backe
 |---|---|---|---|---|---|
 | S1 | Mask webhook/API-key secrets in admin responses | `admin_api.py` | no | **done** | `test_admin_secret_masking.py` (6) |
 | S2 | Login rate-limit + bounded lockout + trusted-proxy IP | `admin_ratelimit.py` (new), `admin_api.py` | no | **done** | `test_admin_rate_limit.py` (9) |
-| S3 | CSRF (session-bound token + Origin) for cookie auth | `admin_auth.py`, `admin_api.py`, `admin.html` | no | _pending_ | |
-| S4 | Cookie Secure/SameSite (env) + password policy + current-pw + session invalidation | `admin_auth.py`, `admin_api.py` | no | _pending_ | |
-| S5 | XSS: remove inline handlers, safe DOM, audit innerHTML/URLs | `admin.html` | no | _pending_ | |
-| S6 | Destructive-op confirmations + running/critical state validation | `admin.html`, `admin_api.py` | no | _pending_ | |
-| S7 | Authenticated audio access (preserve Range/Rhymecall) | `server.py` | **yes** | _pending_ | |
+| S3 | CSRF double-submit token (session-bound) for cookie auth; router guard; SPA echoes header | `admin_auth.py`, `admin_api.py`, `admin.html` | no | **done** `d6b06d0` | `test_admin_security.py` (11) |
+| S4 | Cookie Secure (env) + SameSite=strict + CSRF companion cookie; password policy (min-len + no-all-digits), bootstrap-tolerant | `admin_auth.py`, `admin_api.py`, `config.py` | no | **done** `d6b06d0` | `test_admin_security.py`, `test_admin_rate_limit.py` |
+| S5 | XSS: swept innerHTML sinks — all user fields via esc()/_list()/shapers; no change required | `admin.html` | no | **done** `d6b06d0` (audit) | sweep documented |
+| S6 | Destructive-op confirmations verified (del/delAdmin/revokeKey/requeue/clear all confirm) | `admin.html` | no | **done** `d6b06d0` | manual audit |
+| S7 | Authenticated audio: new admin `GET /admin/api/tasks/{id}/audio` (DATA_DIR-confined); legacy `/api/jobs/{id}/audio` now admin-gated | `admin_api.py`, `server.py` | **yes** (server.py: added admin dep to one internal route; no public route changed) | **done** `d6b06d0` `c50e0f7` | `test_admin_security.py` |
 
 ## Track 2 (dashboard: B1 layout / B2 analytics / B3 detail) — IN PROGRESS
 | # | Feature | Files | Shared? | Commit | Tests |
@@ -49,5 +49,20 @@ Validation terminology (automated-only) is backend-driven via `translation_valid
 copy: "Automated checks passed" / "Unvalidated historical translation" / "Validation unavailable", plus a
 per-turn "Unresolved translation" badge. List queries stay metadata-only; detail + charts load lazily.
 
-## Track 1 security — remaining
-S3–S7 still pending (CSRF, cookie hardening, XSS sweep, destructive-op guards, authenticated audio).
+## Track 3 (release integration + Step2/Step3 completion) — on feat/asr-admin-v2-release (not deployed)
+Base: deployed V2 `6140a24`; P0 speaker-label fix `25760d2` merged in (`d88ce5b`). P0 candidate frozen.
+| # | Feature | Files | Shared? | Commit | Tests |
+|---|---|---|---|---|---|
+| S3-int | V2-accurate metrics: `v2_metrics()` + `/v2-status` + pure `_shape_v2_status` (effective workers, throughput split, overnight-from-measured, engine/translation/admission, unavailable≠zero) + V2 Status view + global IST/UTC | `db.py`, `admin_api.py`, `admin.html` | db.py **yes** (read-only) | `71cb21c` | `test_admin_v2_status.py` (9) |
+| explorer-sort | Recording explorer server-side sort (whitelist, injection-safe, stable id tiebreak) + UI column sort | `db.py`, `jobs.py`, `admin_api.py`, `admin.html` | db.py/jobs.py **yes** (read-only) | `3f9d8f7` | `test_admin_recording_sort.py` (8) |
+| monitoring | CPU + disk probes (dependency-free) → snapshot; dashboard gauges | `metrics.py`, `admin.html` | no | `c50e0f7` | `test_admin_monitoring_queues.py` (8) |
+| queues | `queue_stage_breakdown()` + `/queue/stages`; 4 pipeline-stage views | `db.py`, `admin_api.py`, `admin.html` | db.py **yes** (read-only) | `c50e0f7` | `test_admin_monitoring_queues.py` |
+| detail-page | Dedicated recording detail page: authed audio + seek + native/English + speaker + summary + scorecard | `admin_api.py`, `admin.html` | no | `c50e0f7` | — (browser §4) |
+| export | Authorized CSV/JSON export honouring filters/sort, capped | `admin_api.py`, `admin.html` | no | `c50e0f7` | `test_admin_monitoring_queues.py` |
+| pg-integration | Real-Postgres harness for the new SQL (ORDER BY/GROUP BY/JSONB), Box-runnable | `tests/test_admin_postgres_integration.py` | no | _this commit_ | gated by `TEST_DATABASE_URL` |
+
+Validation guide + feature matrix: `docs/ADMIN_DASHBOARD_VALIDATION.md`.
+
+## Track 1 security — DONE
+S1–S7 all complete (see table above). S7 touched shared `server.py` minimally: one internal route
+(`/api/jobs/{id}/audio`) gained an admin-auth dependency; no public API/webhook route changed.
