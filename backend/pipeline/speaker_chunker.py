@@ -223,14 +223,22 @@ def chunk_stage_report(diar_segments, duration, *, speech_segments=None, wavefor
 
 
 def chunk_speakers(diar_segments, duration, *, merge_gap=MERGE_GAP_S, pad=PAD_S,
-                   pref_max=PREF_MAX_S, hard_max=MAX_S) -> list[Chunk]:
+                   pref_max=PREF_MAX_S, hard_max=MAX_S, strict_boundaries=False,
+                   pause_aware=False, waveform=None, sr=None) -> list[Chunk]:
     """diar_segments: [{start,end,speaker}] (pyannote). Returns chronological Chunks,
-    each speaker-pure and <= pref_max long. Overlap vs other speakers is flagged."""
+    each speaker-pure and <= pref_max long. Overlap vs other speakers is flagged.
+
+    strict_boundaries (P0-A): also clamp padding against OTHER-speaker regions that overlap the group's
+    span — so when fed exclusive (non-overlapping) diarization, grouping/padding can never reintroduce
+    another speaker's audio into a chunk (no interval transcribed under two speaker IDs).
+    pause_aware (P0-D): pre-split over-long runs at the quietest instant (reuses _presplit_quiet) instead
+    of a fixed boundary, so cuts avoid landing mid-word. Requires waveform+sr; falls back to fixed cut."""
     raw = sorted((s for s in diar_segments if s["end"] > s["start"]),
                  key=lambda s: (s["start"], s["end"]))
     if not raw:
         return []
-    pieces = _presplit(raw, pref_max)
+    pieces = (_presplit_quiet([(s["start"], s["end"], s["speaker"]) for s in raw], pref_max, waveform, sr)
+              if pause_aware else _presplit(raw, pref_max))
 
     # group: merge same-speaker, small-gap, while staying within pref_max
     groups: list[list[tuple[float, float, str]]] = []
@@ -250,13 +258,29 @@ def chunk_speakers(diar_segments, duration, *, merge_gap=MERGE_GAP_S, pad=PAD_S,
         g_start, g_end = g[0][0], g[-1][1]
         lo = max(0.0, g_start - pad)
         hi = min(duration or g_end, g_end + pad)
-        for s in raw:
-            if s["speaker"] == spk:
-                continue
-            if s["end"] <= g_start:                 # earlier other-speaker region
-                lo = max(lo, min(s["end"], g_start))
-            if s["start"] >= g_end:                 # later other-speaker region
-                hi = min(hi, max(s["start"], g_end))
+        if strict_boundaries:
+            # P0-A: split the gap to the nearest DIFFERENT-speaker region at its MIDPOINT, so two
+            # adjacent chunks can never pad into the same span (no interval under two speaker IDs), and
+            # never extend into a different-speaker region that overlaps the group (defensive).
+            prev_other = max((s["end"] for s in raw if s["speaker"] != spk and s["end"] <= g_start),
+                             default=None)
+            next_other = min((s["start"] for s in raw if s["speaker"] != spk and s["start"] >= g_end),
+                             default=None)
+            if prev_other is not None:
+                lo = max(lo, (prev_other + g_start) / 2.0)
+            if next_other is not None:
+                hi = min(hi, (g_end + next_other) / 2.0)
+            for s in raw:                           # a different-speaker region overlapping the group
+                if s["speaker"] != spk and _overlaps((g_start, g_end), (s["start"], s["end"])):
+                    lo, hi = max(lo, g_start), min(hi, g_end)
+        else:
+            for s in raw:
+                if s["speaker"] == spk:
+                    continue
+                if s["end"] <= g_start:             # earlier other-speaker region
+                    lo = max(lo, min(s["end"], g_start))
+                if s["start"] >= g_end:             # later other-speaker region
+                    hi = min(hi, max(s["start"], g_end))
         has_ov = any(s["speaker"] != spk and _overlaps((g_start, g_end), (s["start"], s["end"]))
                      for s in raw)
         chunks.append(Chunk(chunk_id=f"chunk_{idx:03d}", speaker=spk,
