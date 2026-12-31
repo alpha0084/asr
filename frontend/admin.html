@@ -730,20 +730,29 @@ async function viewCapacity(){
 async function loadCapacity(){
   let d; try{ d=await api("/capacity/timings"); }catch(e){ return; }
   el("cap_n").textContent=d.samples||0;
-  const avg=d.avg||{}, total=avg.total||0;
-  const stages=["preprocess","transcribe","diarize","orient","llm_relabel","translate"].filter(k=>avg[k]!=null);
-  if(!stages.length){ el("cap_bars").innerHTML=`<p class="muted">No timing samples yet — process a recording with the timing build deployed.</p>`; el("cap_est").innerHTML=""; return; }
+  const avg=d.avg||{};
+  // MEASURED per-job wall time (processing_seconds), NOT a sum of per-stage averages (V2 stages overlap).
+  const total=d.total_available?d.total_seconds:null;
+  // stage breakdown is dynamic (V2 stage keys differ from V1) — show all numeric stages, longest first.
+  const stages=Object.keys(avg).filter(k=>typeof avg[k]==="number").sort((a,b)=>avg[b]-avg[a]);
+  if(!d.samples){ el("cap_bars").innerHTML=`<p class="muted">No timing samples yet — process a recording with the timing build deployed.</p>`; el("cap_est").innerHTML=""; return; }
+  const denom=total||stages.reduce((s,k)=>s+avg[k],0)||0;    // % is relative to measured total when known
+  const totalCell = total!=null
+    ? `<b>${total}s</b> / job <span class="muted" style="font-size:11px">(measured wall time, ${d.total_samples} samples)</span>`
+    : `<span class="vchip v-na">unavailable</span> <span class="muted" style="font-size:11px">no measured per-job duration persisted — not a stage sum</span>`;
   el("cap_bars").innerHTML = stages.map(k=>{
-    const v=avg[k], pct=total?Math.round(100*v/total):0;
-    return `<div style="margin:8px 0"><div style="display:flex;justify-content:space-between;font-size:13px"><span>${k}</span><span><b>${v}s</b> · ${pct}%</span></div>
+    const v=avg[k], pct=denom?Math.round(100*v/denom):0;
+    return `<div style="margin:8px 0"><div style="display:flex;justify-content:space-between;font-size:13px"><span>${esc(k)}</span><span><b>${v}s</b>${denom?` · ${pct}%`:""}</span></div>
       <div class="bar ${colorClass(pct)}"><i style="width:${Math.min(100,pct)}%"></i></div></div>`;
-  }).join("") + `<div style="display:flex;justify-content:space-between;font-size:13px;margin-top:10px;padding-top:8px;border-top:1px solid var(--border,#444)"><span><b>total</b></span><span><b>${total}s</b> / job</span></div>`;
+  }).join("") + `<div style="display:flex;justify-content:space-between;font-size:13px;margin-top:10px;padding-top:8px;border-top:1px solid var(--border,#444)"><span><b>total</b></span><span>${totalCell}</span></div>`;
   if(total>0){
     let w={}; try{ w=(await api("/metrics")).workers||{}; }catch(_){}
     const conc=w.concurrency||1, perMin=60/total*conc, night=Math.round(perMin*600), need=Math.ceil(6375*total/36000);
     el("cap_est").innerHTML=`<b>Throughput estimate</b><br><span class="muted" style="font-size:12px">
       at ${conc} worker(s): ~${perMin.toFixed(1)} jobs/min · ~${night.toLocaleString()} in a 10-hour overnight window.<br>
       For 6,375/night you'd need ~<b>${need}</b> worker(s) (VRAM permitting).</span>`;
+  } else {
+    el("cap_est").innerHTML=`<span class="muted" style="font-size:12px">Throughput estimate unavailable — no measured per-job duration for V2 yet.</span>`;
   }
 }
 
@@ -802,7 +811,7 @@ async function viewRecordings(){
 }
 function exportRecordings(fmt){
   // Authorized export honouring the active filters + sort; same-origin cookie carries the admin session.
-  const qs=new URLSearchParams({fmt,sort:recSort,direction:recDir});
+  const qs=new URLSearchParams({fmt,sort:recSort,direction:recDir,tz:TZ});
   if(recFrom)qs.set("date_from",recFrom); if(recTo)qs.set("date_to",recTo);
   if(recStatus)qs.set("status",recStatus); if(recSearch)qs.set("search",recSearch);
   const a=document.createElement("a"); a.href=API+"/tasks/export?"+qs.toString(); a.download="";
@@ -851,7 +860,7 @@ function _syncPresetHl(){
 function recGoto(p){ recPage=Math.max(1,p); loadTasks(); }
 async function loadTasks(){
   _syncPresetHl();
-  const qs=new URLSearchParams({page:recPage,limit:recLimit,sort:recSort,direction:recDir});
+  const qs=new URLSearchParams({page:recPage,limit:recLimit,sort:recSort,direction:recDir,tz:TZ});
   if(recFrom) qs.set("date_from",recFrom);
   if(recTo) qs.set("date_to",recTo);
   if(recStatus) qs.set("status",recStatus);

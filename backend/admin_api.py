@@ -442,43 +442,49 @@ def set_key_webhook(kid: str, body: KeyWebhookBody):
 # ---------------------------------------------------------------- dashboard: recordings
 @router.get("/tasks", dependencies=_ADMIN, summary="Recordings + statuses (paginated, date-filterable)")
 def list_tasks(page: int = 1, limit: int = 25, date_from: str = "", date_to: str = "",
-               status: str = "", search: str = "", sort: str = "created_at", direction: str = "desc"):
+               status: str = "", search: str = "", sort: str = "created_at", direction: str = "desc",
+               tz: str = "Asia/Kolkata"):
     page = max(1, int(page))
     limit = max(1, min(200, int(limit)))
     df = date_from.strip() or None
     dt = date_to.strip() or None
     st = status.strip() or None
     q = search.strip() or None
+    tzv = tz.strip() or "Asia/Kolkata"
+    # tz-aware day boundaries — SAME semantics as Analytics/V2 Status; listing + total + exports agree.
     # sort/direction are whitelisted in db.list_recordings; unknown values fall back safely.
-    total = db.count_recordings(df, dt, st, q)
+    total = db.count_recordings(df, dt, st, q, tz=tzv)
     items = []
     # Windowed + sorted by SQL; live progress merged in for the running rows.
     for j in jobs.list_jobs(limit=limit, offset=(page - 1) * limit,
                             date_from=df, date_to=dt, status=st, search=q,
-                            sort=sort.strip() or "created_at", direction=direction.strip() or "desc"):
+                            sort=sort.strip() or "created_at", direction=direction.strip() or "desc", tz=tzv):
         item = public.task_list_item(j)
         item["callback_result"] = j.get("callback_result")
         item["error"] = j.get("error")
         items.append(item)
     return {"items": items, "total": total, "page": page, "limit": limit,
             "pages": max(1, (total + limit - 1) // limit),
-            "sort": sort.strip() or "created_at", "direction": (direction.strip() or "desc").lower()}
+            "sort": sort.strip() or "created_at", "direction": (direction.strip() or "desc").lower(),
+            "tz": tzv}
 
 
 @router.get("/tasks/export", dependencies=_ADMIN,
             summary="Authorized export of the recordings list (CSV/JSON) honouring the active filters")
 def export_tasks(fmt: str = "csv", date_from: str = "", date_to: str = "", status: str = "",
                  search: str = "", sort: str = "created_at", direction: str = "desc",
-                 limit: int = 10000):
+                 limit: int = 10000, tz: str = "Asia/Kolkata"):
     # Admin-only (same _ADMIN guard). Honours the explorer's filters/sort; hard-capped so an
     # export can never stream the whole table unbounded. Metadata only — no transcript/PII payload.
+    # tz-aware day boundaries — IDENTICAL semantics to the listing so an export matches what's on screen.
     df = date_from.strip() or None
     dt = date_to.strip() or None
     st = status.strip() or None
     q = search.strip() or None
+    tzv = tz.strip() or "Asia/Kolkata"
     limit = max(1, min(50000, int(limit)))
     rows = db.list_recordings(limit=limit, offset=0, date_from=df, date_to=dt, status=st, search=q,
-                              sort=sort.strip() or "created_at", direction=direction.strip() or "desc")
+                              sort=sort.strip() or "created_at", direction=direction.strip() or "desc", tz=tzv)
     cols = ["id", "filename", "source", "status", "stage", "summary_status",
             "analytics_status", "error", "created_at", "updated_at"]
     stamp = _now().replace(":", "").replace("-", "")

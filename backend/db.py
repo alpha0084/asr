@@ -271,13 +271,14 @@ _RECORDINGS_SORT_COLS = {"created_at", "updated_at", "filename", "status", "sour
 
 def list_recordings(limit: int | None = None, offset: int = 0,
                     date_from=None, date_to=None, status=None, search=None,
-                    sort="created_at", direction="desc") -> list:
+                    sort="created_at", direction="desc", tz=None) -> list:
     """Metadata only (no heavy result_json) for the admin recordings list.
     Optional status/search + created_at date range + limit/offset for pagination.
-    sort/direction are whitelisted; anything unknown falls back to created_at DESC."""
+    sort/direction are whitelisted; anything unknown falls back to created_at DESC.
+    tz: day boundaries honour this timezone (same semantics as Analytics/V2 Status + the UI timestamps)."""
     col = sort if sort in _RECORDINGS_SORT_COLS else "created_at"
     dirn = "ASC" if str(direction).lower() == "asc" else "DESC"
-    where, params = _recordings_where(date_from, date_to, status, search)
+    where, params = _recordings_where(date_from, date_to, status, search, tz=tz)
     sql = ("SELECT id, filename, source, status, stage, summary_status, "
            "analytics_status, error, created_at, updated_at FROM recordings "
            f"{where} ORDER BY {col} {dirn}, id {dirn}")
@@ -294,9 +295,10 @@ def list_recordings(limit: int | None = None, offset: int = 0,
     return rows
 
 
-def count_recordings(date_from=None, date_to=None, status=None, search=None) -> int:
-    """Total recordings matching the (optional) status/search + date range — for pagination."""
-    where, params = _recordings_where(date_from, date_to, status, search)
+def count_recordings(date_from=None, date_to=None, status=None, search=None, tz=None) -> int:
+    """Total recordings matching the (optional) status/search + date range — for pagination.
+    tz: same tz-aware day boundaries as list_recordings, so totals + listing agree exactly."""
+    where, params = _recordings_where(date_from, date_to, status, search, tz=tz)
     with _conn() as c, c.cursor() as cur:
         cur.execute(f"SELECT count(*) FROM recordings {where}", params)
         return int(cur.fetchone()[0])
@@ -852,20 +854,30 @@ def v2_metrics(date_from=None, date_to=None, tz: str = "Asia/Kolkata") -> dict:
 def stage_timing_stats(limit: int = 200, v2_only: bool = False) -> dict:
     """Average per-stage wall seconds over the most recent transcribe runs (capacity profiling).
     Reads result->params->stage_timings written by the pipeline. v2_only restricts to V2 runs so a
-    V2 capacity estimate is never computed from V1 timings (the two pipelines time very differently)."""
+    V2 capacity estimate is never computed from V1 timings (the two pipelines time very differently).
+
+    total: the MEASURED per-job wall duration (avg of the runs' processing_seconds), NOT a sum of the
+    per-stage averages — V2 stages can overlap (GPU-admission waits, concurrent translate), so summing
+    them would be wrong, and V2 stage_timings carry no 'total' key. When no run has a measured
+    processing_seconds, total is None (total_available=false) so the caller shows 'unavailable', never 0."""
     v2f = " AND result->>'pipeline_version'='v2'" if v2_only else ""
     with _conn() as c, c.cursor() as cur:
-        cur.execute("SELECT result->'params'->'stage_timings' FROM runs "
+        cur.execute("SELECT result->'params'->'stage_timings', processing_seconds FROM runs "
                     "WHERE run_type='transcribe' AND result->'params'->'stage_timings' IS NOT NULL"
                     f"{v2f} ORDER BY created_at DESC LIMIT %s", (limit,))
-        rows = [r[0] for r in cur.fetchall() if r[0]]
+        fetched = cur.fetchall()
+    rows = [r[0] for r in fetched if r[0]]
+    procs = [float(r[1]) for r in fetched if r[1] is not None]
     agg: dict = {}
     for t in rows:
         for k, v in t.items():
             if isinstance(v, (int, float)):
                 agg.setdefault(k, []).append(v)
     avg = {k: round(sum(v) / len(v), 1) for k, v in agg.items()}
-    return {"samples": len(rows), "avg": avg}
+    total = round(sum(procs) / len(procs), 1) if procs else None
+    return {"samples": len(rows), "avg": avg, "total_seconds": total,
+            "total_available": total is not None, "total_source": "measured_processing_seconds",
+            "total_samples": len(procs)}
 
 
 # ---------------------------------------------------------------- versioned runs (audit trail)

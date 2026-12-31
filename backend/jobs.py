@@ -180,10 +180,10 @@ def get_job(jid) -> dict:
 
 
 def list_jobs(limit=None, offset=0, date_from=None, date_to=None, status=None, search=None,
-              sort="created_at", direction="desc") -> list:
+              sort="created_at", direction="desc", tz=None) -> list:
     rows = db.list_recordings(limit=limit, offset=offset, date_from=date_from,
                               date_to=date_to, status=status, search=search,
-                              sort=sort, direction=direction)
+                              sort=sort, direction=direction, tz=tz)
     with _live_lock:
         live = dict(_live)
     for r in rows:
