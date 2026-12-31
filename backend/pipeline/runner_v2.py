@@ -695,13 +695,18 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     # voice margin is None → nothing is dropped, and the blocker is reported.
     dedupe_diag = None
     if config.V2_DEDUPE_OVERLAP_TURNS:
-        from ..engines.speaker.dedupe import reconcile_duplicates
+        from ..engines.speaker.dedupe import reconcile_duplicates, make_voice_margin
         _excl = getattr(diar, "exclusive_segments", None)
-        _kept, _dropped = reconcile_duplicates(turns, exclusive_segments=_excl, voice_favor_own=None)
+        # P1: build the INDEPENDENT voice evidence from pyannote's voiceprints + its embedder when the box
+        # has populated them; otherwise None → reconcile keeps every turn (evidence unavailable).
+        _emb = getattr(diar, "speaker_embeddings", None)
+        _embfn = getattr(diar, "embed_turn", None)
+        _voice = make_voice_margin(_embfn, _emb) if (_emb and callable(_embfn)) else None
+        _kept, _dropped = reconcile_duplicates(turns, exclusive_segments=_excl, voice_favor_own=_voice)
         dedupe_diag = {"candidates_considered": len(turns), "dropped": _dropped,
-                       "voice_evidence": "unavailable_blocker"}
+                       "voice_evidence": "available" if _voice else "unavailable_blocker"}
         warnings_v2.append(f"dedupe_dropped:{len(_dropped)}")
-        if not _dropped:
+        if _voice is None:
             warnings_v2.append("dedupe_voice_evidence_unavailable")   # R3 blocker: nothing droppable yet
         turns = _kept                                   # consistent downstream (roles + stats below)
 

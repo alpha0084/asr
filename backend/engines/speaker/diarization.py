@@ -17,6 +17,11 @@ class DiarResult:
     segments: list[dict]                       # [{speaker, start, end}] (internal key; may overlap)
     overlapping_speech: list[dict] = field(default_factory=list)  # [{start, end, speakers:[...]}]
     exclusive_segments: list[dict] | None = None  # non-overlapping partition (community-1), or None
+    # P1: per-speaker voiceprints (pyannote's own embeddings, label -> vector) + a callable that embeds an
+    # arbitrary turn's audio with the SAME loaded model — used by R3's independent voice evidence. Both
+    # None until the box wiring populates them; R3 then keeps all turns (voice evidence unavailable).
+    speaker_embeddings: dict | None = None
+    embed_turn: object | None = None
 
 
 def _overlaps(a, b) -> bool:

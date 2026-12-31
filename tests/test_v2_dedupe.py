@@ -100,6 +100,42 @@ def test_word_order_ratio():
     ck(dedupe._word_order_ratio(["b", "a"], ["a", "b"]) == 0.5, "out of order → partial")
 
 
+# ---- P1: voice margin from pyannote voiceprints ----
+def test_voice_margin_favours_own_positive():
+    # a B turn whose embedding matches B's centroid, not A's → positive margin (favours own → keep)
+    cents = {"A": [1.0, 0.0], "B": [0.0, 1.0]}
+    m = dedupe.make_voice_margin(lambda t: [0.0, 1.0], cents)
+    ck(m({"speaker": "B"}) > 0.5, "voiceprint matching own label → large positive margin")
+
+
+def test_voice_margin_favours_other_negative():
+    # a B turn whose embedding actually matches A → negative margin (does NOT favour own → droppable)
+    cents = {"A": [1.0, 0.0], "B": [0.0, 1.0]}
+    m = dedupe.make_voice_margin(lambda t: [1.0, 0.0], cents)
+    ck(m({"speaker": "B"}) < 0.0, "voiceprint matching the OTHER label → negative margin")
+
+
+def test_voice_margin_none_when_centroid_missing():
+    m = dedupe.make_voice_margin(lambda t: [1.0, 0.0], {"A": [1.0, 0.0]})  # no B centroid, no 'other'
+    ck(m({"speaker": "A"}) is None, "missing comparison centroid → None (uncertain → keep)")
+
+
+def test_voice_margin_none_on_embed_failure():
+    def _boom(t):
+        raise RuntimeError("no model")
+    m = dedupe.make_voice_margin(_boom, {"A": [1.0, 0.0], "B": [0.0, 1.0]})
+    ck(m({"speaker": "B"}) is None, "embed failure → None (uncertain → keep)")
+
+
+def test_margin_integrates_with_reconcile_drop():
+    turns, excl = _dup_case()
+    # B's voiceprint matches A (margin negative ≤ 0.10) AND all structural conditions hold → drop
+    cents = {"A": [1.0, 0.0], "B": [0.0, 1.0]}
+    voice = dedupe.make_voice_margin(lambda t: [1.0, 0.0], cents)   # the suspect B sounds like A
+    kept, dropped = dedupe.reconcile_duplicates(turns, excl, voice_favor_own=voice)
+    ck(len(dropped) == 1, "real negative voice margin + structure → duplicate dropped")
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
