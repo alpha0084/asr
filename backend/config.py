@@ -263,7 +263,7 @@ V2_DEDUPE_OVERLAP_TURNS = _flag("V2_DEDUPE_OVERLAP_TURNS")
 V2_DEDUPE_OVERLAP_MIN = float(os.getenv("V2_DEDUPE_OVERLAP_MIN", "0.5"))
 V2_DEDUPE_WORD_MIN = float(os.getenv("V2_DEDUPE_WORD_MIN", "0.8"))
 V2_DEDUPE_EXCL_MIN = float(os.getenv("V2_DEDUPE_EXCL_MIN", "0.5"))
-V2_DEDUPE_VOICE_MAX_COS = float(os.getenv("V2_DEDUPE_VOICE_MAX_COS", "0.0"))   # voice must favour the OTHER speaker
+V2_DEDUPE_VOICE_MAX_COS = float(os.getenv("V2_DEDUPE_VOICE_MAX_COS", "-0.05"))   # voice must clearly favour the OTHER speaker
 V2_DEDUPE_MIN_WORDS = int(os.getenv("V2_DEDUPE_MIN_WORDS", "3"))   # shorter replies ("no", "okay sir") may be genuine -> keep
 V2_DEDUPE_MIN_DUR_S = float(os.getenv("V2_DEDUPE_MIN_DUR_S", "0.5"))
 # Q3 (mixed-language): when the per-chunk LID is a LOW-CONFIDENCE/context fallback (not a confident

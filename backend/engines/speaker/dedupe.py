@@ -39,6 +39,14 @@ def _word_order_ratio(short_words, long_words):
     return matched / len(short_words)
 
 
+def _phrase_ratio(short_words, long_words):
+    """_word_order_ratio inside the best single stretch of the longer turn (half as long again as the short
+    one). A long turn contains most common words somewhere; only a compact repeat is the same speech."""
+    span = len(short_words) + max(1, len(short_words) // 2)
+    return max((_word_order_ratio(short_words, long_words[k:k + span])
+                for k in range(max(1, len(long_words) - len(short_words) + 1))), default=0.0)
+
+
 def _words(text):
     """Words without surrounding punctuation or case, so 'Okay,' and 'okay' compare equal."""
     return [w for w in (x.strip(".,?!\"'\u0964").lower() for x in (text or "").split()) if w]
@@ -115,7 +123,7 @@ def reconcile_duplicates(turns, exclusive_segments=None, voice_favor_own=None):
             reasons["overlap_frac"] = round(c1, 3)
             if c1 < ov_min:
                 continue
-            c2 = _word_order_ratio(s_words, _words(l.get("text")))
+            c2 = _phrase_ratio(s_words, _words(l.get("text")))
             reasons["word_order_frac"] = round(c2, 3)
             if c2 < wd_min:
                 continue

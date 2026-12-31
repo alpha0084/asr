@@ -90,6 +90,18 @@ def test_longer_turn_that_is_itself_dropped_cannot_justify_a_drop():
     assert [d["index"] for d in dropped] == [1] and len(kept) == 2
 
 
+def test_scattered_words_and_short_replies_are_kept():
+    long = "good morning my friend is it true that isn't how we met but that is my old name sir"
+    ex = [dict(speaker="A", start=0.0, end=9.0)]
+    for text in ("isn't that my name", "okay sir", "no"):
+        t = [dict(speaker="A", start=0.0, end=9.0, text=long + " okay sir no"), dict(speaker="B", start=1.0, end=3.0, text=text)]
+        assert dedupe.reconcile_duplicates(t, exclusive_segments=ex, voice_favor_own=lambda x: -0.5)[1] == [], text
+    t = [dict(speaker="A", start=0.0, end=9.0, text=long), dict(speaker="B", start=1.0, end=3.0, text="That is my old name.")]
+    assert len(dedupe.reconcile_duplicates(t, exclusive_segments=ex, voice_favor_own=lambda x: -0.5)[1]) == 1
+    assert dedupe.reconcile_duplicates(t, exclusive_segments=ex, voice_favor_own=lambda x: -0.04)[1] == []
+    assert dedupe.reconcile_duplicates(t, exclusive_segments=ex, voice_favor_own=lambda x: None)[1] == []
+
+
 if __name__ == "__main__":
     for n, f in sorted(globals().items()):
         if n.startswith("test_") and callable(f):
