@@ -223,15 +223,14 @@ V2_RINGBACK_CONFIRM_TONE = _flag("V2_RINGBACK_CONFIRM_TONE")
 V2_RING_MIN_CONFIRM_S = float(os.getenv("V2_RING_MIN_CONFIRM_S", "0.30"))    # necessary, NOT sufficient
 V2_RING_NEAR_S = float(os.getenv("V2_RING_NEAR_S", "3.0"))                   # or within this of a long one
 V2_RING_PITCH_TOL_HZ = float(os.getenv("V2_RING_PITCH_TOL_HZ", "60"))        # at a similar pitch
-# R1a (Box): duration alone is UNSAFE — genuine voice at 0.30s/0.53s was mis-cut. A confirmed ring must
-# ALSO be a PURE TONE: a near-constant single pitch (low per-frame pitch spread) with nearly all energy in
-# the narrow band. Voice (formants/harmonics + pitch movement) fails this and is preserved. Configurable;
-# NOT universally validated — speech mixed with LOUD ringing can still be lost (no complete-preservation claim).
-# Primary discriminator is PITCH STABILITY (a ring holds one frequency → ~0 Hz spread; voice wobbles).
-# band concentration is a mild SECONDARY floor only (a fixed-band ratio is confounded by where the tone
-# sits in the band, so it must not over-reject a legitimate near-edge ring). Erring toward KEEP is safe.
-V2_RING_PITCH_STD_MAX_HZ = float(os.getenv("V2_RING_PITCH_STD_MAX_HZ", "12"))  # pure tone = stable pitch
-V2_RING_PURE_BAND_MIN = float(os.getenv("V2_RING_PURE_BAND_MIN", "0.65"))      # mild in-band floor
+# R1b (Box's VALIDATED algorithm): confirm a ring by MEDIAN spectral PURITY measured on the span itself
+# (energy share in 360-500 Hz over energy >100 Hz, 50ms/10ms/1024-FFT), NOT by pitch spread — a pitch
+# spread test wrongly rejects dual-frequency (400+450) and warbling rings whose 32ms-frame pitch looks
+# unstable. anchor = length >= V2_RING_MIN_CONFIRM_S AND purity >= V2_RING_PURITY_MIN; also-confirmed =
+# purity >= V2_RING_NEAR_PURITY_MIN AND within V2_RING_NEAR_S / V2_RING_PITCH_TOL_HZ of an anchor.
+# NOT universally validated — speech mixed with LOUD ringing can still be lost (no complete-preservation).
+V2_RING_PURITY_MIN = float(os.getenv("V2_RING_PURITY_MIN", "0.98"))           # anchor purity
+V2_RING_NEAR_PURITY_MIN = float(os.getenv("V2_RING_NEAR_PURITY_MIN", "0.95")) # nearby-tone purity
 V2_RING_LEFTOVER_MAX_S = float(os.getenv("V2_RING_LEFTOVER_MAX_S", "0.10"))  # drop residual shorter than
 V2_RING_EDGE_TOL_S = float(os.getenv("V2_RING_EDGE_TOL_S", "0.02"))          # only if its edge is a cut edge
 # P0-C: don't route a short/uncertain turn to the English engine purely because the speaker's inherited

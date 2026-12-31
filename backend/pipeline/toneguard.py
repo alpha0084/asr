@@ -50,66 +50,79 @@ def _tonal_spans(waveform, sr):
         power = mag * mag
         band_ratio = float(power[band].sum() / power.sum())
         if band_ratio >= emin and float(np.exp(np.mean(np.log(mag))) / np.mean(mag)) <= fmax:
-            frames.append((i / sr, (i + frame) / sr, float(freqs[int(np.argmax(power))]), band_ratio))
-    return _merge_frames(np, frames, max_gap=_HOP_S * 1.5, min_len=_MIN_TONE_RUN_S)
+            frames.append((i / sr, (i + frame) / sr))
+    return _merge_frames(frames, max_gap=_HOP_S * 1.5, min_len=_MIN_TONE_RUN_S)
 
 
-def _merge_frames(np, frames, *, max_gap, min_len):
-    """Merge adjacent tonal frames → [(start, end, pitch_mean, pitch_std, band_ratio_mean)]. pitch_std +
-    band_ratio_mean let _confirm_rings require a PURE TONE (stable pitch, energy concentrated in-band),
-    which genuine short voice fails (R1a)."""
+def _merge_frames(frames, *, max_gap, min_len):
+    """Merge adjacent tonal frames into candidate spans [(start, end)]. (Candidate detection only — the
+    R1b confirmation recomputes purity + pitch on each span's own audio.)"""
     if not frames:
         return []
     frames.sort()
-    runs = [[frames[0][0], frames[0][1], [frames[0][2]], [frames[0][3]]]]
-    for s, e, p, br in frames[1:]:
+    runs = [list(frames[0])]
+    for s, e in frames[1:]:
         if s - runs[-1][1] <= max_gap:
             runs[-1][1] = max(runs[-1][1], e)
-            runs[-1][2].append(p)
-            runs[-1][3].append(br)
         else:
-            runs.append([s, e, [p], [br]])
-    out = []
-    for s, e, ps, brs in runs:
-        if (e - s) < min_len:
-            continue
-        out.append((round(s, 3), round(e, 3), round(float(np.mean(ps)), 1),
-                    round(float(np.std(ps)), 1), round(float(np.mean(brs)), 3)))
-    return out
+            runs.append([s, e])
+    return [(round(s, 3), round(e, 3)) for s, e in runs if (e - s) >= min_len]
 
 
 def tone_intervals(waveform, sr):
-    """Back-compat: tonal spans as [(start, end)] (no pitch). Used by the stage-trace harness."""
-    return [(s, e) for (s, e, *_rest) in _tonal_spans(waveform, sr)]
+    """Candidate tonal spans as [(start, end)]. Used by the stage-trace harness."""
+    return list(_tonal_spans(waveform, sr))
 
 
 def _overlaps_speech(start, end, speech):
     return any(e > start and s < end for s, e in (speech or []))
 
 
-def _pure_tone(pitch_std, band_ratio):
-    """R1a: a real ring is a PURE TONE — near-constant pitch AND energy concentrated in the narrow band.
-    Genuine short voice (formants/harmonics + pitch movement) fails this, so it is never confirmed."""
-    return pitch_std <= config.V2_RING_PITCH_STD_MAX_HZ and band_ratio >= config.V2_RING_PURE_BAND_MIN
+def _purity_and_pitch(w, sr, start, end):
+    """R1b (Box's VALIDATED measure): on the span's own audio, (median in-band energy share, median
+    dominant pitch). Share = energy in 360-500 Hz over energy >100 Hz; pitch from bins >150 Hz. 50ms
+    window / 10ms hop / 1024-FFT. Returns (0.0, 0.0) when the span is too short / silent."""
+    import numpy as np
+    y = np.asarray(w, dtype="float32").reshape(-1)[int(start * sr):int(end * sr)]
+    n, hop, nfft = int(0.050 * sr), int(0.010 * sr), 1024
+    if len(y) < n:
+        return 0.0, 0.0
+    f = np.fft.rfftfreq(nfft, 1.0 / sr)
+    win = np.hanning(n)
+    shares, pitches = [], []
+    band = (f >= 360) & (f <= 500)
+    denom = f > 100
+    pm = f > 150
+    for i in range(0, len(y) - n + 1, hop):
+        z = y[i:i + n] * win
+        if float((z ** 2).mean()) < 1e-7:
+            continue
+        p = np.abs(np.fft.rfft(z, nfft)) ** 2
+        shares.append(float(p[band].sum() / (p[denom].sum() + 1e-12)))
+        pitches.append(float(f[pm][int(np.argmax(p[pm]))]))
+    if not shares:
+        return 0.0, 0.0
+    return float(np.median(shares)), float(np.median(pitches))
 
 
-def _confirm_rings(spans):
-    """R1.1 + R1a: split no-speech tonal spans into (confirmed_rings, unconfirmed). A span is a confirmed
-    ring ONLY if it is a pure tone AND (>= V2_RING_MIN_CONFIRM_S, OR within V2_RING_NEAR_S of a long pure
-    tone at a similar pitch). Duration alone is never enough — voice at 0.30/0.53s is preserved."""
+def _confirm_rings(spans, waveform, sr):
+    """R1b: split no-speech candidate spans into (confirmed_rings, unconfirmed) by MEDIAN spectral PURITY
+    measured on the span itself (not pitch spread). anchor = length >= V2_RING_MIN_CONFIRM_S AND purity >=
+    V2_RING_PURITY_MIN; also-confirmed = purity >= V2_RING_NEAR_PURITY_MIN AND within V2_RING_NEAR_S and
+    V2_RING_PITCH_TOL_HZ of an anchor; everything else is left untouched. This keeps dual-frequency
+    (400+450) and warbling rings (which a pitch-spread test wrongly rejected) while preserving voice."""
     min_s, near_s, tol = config.V2_RING_MIN_CONFIRM_S, config.V2_RING_NEAR_S, config.V2_RING_PITCH_TOL_HZ
-    pure = [(s, e, p) for (s, e, p, ps, br) in spans if _pure_tone(ps, br)]      # pure-tone spans only
-    longs = [(s, e, p) for (s, e, p) in pure if (e - s) >= min_s]                # long pure tones
+    pmin, near_pmin = config.V2_RING_PURITY_MIN, config.V2_RING_NEAR_PURITY_MIN
+    stats = [(s, e, *_purity_and_pitch(waveform, sr, s, e)) for (s, e) in spans]   # (s,e,purity,pitch)
+    anchors = [(s, e, pur, pit) for (s, e, pur, pit) in stats if (e - s) >= min_s and pur >= pmin]
     confirmed, unconfirmed = [], []
-    for (s, e, p, ps, br) in spans:
-        if not _pure_tone(ps, br):
-            unconfirmed.append((s, e))                  # not a pure tone → not a ring (likely voice)
+    for (s, e, pur, pit) in stats:
+        if (e - s) >= min_s and pur >= pmin:
+            confirmed.append((s, e))                    # anchor
             continue
-        if (e - s) >= min_s:
-            confirmed.append((s, e))
-            continue
-        near = any(max(0.0, max(s - le, ls - e)) <= near_s and abs(p - lp) <= tol
-                   for (ls, le, lp) in longs)
+        near = pur >= near_pmin and any(
+            max(0.0, max(s - ae, as_ - e)) <= near_s and abs(pit - apit) <= tol
+            for (as_, ae, apur, apit) in anchors)
         (confirmed if near else unconfirmed).append((s, e))
     return confirmed, unconfirmed
 
@@ -168,13 +181,13 @@ def suppress_ringback(diar_segments, waveform, sr, speech_intervals, confirm_ton
         spans = _tonal_spans(waveform, sr)                      # [(s,e,pitch)]
         if not spans:
             return list(diar_segments), dict(_EMPTY)
-        nospeech = [t for t in spans if not _overlaps_speech(t[0], t[1], speech_intervals)]
+        nospeech = [(s, e) for (s, e) in spans if not _overlaps_speech(s, e, speech_intervals)]
         if not nospeech:
             return list(diar_segments), dict(_EMPTY)
         if confirm_tone:
-            confirmed, unconfirmed = _confirm_rings(nospeech)   # R1.1 + R1a pure-tone, BEFORE bridging
+            confirmed, unconfirmed = _confirm_rings(nospeech, waveform, sr)   # R1b purity, BEFORE bridging
         else:
-            confirmed, unconfirmed = [(s, e) for (s, e, *_r) in nospeech], []
+            confirmed, unconfirmed = list(nospeech), []
         if not confirmed:
             return list(diar_segments), {**dict(_EMPTY), "unconfirmed_spans": unconfirmed}
         ring = _bridge_no_speech(confirmed, speech_intervals, config.V2_RING_MAX_BRIDGE_S)
