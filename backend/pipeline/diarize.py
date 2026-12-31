@@ -53,13 +53,8 @@ def _turns_from(annotation) -> list:
     return turns
 
 
-def diarize_both(waveform, sr, num_speakers: int | None = None, device: str | None = None):
-    """Run the pyannote pipeline ONCE and return (regular_turns, exclusive_turns).
-
-    `exclusive_turns` is pyannote community-1's non-overlapping diarization (each instant assigned to at
-    most one speaker) when the installed pipeline exposes it, else None. Both are [{start,end,speaker}]
-    sorted by start. Kept as one call so the expensive GPU step isn't run twice.
-    """
+def _run_pipeline(waveform, sr, num_speakers, device):
+    """One pyannote run; returns its raw output object."""
     import torch
 
     pipe = _get_pipeline(device or DIARIZE_DEVICE)
@@ -70,7 +65,58 @@ def diarize_both(waveform, sr, num_speakers: int | None = None, device: str | No
         kwargs["num_speakers"] = num_speakers
 
     with suppress_stderr():
-        output = pipe({"waveform": wf, "sample_rate": sr}, **kwargs)
+        return pipe({"waveform": wf, "sample_rate": sr}, **kwargs)
+
+
+def _voiceprints_from(output) -> dict:
+    """{speaker label: voiceprint} from pyannote's own per-speaker embeddings (rows follow
+    speaker_diarization.labels()). Zero-padded or non-finite rows are 'no voiceprint' and left out."""
+    import numpy as np
+    emb = getattr(output, "speaker_embeddings", None)
+    if emb is None:
+        return {}
+    labels = output.speaker_diarization.labels()
+    if len(labels) != len(emb):                     # alignment not provable -> no evidence
+        return {}
+    out = {}
+    for label, row in zip(labels, np.asarray(emb, dtype="float64")):
+        if np.isfinite(row).all() and np.linalg.norm(row) > 1e-6:
+            out[label] = row
+    return out
+
+
+def diarize_with_voiceprints(waveform, sr, num_speakers: int | None = None, device: str | None = None):
+    """diarize_both plus {speaker label: voiceprint}, from the SAME single pipeline run."""
+    output = _run_pipeline(waveform, sr, num_speakers, device)
+    exclusive = getattr(output, "exclusive_speaker_diarization", None)
+    return (_turns_from(getattr(output, "speaker_diarization", output)),
+            (_turns_from(exclusive) if exclusive is not None else None), _voiceprints_from(output))
+
+
+def embed_span(waveform, sr, start: float, end: float):
+    """Voiceprint of waveform[start:end] from the embedding model INSIDE the already-loaded diarization
+    pipeline (no new model, nothing is loaded here). None when it is unavailable or the span is too short."""
+    import numpy as np
+    import torch
+    model = getattr(_pipeline, "_embedding", None)
+    if model is None or sr != model.sample_rate:
+        return None
+    clip = np.ascontiguousarray(waveform[max(0, int(start * sr)):int(end * sr)], dtype="float32")
+    if len(clip) < model.min_num_samples:
+        return None
+    with torch.inference_mode():
+        vec = np.asarray(model(torch.from_numpy(clip)[None, None]))[0].astype("float64")
+    return vec if np.isfinite(vec).all() and np.linalg.norm(vec) > 1e-6 else None
+
+
+def diarize_both(waveform, sr, num_speakers: int | None = None, device: str | None = None):
+    """Run the pyannote pipeline ONCE and return (regular_turns, exclusive_turns).
+
+    `exclusive_turns` is pyannote community-1's non-overlapping diarization (each instant assigned to at
+    most one speaker) when the installed pipeline exposes it, else None. Both are [{start,end,speaker}]
+    sorted by start. Kept as one call so the expensive GPU step isn't run twice.
+    """
+    output = _run_pipeline(waveform, sr, num_speakers, device)
 
     # pyannote 4.x returns DiarizeOutput(.speaker_diarization: Annotation) and, on community-1, an
     # .exclusive_speaker_diarization Annotation; older versions return an Annotation directly.

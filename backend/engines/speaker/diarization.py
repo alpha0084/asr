@@ -76,11 +76,20 @@ def recover_short_overlaps(exclusive, regular, max_s):
 
 
 def diarize(waveform, sr, num_speakers=None) -> DiarResult:
-    from ...pipeline.diarize import diarize_both   # reuse the working pyannote call (one run, both outputs)
-    segs, exclusive = diarize_both(waveform, sr, num_speakers=num_speakers)  # [{start,end,speaker}] sorted
+    from ... import config
+    from ...pipeline import diarize as _dz         # reuse the working pyannote call (one run, all outputs)
+    voiceprints, embed_turn = None, None
+    if config.V2_DEDUPE_OVERLAP_TURNS:             # R3 only: keep the voiceprints this run already computed
+        segs, exclusive, voiceprints = _dz.diarize_with_voiceprints(waveform, sr, num_speakers=num_speakers)
+
+        def embed_turn(turn):
+            return _dz.embed_span(waveform, sr, turn["start"], turn["end"])
+    else:
+        segs, exclusive = _dz.diarize_both(waveform, sr, num_speakers=num_speakers)  # sorted by start
     speakers = sorted({s["speaker"] for s in segs})
     # Keep the INTERNAL key "speaker" (what chunker/profile/talk_stats all expect) — the
     # external spec's "speakerId" naming is applied only where the result is serialized.
     return DiarResult(speakers=speakers, segments=_norm(segs),
                       overlapping_speech=_find_overlaps(segs),
-                      exclusive_segments=(_norm(exclusive) if exclusive else None))
+                      exclusive_segments=(_norm(exclusive) if exclusive else None),
+                      speaker_embeddings=voiceprints, embed_turn=embed_turn)

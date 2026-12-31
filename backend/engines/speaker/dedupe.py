@@ -50,10 +50,13 @@ def _excl_other_fraction(turn, exclusive, other_speaker):
 
 def _cosine(a, b):
     import math
+    if len(a) != len(b):
+        return None
     dot = sum(x * y for x, y in zip(a, b))
-    na = math.sqrt(sum(x * x for x in a)) or 1e-9
-    nb = math.sqrt(sum(y * y for y in b)) or 1e-9
-    return dot / (na * nb)
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    c = dot / (na * nb) if na > 1e-6 and nb > 1e-6 else None      # empty voiceprint → no evidence
+    return c if c is not None and math.isfinite(c) else None
 
 
 def make_voice_margin(embed_turn, centroids):
@@ -74,7 +77,10 @@ def make_voice_margin(embed_turn, centroids):
             return None
         if emb is None:
             return None
-        return _cosine(emb, own) - max(_cosine(emb, o) for o in others)
+        own_sim, other_sims = _cosine(emb, own), [_cosine(emb, o) for o in others]
+        if own_sim is None or any(o is None for o in other_sims):
+            return None                                 # invalid evidence → uncertain → keep
+        return own_sim - max(other_sims)
     return margin
 
 
@@ -88,13 +94,15 @@ def reconcile_duplicates(turns, exclusive_segments=None, voice_favor_own=None):
     v_max = config.V2_DEDUPE_VOICE_MAX_COS
     min_dur = config.V2_DEDUPE_MIN_DUR_S
     drop_ids, dropped = set(), []
-    for i, s in enumerate(turns):
+    order = sorted(range(len(turns)), key=lambda k: turns[k]["start"] - turns[k]["end"])   # longest first
+    for i in order:
+        s = turns[i]
         sd = s["end"] - s["start"]
         if sd < min_dur:                                  # under the voice-tested floor → keep
             continue
         for j, l in enumerate(turns):
-            if i == j or l["speaker"] == s["speaker"] or (l["end"] - l["start"]) <= sd:
-                continue                                  # l must be a LONGER, OTHER-speaker turn
+            if i == j or j in drop_ids or l["speaker"] == s["speaker"] or (l["end"] - l["start"]) <= sd:
+                continue                                  # l must be a KEPT, LONGER, OTHER-speaker turn
             reasons = {"owner": l["speaker"]}
             c1 = _overlap(s["start"], s["end"], l["start"], l["end"]) / sd if sd else 0.0
             reasons["overlap_frac"] = round(c1, 3)
@@ -120,5 +128,6 @@ def reconcile_duplicates(turns, exclusive_segments=None, voice_favor_own=None):
             dropped.append({"index": i, "speaker": s["speaker"], "start": s["start"],
                             "end": s["end"], **reasons})
             break
+    dropped.sort(key=lambda d: d["index"])
     kept = [t for k, t in enumerate(turns) if k not in drop_ids]
     return kept, dropped
