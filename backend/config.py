@@ -237,6 +237,13 @@ V2_RING_EDGE_TOL_S = float(os.getenv("V2_RING_EDGE_TOL_S", "0.02"))          # o
 # P0-C: don't route a short/uncertain turn to the English engine purely because the speaker's inherited
 # language is English on a non-English-primary call — fall back to auto language detection instead.
 V2_SHORT_TURN_LANG_GUARD = _flag("V2_SHORT_TURN_LANG_GUARD")
+# R2 (Box): Core writes spoken "then" (അപ്പം) as the word that also means the food appam; IndicTrans2
+# then reads it as food. Behind this flag (default off), change ONLY the translator INPUT for ml turns —
+# the exact standalone word → അപ്പോൾ ("then") — unless a food cue is present in this/adjacent turns.
+# Native transcript is never changed. Cue list is CONFIGURABLE and must be reviewed by a Malayalam
+# speaker (Box: 6/10 food cases protected — NOT production-ready).
+V2_ML_APPAM_FIX = _flag("V2_ML_APPAM_FIX")
+V2_ML_FOOD_CUES = os.getenv("V2_ML_FOOD_CUES", "").strip()   # comma-separated Malayalam cue words (reviewed)
 # Q3 (mixed-language): when the per-chunk LID is a LOW-CONFIDENCE/context fallback (not a confident
 # chunk detection), DON'T force that single code into the engine — pass language=None so IndicTranscribe
 # Core self-decodes (the playground's behaviour), while STILL routing to Core by the call's context

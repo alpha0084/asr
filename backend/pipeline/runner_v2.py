@@ -885,14 +885,28 @@ def _translate_turns(turns, fallback_admit=None, default_lang=None) -> dict:
             return d
         return "ml"
 
+    # R2: Malayalam "appam/then" translator-input correction (flag-gated). Changes ONLY the item text
+    # handed to the translator — never the stored native text. Applies to both the primary translator and
+    # the fallback because translate_items receives the corrected item text.
+    _appam_fix = config.V2_ML_APPAM_FIX
+    appam_turns = []
+    if _appam_fix:
+        from ..engines.translation.ml_corrections import correct_translator_text
     items, idx = [], []
     for i, t in enumerate(turns):
-        if t["text"].strip():
-            items.append(TranslationItem(i=len(items), text=t["text"],
-                                         src_lang=_src_lang(t), speaker=t["speaker"]))
-            idx.append(i)
+        if not t["text"].strip():
+            continue
+        src = _src_lang(t)
+        tx = t["text"]
+        if _appam_fix and src == "ml":
+            nb = [turns[i - 1]["text"] if i > 0 else "", turns[i + 1]["text"] if i + 1 < len(turns) else ""]
+            tx, applied = correct_translator_text(t["text"], nb)
+            if applied:
+                appam_turns.append(i)
+        items.append(TranslationItem(i=len(items), text=tx, src_lang=src, speaker=t["speaker"]))
+        idx.append(i)
     if not items:
-        return {"required": 0, "translated": 0, "transient": False}
+        return {"required": 0, "translated": 0, "transient": False, "ml_appam_fix_turns": appam_turns}
     required = len(items)
     # config selects the non-English translator (default Qwen); English stays passthrough either way.
     _tr = config.candidate_config()["translator"]
@@ -904,7 +918,8 @@ def _translate_turns(turns, fallback_admit=None, default_lang=None) -> dict:
         # the whole call raised (server unreachable before any per-window handling) — transient by type.
         for ti in idx:
             turns[ti]["quality_warnings"].append(f"translation_failed:{type(e).__name__}")
-        return {"required": required, "translated": 0, "transient": type(e).__name__ in _TRANSIENT_TR_ERRORS}
+        return {"required": required, "translated": 0, "transient": type(e).__name__ in _TRANSIENT_TR_ERRORS,
+                "ml_appam_fix_turns": appam_turns}
     translated = 0
     transient = False                                     # P0.14 gap 1: decide from timeout/connection evidence
     reasons: dict = {}                                    # reject-reason tally (no transcript text) for logs
@@ -937,7 +952,8 @@ def _translate_turns(turns, fallback_admit=None, default_lang=None) -> dict:
     # F3: log engine mix + reject reasons/counts — NEVER any transcript text.
     log.info("V2 translation: required=%d translated=%d engines=%s rejects=%s", required, translated,
              engines, reasons)
-    return {"required": required, "translated": translated, "transient": transient}
+    return {"required": required, "translated": translated, "transient": transient,
+            "ml_appam_fix_turns": appam_turns}
 
 
 def _no_speech_result(audio_path, duration, speech_sec, t0) -> dict:
