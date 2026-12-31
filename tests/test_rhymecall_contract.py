@@ -138,18 +138,49 @@ def test_status_result_contract():
 def test_transcript_result_role_mapping_and_speaker_stats():
     t = public.transcript_result(_job_success())
     ck(t["speaker_wise"][0]["role"] == "agent", "agent/customer role mapping preserved")
+    # P0 speaker-label compat: the EXTERNAL speaker identity is V1's display label, never the internal
+    # diarization id. _job_success() carries the realistic V2 internal shape (SPEAKER_00/01); the public
+    # payload must present Agent/Customer (and Speaker N for unresolved) exactly as V1 did for 150,595 events.
+    ck(t["speaker_wise"][0]["speaker"] == "Agent", "external speaker is V1 display label, not SPEAKER_00")
+    ck(t["roles"] == {"agent": "Agent", "customer": "Customer"}, "roles map carries display labels, not ids")
+    ck("SPEAKER_00" not in t["speakers"] and "Agent" in t["speakers"], "speakers talk-time key is relabelled")
     # V1 semantics (handover §2): the delivered `text` carries ENGLISH, not the native script. Fixture
     # corrected from the regressed text=native to the true contract; native lives internally (text_native).
     ck(t["speaker_wise"][0]["text"] == "Hello, how can I help you?", "delivered text is English (V1 semantics)")
     ck(not any(ord(c) > 0x24F for c in t["speaker_wise"][0]["text"]), "delivered text has no native-script chars")
     ck(t["speaker_wise"][0]["text_translated"] == "Hello, how can I help you?", "English per turn")
     ck(t["full_text"] and t["full_text_translated"], "full native + English text")
-    ck(t["speakers"]["SPEAKER_00"]["talk_share_pct"] == 53.0, "speaker stats preserved")
+    ck(t["speakers"]["Agent"]["talk_share_pct"] == 53.0, "speaker stats preserved under the relabelled key")
     # turn fields + types
     tn = t["speaker_wise"][0]
     for key in ("speaker", "role", "start", "end", "text", "text_translated"):
         ck(key in tn, f"turn missing {key}")
     ck(isinstance(tn["start"], float) and isinstance(tn["end"], float), "turn times are floats")
+
+
+# ===== C2. historical V1 label contract (real sanitized fixtures) =====
+_HIST = Path(__file__).resolve().parent / "fixtures" / "historical"
+_V1_LABEL = __import__("re").compile(r"^(Agent|Customer|Speaker \d+)$")
+_INT_ID = __import__("re").compile(r"SPEAKER_?\d")
+
+
+def test_historical_v1_fixtures_define_the_label_contract():
+    """Real V1 webhook payloads (150,595-event distribution) — every external speaker identity is a
+    display label (Agent / Customer / Speaker N) and no internal diarization id ever appears."""
+    v1 = json.loads((_HIST / "v1_payloads.json").read_text())
+    seen_patterns = set()
+    for name, p in v1.items():
+        d = p["data"]
+        for tn in d.get("speakerWise") or []:
+            ck(_V1_LABEL.match(tn["speaker"]), f"{name}: display label {tn['speaker']!r}")
+        for k in d.get("speakers") or {}:
+            ck(_V1_LABEL.match(k), f"{name}: speakers key {k!r}")
+        for v in (d.get("roles") or {}).values():
+            ck(not _INT_ID.search(str(v)), f"{name}: roles value {v!r} is not an internal id")
+        seen_patterns.add(tuple(sorted((d.get("roles") or {}).keys())))
+    # the real data includes both-roles, agent-only and customer-only — all are valid V1 contracts
+    ck(("agent", "customer") in seen_patterns and ("agent",) in seen_patterns,
+       f"fixtures cover both-roles and agent-only role maps: {seen_patterns}")
 
 
 def test_summary_and_analytics_structures():

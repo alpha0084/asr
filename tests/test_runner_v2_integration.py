@@ -197,14 +197,22 @@ def test_no_speech_response():
 
 
 def test_v1_compatible_serialization():
-    # the V2 result must flow through the V1 public serializer with roles resolving correctly
+    # the V2 result must flow through the V1 public serializer with roles resolving correctly AND
+    # with V1-compatible EXTERNAL speaker labels (P0 compat): internal diarization ids never leak.
+    import re
+
     from backend import public
     r = _run()
     job = {"id": "t", "status": "done", "result": r}
     pub = public.public_result(job)
     sw = pub["speaker_wise"]
     assert sw and sw[0]["role"] in ("agent", "customer")   # NOT null — contract holds
-    assert pub["roles"] == {"agent": "SPEAKER_00", "customer": "SPEAKER_01"}
+    # roles + every external speaker identity are V1 display labels, not SPEAKER_00/01
+    assert pub["roles"] == {"agent": "Agent", "customer": "Customer"}, pub["roles"]
+    assert sw[0]["speaker"] == ("Agent" if sw[0]["role"] == "agent" else "Customer")
+    assert set(pub["speakers"]) <= {"Agent", "Customer"}, pub["speakers"]
+    blob = str(pub["roles"]) + str(list(pub["speakers"])) + str([t["speaker"] for t in sw])
+    assert not re.search(r"SPEAKER_?\d", blob), f"no internal id may leak: {blob}"
 
 
 def test_registry_populated_by_importing_runner():

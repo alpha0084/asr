@@ -1,0 +1,1980 @@
+{
+ "two_speakers_agent_first": {
+  "data": {
+   "jobId": "task00000001",
+   "roles": {
+    "agent": "Agent",
+    "customer": "Customer"
+   },
+   "stage": "Done",
+   "status": "done",
+   "summary": {},
+   "filename": "sample.wav",
+   "fullText": "Sample line 1. Sample line 2. Sample line 3. Sample line 4. Sample line 5. Sample line 6. Sample line 7. Sample line 8. Sample line 9. Sample line 10.",
+   "language": "en",
+   "noSpeech": false,
+   "speakers": {
+    "Agent": {
+     "talkSeconds": 33.6,
+     "talkSharePct": 61.1
+    },
+    "Customer": {
+     "talkSeconds": 21.4,
+     "talkSharePct": 38.9
+    }
+   },
+   "analytics": {},
+   "audioPath": "/app/data/recordings/sample.wav",
+   "speakerWise": [
+    {
+     "end": 8.98,
+     "role": "agent",
+     "text": "Sample line 1.",
+     "start": 7.18,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 9.92,
+     "role": "customer",
+     "text": "Sample line 2.",
+     "start": 8.98,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 21.86,
+     "role": "agent",
+     "text": "Sample line 3.",
+     "start": 9.92,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 24.2,
+     "role": "customer",
+     "text": "Sample line 4.",
+     "start": 21.86,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 35.42,
+     "role": "agent",
+     "text": "Sample line 5.",
+     "start": 24.2,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 38.4,
+     "role": "customer",
+     "text": "Sample line 6.",
+     "start": 35.42,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 48.3,
+     "role": "agent",
+     "text": "Sample line 7.",
+     "start": 38.4,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 49.22,
+     "role": "customer",
+     "text": "Sample line 8.",
+     "start": 48.3,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 58.44,
+     "role": "agent",
+     "text": "Sample line 9.",
+     "start": 49.22,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 80.68,
+     "role": "customer",
+     "text": "Sample line 10.",
+     "start": 61.42,
+     "speaker": "Customer",
+     "textTranslated": ""
+    }
+   ],
+   "translatedTo": null,
+   "speechSeconds": null,
+   "durationSeconds": 80.712,
+   "processingSeconds": 4.2,
+   "fullTextTranslated": ""
+  },
+  "event": "transcribed",
+  "taskId": "task00000001"
+ },
+ "two_speakers_customer_first": {
+  "data": {
+   "jobId": "task00000001",
+   "roles": {
+    "agent": "Agent",
+    "customer": "Customer"
+   },
+   "stage": "Done",
+   "status": "done",
+   "summary": {},
+   "filename": "sample.wav",
+   "fullText": "Sample line 1. Sample line 2. Sample line 3. Sample line 4. Sample line 5.",
+   "language": "en",
+   "noSpeech": false,
+   "speakers": {
+    "Agent": {
+     "talkSeconds": 34.0,
+     "talkSharePct": 74.0
+    },
+    "Customer": {
+     "talkSeconds": 11.9,
+     "talkSharePct": 26.0
+    }
+   },
+   "analytics": {},
+   "audioPath": "/app/data/recordings/sample.wav",
+   "speakerWise": [
+    {
+     "end": 18.13,
+     "role": "customer",
+     "text": "Sample line 1.",
+     "start": 17.17,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 67.56,
+     "role": "agent",
+     "text": "Sample line 2.",
+     "start": 18.75,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 70.64,
+     "role": "customer",
+     "text": "Sample line 3.",
+     "start": 68.46,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 73.12,
+     "role": "agent",
+     "text": "Sample line 4.",
+     "start": 70.72,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 77.16,
+     "role": "customer",
+     "text": "Sample line 5.",
+     "start": 74.42,
+     "speaker": "Customer",
+     "textTranslated": ""
+    }
+   ],
+   "translatedTo": null,
+   "speechSeconds": null,
+   "durationSeconds": 84.168,
+   "processingSeconds": 18.5,
+   "fullTextTranslated": ""
+  },
+  "event": "transcribed",
+  "taskId": "task00000001"
+ },
+ "single_agent": {
+  "data": {
+   "jobId": "task00000001",
+   "roles": {
+    "agent": "Agent"
+   },
+   "stage": "Done",
+   "status": "done",
+   "summary": {},
+   "filename": "sample.wav",
+   "fullText": "Sample line 1.",
+   "language": "en",
+   "noSpeech": false,
+   "speakers": {
+    "Agent": {
+     "talkSeconds": 4.0,
+     "talkSharePct": 100.0
+    }
+   },
+   "analytics": {},
+   "audioPath": "/app/data/recordings/sample.wav",
+   "speakerWise": [
+    {
+     "end": 29.05,
+     "role": "agent",
+     "text": "Sample line 1.",
+     "start": 9.14,
+     "speaker": "Agent",
+     "textTranslated": ""
+    }
+   ],
+   "translatedTo": null,
+   "speechSeconds": null,
+   "durationSeconds": 133.344,
+   "processingSeconds": 10.8,
+   "fullTextTranslated": ""
+  },
+  "event": "transcribed",
+  "taskId": "task00000001"
+ },
+ "single_customer": {
+  "data": {
+   "jobId": "task00000001",
+   "roles": {
+    "customer": "Customer"
+   },
+   "stage": "Done",
+   "status": "done",
+   "summary": {},
+   "filename": "sample.wav",
+   "fullText": "नमूना पंक्ति 1.",
+   "language": "auto",
+   "noSpeech": false,
+   "speakers": {
+    "Customer": {
+     "talkSeconds": 45.9,
+     "talkSharePct": 100.0
+    }
+   },
+   "analytics": {},
+   "audioPath": "/app/data/recordings/sample.wav",
+   "speakerWise": [
+    {
+     "end": 46.94,
+     "role": "customer",
+     "text": "नमूना पंक्ति 1.",
+     "start": 1,
+     "speaker": "Customer",
+     "textTranslated": "Sample line 1."
+    }
+   ],
+   "translatedTo": "en",
+   "speechSeconds": null,
+   "durationSeconds": 46.944,
+   "processingSeconds": 2.9,
+   "fullTextTranslated": "Sample line 1."
+  },
+  "event": "transcribed",
+  "taskId": "task00000001"
+ },
+ "talk_time_empty": {
+  "data": {
+   "jobId": "task00000001",
+   "roles": {
+    "agent": "Agent"
+   },
+   "stage": "Done",
+   "status": "done",
+   "summary": {},
+   "filename": "sample.wav",
+   "fullText": "Sample line 1.",
+   "language": "en",
+   "noSpeech": false,
+   "speakers": {},
+   "analytics": {},
+   "audioPath": "/app/data/recordings/sample.wav",
+   "speakerWise": [
+    {
+     "end": 10.76,
+     "role": "agent",
+     "text": "Sample line 1.",
+     "start": 9.58,
+     "speaker": "Agent",
+     "textTranslated": ""
+    }
+   ],
+   "translatedTo": null,
+   "speechSeconds": null,
+   "durationSeconds": 71.424,
+   "processingSeconds": 4.7,
+   "fullTextTranslated": ""
+  },
+  "event": "transcribed",
+  "taskId": "task00000001"
+ },
+ "no_speech": {
+  "data": {
+   "jobId": "task00000001",
+   "roles": {},
+   "stage": "Done",
+   "status": "done",
+   "summary": {},
+   "filename": "sample.wav",
+   "fullText": "",
+   "language": null,
+   "noSpeech": true,
+   "speakers": {},
+   "analytics": {},
+   "audioPath": "/app/data/recordings/sample.wav",
+   "speakerWise": [],
+   "translatedTo": null,
+   "speechSeconds": 0.0,
+   "durationSeconds": 64.008,
+   "processingSeconds": 0.3,
+   "fullTextTranslated": ""
+  },
+  "event": "transcribed",
+  "taskId": "task00000001"
+ },
+ "translated_to_English": {
+  "data": {
+   "jobId": "task00000001",
+   "roles": {
+    "agent": "Agent",
+    "customer": "Customer"
+   },
+   "stage": "Done",
+   "status": "done",
+   "summary": {},
+   "filename": "sample.wav",
+   "fullText": "नमूना पंक्ति 1. नमूना पंक्ति 2. नमूना पंक्ति 3. नमूना पंक्ति 4. नमूना पंक्ति 5. नमूना पंक्ति 6. नमूना पंक्ति 7. नमूना पंक्ति 8. नमूना पंक्ति 9.",
+   "language": "hi",
+   "noSpeech": false,
+   "speakers": {
+    "Agent": {
+     "talkSeconds": 34.8,
+     "talkSharePct": 60.8
+    },
+    "Customer": {
+     "talkSeconds": 22.4,
+     "talkSharePct": 39.2
+    }
+   },
+   "analytics": {},
+   "audioPath": "/app/data/recordings/sample.wav",
+   "speakerWise": [
+    {
+     "end": 37.92,
+     "role": "customer",
+     "text": "नमूना पंक्ति 1.",
+     "start": 32.18,
+     "speaker": "Customer",
+     "textTranslated": "Sample line 1."
+    },
+    {
+     "end": 43.62,
+     "role": "agent",
+     "text": "नमूना पंक्ति 2.",
+     "start": 37.92,
+     "speaker": "Agent",
+     "textTranslated": "Sample line 2."
+    },
+    {
+     "end": 53.02,
+     "role": "customer",
+     "text": "नमूना पंक्ति 3.",
+     "start": 43.62,
+     "speaker": "Customer",
+     "textTranslated": "Sample line 3."
+    },
+    {
+     "end": 54.94,
+     "role": "agent",
+     "text": "नमूना पंक्ति 4.",
+     "start": 53.22,
+     "speaker": "Agent",
+     "textTranslated": "Sample line 4."
+    },
+    {
+     "end": 56.12,
+     "role": "customer",
+     "text": "नमूना पंक्ति 5.",
+     "start": 54.94,
+     "speaker": "Customer",
+     "textTranslated": "Sample line 5."
+    },
+    {
+     "end": 70.34,
+     "role": "agent",
+     "text": "नमूना पंक्ति 6.",
+     "start": 56.12,
+     "speaker": "Agent",
+     "textTranslated": "Sample line 6."
+    },
+    {
+     "end": 72.4,
+     "role": "customer",
+     "text": "नमूना पंक्ति 7.",
+     "start": 70.72,
+     "speaker": "Customer",
+     "textTranslated": "Sample line 7."
+    },
+    {
+     "end": 74.66,
+     "role": "agent",
+     "text": "नमूना पंक्ति 8.",
+     "start": 72.64,
+     "speaker": "Agent",
+     "textTranslated": "Sample line 8."
+    },
+    {
+     "end": 76.62,
+     "role": "customer",
+     "text": "नमूना पंक्ति 9.",
+     "start": 76.1,
+     "speaker": "Customer",
+     "textTranslated": "Sample line 9."
+    }
+   ],
+   "translatedTo": "English",
+   "speechSeconds": null,
+   "durationSeconds": 77.184,
+   "processingSeconds": 14.7,
+   "fullTextTranslated": "Sample line 1. Sample line 2. Sample line 3. Sample line 4. Sample line 5. Sample line 6. Sample line 7. Sample line 8. Sample line 9."
+  },
+  "event": "transcribed",
+  "taskId": "task00000001"
+ },
+ "translation_failed": {
+  "data": {
+   "jobId": "task00000001",
+   "roles": {
+    "agent": "Agent",
+    "customer": "Customer"
+   },
+   "stage": "Done",
+   "status": "done",
+   "summary": {},
+   "filename": "sample.wav",
+   "fullText": "नमूना पंक्ति 1. नमूना पंक्ति 2.",
+   "language": "ta",
+   "noSpeech": false,
+   "speakers": {
+    "Agent": {
+     "talkSeconds": 9.3,
+     "talkSharePct": 22.4
+    },
+    "Customer": {
+     "talkSeconds": 32.2,
+     "talkSharePct": 77.6
+    }
+   },
+   "analytics": {},
+   "audioPath": "/app/data/recordings/sample.wav",
+   "speakerWise": [
+    {
+     "end": 20.82,
+     "role": "customer",
+     "text": "नमूना पंक्ति 1.",
+     "start": 1.94,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 59.2,
+     "role": "agent",
+     "text": "नमूना पंक्ति 2.",
+     "start": 46.8,
+     "speaker": "Agent",
+     "textTranslated": ""
+    }
+   ],
+   "translatedTo": "English (failed: ResponseError)",
+   "speechSeconds": null,
+   "durationSeconds": 62.568,
+   "processingSeconds": 15.9,
+   "fullTextTranslated": ""
+  },
+  "event": "transcribed",
+  "taskId": "task00000001"
+ },
+ "summarized": {
+  "data": {
+   "jobId": "task00000001",
+   "roles": {
+    "agent": "Agent",
+    "customer": "Customer"
+   },
+   "stage": "Done",
+   "status": "done",
+   "summary": {
+    "roles": {
+     "agent": "Agent",
+     "customer": "Customer"
+    },
+    "outcome": "<outcome>",
+    "summary": "<summary>",
+    "agentTone": "<agentTone>",
+    "keyPoints": [
+     "<keyPoints>",
+     "<keyPoints>",
+     "<keyPoints>"
+    ],
+    "actionItems": [
+     "<actionItems>"
+    ],
+    "customerSentiment": {
+     "trend": "Deteriorating",
+     "overall": "Negative",
+     "frustrationPoints": [
+      "<frustrationPoints>",
+      "<frustrationPoints>"
+     ]
+    }
+   },
+   "filename": "sample.wav",
+   "fullText": "Sample line 1. Sample line 2. Sample line 3. Sample line 4. Sample line 5. Sample line 6. Sample line 7. Sample line 8. Sample line 9. Sample line 10. Sample line 11. Sample line 12. Sample line 13. Sample line 14. Sample line 15. Sample line 16. Sample line 17. Sample line 18. Sample line 19. Sample line 20. Sample line 21.",
+   "language": "en",
+   "noSpeech": false,
+   "speakers": {
+    "Agent": {
+     "talkSeconds": 169.4,
+     "talkSharePct": 84.7
+    },
+    "Customer": {
+     "talkSeconds": 30.7,
+     "talkSharePct": 15.3
+    }
+   },
+   "analytics": {},
+   "audioPath": "/app/data/recordings/sample.wav",
+   "speakerWise": [
+    {
+     "end": 22.87,
+     "role": "customer",
+     "text": "Sample line 1.",
+     "start": 22.35,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 24.81,
+     "role": "agent",
+     "text": "Sample line 2.",
+     "start": 23.09,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 26.99,
+     "role": "customer",
+     "text": "Sample line 3.",
+     "start": 26.25,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 39.0,
+     "role": "agent",
+     "text": "Sample line 4.",
+     "start": 27.67,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 40.86,
+     "role": "customer",
+     "text": "Sample line 5.",
+     "start": 40.4,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 58.72,
+     "role": "agent",
+     "text": "Sample line 6.",
+     "start": 41.56,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 63.9,
+     "role": "customer",
+     "text": "Sample line 7.",
+     "start": 61.52,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 67.86,
+     "role": "agent",
+     "text": "Sample line 8.",
+     "start": 63.9,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 69.4,
+     "role": "customer",
+     "text": "Sample line 9.",
+     "start": 67.92,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 72.42,
+     "role": "agent",
+     "text": "Sample line 10.",
+     "start": 69.54,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 73.92,
+     "role": "customer",
+     "text": "Sample line 11.",
+     "start": 72.42,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 81.44,
+     "role": "agent",
+     "text": "Sample line 12.",
+     "start": 74.76,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 83.54,
+     "role": "customer",
+     "text": "Sample line 13.",
+     "start": 82.38,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 117.06,
+     "role": "agent",
+     "text": "Sample line 14.",
+     "start": 84.12,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 122.92,
+     "role": "customer",
+     "text": "Sample line 15.",
+     "start": 120.84,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 235.16,
+     "role": "agent",
+     "text": "Sample line 16.",
+     "start": 123.88,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 239.02,
+     "role": "customer",
+     "text": "Sample line 17.",
+     "start": 235.98,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 244.62,
+     "role": "agent",
+     "text": "Sample line 18.",
+     "start": 239.02,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 246.62,
+     "role": "customer",
+     "text": "Sample line 19.",
+     "start": 245.64,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 258.24,
+     "role": "agent",
+     "text": "Sample line 20.",
+     "start": 247.12,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 260.4,
+     "role": "customer",
+     "text": "Sample line 21.",
+     "start": 258.5,
+     "speaker": "Customer",
+     "textTranslated": ""
+    }
+   ],
+   "translatedTo": null,
+   "speechSeconds": null,
+   "durationSeconds": 264.6,
+   "processingSeconds": 11.5,
+   "fullTextTranslated": ""
+  },
+  "event": "summarized",
+  "taskId": "task00000001"
+ },
+ "summarized_personal_name_in_roles": {
+  "data": {
+   "jobId": "task00000001",
+   "roles": {
+    "agent": "<PERSON NAME>",
+    "customer": "<PERSON NAME>"
+   },
+   "stage": "Done",
+   "status": "done",
+   "summary": {
+    "roles": {
+     "agent": "<PERSON NAME>",
+     "customer": "<PERSON NAME>"
+    },
+    "outcome": "<outcome>",
+    "summary": "<summary>",
+    "agentTone": "<agentTone>",
+    "keyPoints": [
+     "<keyPoints>",
+     "<keyPoints>",
+     "<keyPoints>"
+    ],
+    "actionItems": [
+     "<actionItems>",
+     "<actionItems>"
+    ],
+    "customerSentiment": {
+     "trend": "Stable",
+     "overall": "Neutral",
+     "frustrationPoints": [
+      "<frustrationPoints>"
+     ]
+    }
+   },
+   "filename": "sample.wav",
+   "fullText": "Sample line 1. Sample line 2. Sample line 3. Sample line 4. Sample line 5. Sample line 6. Sample line 7. Sample line 8. Sample line 9. Sample line 10. Sample line 11. Sample line 12. Sample line 13. Sample line 14. Sample line 15. Sample line 16. Sample line 17. Sample line 18. Sample line 19. Sample line 20. Sample line 21. Sample line 22. Sample line 23. Sample line 24. Sample line 25. Sample line 26. Sample line 27. Sample line 28. Sample line 29. Sample line 30. Sample line 31. Sample line 32. Sample line 33. Sample line 34. Sample line 35. Sample line 36.",
+   "language": "en",
+   "noSpeech": false,
+   "speakers": {
+    "Agent": {
+     "talkSeconds": 60.4,
+     "talkSharePct": 49.9
+    },
+    "Customer": {
+     "talkSeconds": 60.6,
+     "talkSharePct": 50.1
+    }
+   },
+   "analytics": {
+    "rawScore": 49,
+    "scorecard": [
+     {
+      "met": 1,
+      "score": 4,
+      "verdict": "Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 3,
+      "verdict": "Partially Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 1,
+      "score": 4,
+      "verdict": "Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 1,
+      "verdict": "Partially Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 2,
+      "verdict": "Partially Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 0,
+      "verdict": "N/A",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": false,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 1,
+      "score": 4,
+      "verdict": "Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 3,
+      "verdict": "Partially Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 2,
+      "verdict": "Not Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 3,
+      "verdict": "Partially Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 2,
+      "verdict": "Not Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 2,
+      "verdict": "Partially Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 1,
+      "verdict": "Partially Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 2,
+      "verdict": "Partially Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 1,
+      "verdict": "Partially Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     }
+    ],
+    "overallScore": 49,
+    "complianceFail": false,
+    "scorecardVersion": 1,
+    "checkpointsScored": 14
+   },
+   "audioPath": "/app/data/recordings/sample.wav",
+   "speakerWise": [
+    {
+     "end": 31.18,
+     "role": null,
+     "text": "Sample line 1.",
+     "start": 27.3,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 33.84,
+     "role": null,
+     "text": "Sample line 2.",
+     "start": 32.4,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 37.14,
+     "role": null,
+     "text": "Sample line 3.",
+     "start": 34.54,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 40.76,
+     "role": null,
+     "text": "Sample line 4.",
+     "start": 37.62,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 57.3,
+     "role": null,
+     "text": "Sample line 5.",
+     "start": 42.08,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 59.32,
+     "role": null,
+     "text": "Sample line 6.",
+     "start": 58.72,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 63.66,
+     "role": null,
+     "text": "Sample line 7.",
+     "start": 60.96,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 75.3,
+     "role": null,
+     "text": "Sample line 8.",
+     "start": 66.42,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 89.9,
+     "role": null,
+     "text": "Sample line 9.",
+     "start": 76.16,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 95.02,
+     "role": null,
+     "text": "Sample line 10.",
+     "start": 90.7,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 99.26,
+     "role": null,
+     "text": "Sample line 11.",
+     "start": 98.0,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 105.88,
+     "role": null,
+     "text": "Sample line 12.",
+     "start": 100.94,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 108.82,
+     "role": null,
+     "text": "Sample line 13.",
+     "start": 106.58,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 114.44,
+     "role": null,
+     "text": "Sample line 14.",
+     "start": 110.22,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 130.16,
+     "role": null,
+     "text": "Sample line 15.",
+     "start": 116.2,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 132.5,
+     "role": null,
+     "text": "Sample line 16.",
+     "start": 131.42,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 140.96,
+     "role": null,
+     "text": "Sample line 17.",
+     "start": 133.42,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 151.22,
+     "role": null,
+     "text": "Sample line 18.",
+     "start": 142.02,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 158.42,
+     "role": null,
+     "text": "Sample line 19.",
+     "start": 156.36,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 161.08,
+     "role": null,
+     "text": "Sample line 20.",
+     "start": 160.36,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 162.5,
+     "role": null,
+     "text": "Sample line 21.",
+     "start": 161.84,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 165.1,
+     "role": null,
+     "text": "Sample line 22.",
+     "start": 163.8,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 167.76,
+     "role": null,
+     "text": "Sample line 23.",
+     "start": 167.0,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 177.28,
+     "role": null,
+     "text": "Sample line 24.",
+     "start": 170.86,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 181.34,
+     "role": null,
+     "text": "Sample line 25.",
+     "start": 179.02,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 183.3,
+     "role": null,
+     "text": "Sample line 26.",
+     "start": 182.7,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 186.56,
+     "role": null,
+     "text": "Sample line 27.",
+     "start": 184.52,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 189.6,
+     "role": null,
+     "text": "Sample line 28.",
+     "start": 188.02,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 201.6,
+     "role": null,
+     "text": "Sample line 29.",
+     "start": 190.44,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 209.24,
+     "role": null,
+     "text": "Sample line 30.",
+     "start": 201.78,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 215.14,
+     "role": null,
+     "text": "Sample line 31.",
+     "start": 210.24,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 217.02,
+     "role": null,
+     "text": "Sample line 32.",
+     "start": 216.32,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 218.26,
+     "role": null,
+     "text": "Sample line 33.",
+     "start": 217.02,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 220.98,
+     "role": null,
+     "text": "Sample line 34.",
+     "start": 219.34,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 222.4,
+     "role": null,
+     "text": "Sample line 35.",
+     "start": 221.74,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 223.88,
+     "role": null,
+     "text": "Sample line 36.",
+     "start": 223.54,
+     "speaker": "Customer",
+     "textTranslated": ""
+    }
+   ],
+   "translatedTo": null,
+   "speechSeconds": null,
+   "durationSeconds": 225.072,
+   "processingSeconds": 63.8,
+   "fullTextTranslated": ""
+  },
+  "event": "summarized",
+  "taskId": "task00000001"
+ },
+ "analyzed": {
+  "data": {
+   "jobId": "task00000001",
+   "roles": {
+    "agent": "Agent",
+    "customer": "Customer"
+   },
+   "stage": "Done",
+   "status": "done",
+   "summary": {
+    "roles": {
+     "agent": "Agent",
+     "customer": "Customer"
+    },
+    "outcome": "<outcome>",
+    "summary": "<summary>",
+    "agentTone": "<agentTone>",
+    "keyPoints": [
+     "<keyPoints>",
+     "<keyPoints>",
+     "<keyPoints>"
+    ],
+    "actionItems": [
+     "<actionItems>"
+    ],
+    "customerSentiment": {
+     "trend": "Deteriorating",
+     "overall": "Negative",
+     "frustrationPoints": [
+      "<frustrationPoints>",
+      "<frustrationPoints>"
+     ]
+    }
+   },
+   "filename": "sample.wav",
+   "fullText": "Sample line 1. Sample line 2. Sample line 3. Sample line 4. Sample line 5. Sample line 6. Sample line 7. Sample line 8. Sample line 9. Sample line 10. Sample line 11. Sample line 12. Sample line 13. Sample line 14. Sample line 15. Sample line 16. Sample line 17. Sample line 18. Sample line 19. Sample line 20. Sample line 21.",
+   "language": "en",
+   "noSpeech": false,
+   "speakers": {
+    "Agent": {
+     "talkSeconds": 169.4,
+     "talkSharePct": 84.7
+    },
+    "Customer": {
+     "talkSeconds": 30.7,
+     "talkSharePct": 15.3
+    }
+   },
+   "analytics": {
+    "rawScore": 45,
+    "scorecard": [
+     {
+      "met": 0,
+      "score": 2,
+      "verdict": "Partially Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 1,
+      "verdict": "Not Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 2,
+      "verdict": "Partially Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 0,
+      "verdict": "N/A",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": false,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 1,
+      "score": 5,
+      "verdict": "Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 0,
+      "verdict": "N/A",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": false,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 1,
+      "score": 4,
+      "verdict": "Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 3,
+      "verdict": "Partially Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 2,
+      "verdict": "Not Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 2,
+      "verdict": "Partially Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 1,
+      "verdict": "Not Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 1,
+      "verdict": "Partially Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 1,
+      "verdict": "Partially Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 2,
+      "verdict": "Partially Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 1,
+      "score": 3,
+      "verdict": "Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     }
+    ],
+    "overallScore": 45,
+    "complianceFail": true,
+    "scorecardVersion": 1,
+    "checkpointsScored": 13
+   },
+   "audioPath": "/app/data/recordings/sample.wav",
+   "speakerWise": [
+    {
+     "end": 22.87,
+     "role": "customer",
+     "text": "Sample line 1.",
+     "start": 22.35,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 24.81,
+     "role": "agent",
+     "text": "Sample line 2.",
+     "start": 23.09,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 26.99,
+     "role": "customer",
+     "text": "Sample line 3.",
+     "start": 26.25,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 39.0,
+     "role": "agent",
+     "text": "Sample line 4.",
+     "start": 27.67,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 40.86,
+     "role": "customer",
+     "text": "Sample line 5.",
+     "start": 40.4,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 58.72,
+     "role": "agent",
+     "text": "Sample line 6.",
+     "start": 41.56,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 63.9,
+     "role": "customer",
+     "text": "Sample line 7.",
+     "start": 61.52,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 67.86,
+     "role": "agent",
+     "text": "Sample line 8.",
+     "start": 63.9,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 69.4,
+     "role": "customer",
+     "text": "Sample line 9.",
+     "start": 67.92,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 72.42,
+     "role": "agent",
+     "text": "Sample line 10.",
+     "start": 69.54,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 73.92,
+     "role": "customer",
+     "text": "Sample line 11.",
+     "start": 72.42,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 81.44,
+     "role": "agent",
+     "text": "Sample line 12.",
+     "start": 74.76,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 83.54,
+     "role": "customer",
+     "text": "Sample line 13.",
+     "start": 82.38,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 117.06,
+     "role": "agent",
+     "text": "Sample line 14.",
+     "start": 84.12,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 122.92,
+     "role": "customer",
+     "text": "Sample line 15.",
+     "start": 120.84,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 235.16,
+     "role": "agent",
+     "text": "Sample line 16.",
+     "start": 123.88,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 239.02,
+     "role": "customer",
+     "text": "Sample line 17.",
+     "start": 235.98,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 244.62,
+     "role": "agent",
+     "text": "Sample line 18.",
+     "start": 239.02,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 246.62,
+     "role": "customer",
+     "text": "Sample line 19.",
+     "start": 245.64,
+     "speaker": "Customer",
+     "textTranslated": ""
+    },
+    {
+     "end": 258.24,
+     "role": "agent",
+     "text": "Sample line 20.",
+     "start": 247.12,
+     "speaker": "Agent",
+     "textTranslated": ""
+    },
+    {
+     "end": 260.4,
+     "role": "customer",
+     "text": "Sample line 21.",
+     "start": 258.5,
+     "speaker": "Customer",
+     "textTranslated": ""
+    }
+   ],
+   "translatedTo": null,
+   "speechSeconds": null,
+   "durationSeconds": 264.6,
+   "processingSeconds": 11.5,
+   "fullTextTranslated": ""
+  },
+  "event": "analyzed",
+  "taskId": "task00000001"
+ },
+ "analyzed_only_agent": {
+  "data": {
+   "jobId": "task00000001",
+   "roles": {
+    "agent": "Agent"
+   },
+   "stage": "Done",
+   "status": "done",
+   "summary": {},
+   "filename": "sample.wav",
+   "fullText": "Sample line 1.",
+   "language": "is",
+   "noSpeech": false,
+   "speakers": {
+    "Agent": {
+     "talkSeconds": 14.8,
+     "talkSharePct": 53.5
+    },
+    "Speaker 1": {
+     "talkSeconds": 12.9,
+     "talkSharePct": 46.5
+    }
+   },
+   "analytics": {
+    "rawScore": 20,
+    "scorecard": [
+     {
+      "met": 0,
+      "score": 0,
+      "verdict": "N/A",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": false,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 1,
+      "verdict": "Not Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 0,
+      "verdict": "Not Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 1,
+      "verdict": "Not Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 0,
+      "verdict": "N/A",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": false,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 0,
+      "verdict": "N/A",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": false,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 0,
+      "verdict": "N/A",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": false,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 0,
+      "verdict": "N/A",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": false,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 0,
+      "verdict": "N/A",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": false,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 0,
+      "verdict": "N/A",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": false,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 1,
+      "verdict": "Not Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 0,
+      "verdict": "Not Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 0,
+      "verdict": "Not Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 0,
+      "verdict": "Not Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 0,
+      "verdict": "Not Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 0,
+      "verdict": "Not Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     },
+     {
+      "met": 0,
+      "score": 0,
+      "verdict": "Not Met",
+      "category": "<category>",
+      "evidence": "<evidence>",
+      "applicable": true,
+      "categoryId": "<categoryId>",
+      "checkpoint": "<checkpoint>",
+      "suggestion": "<suggestion>",
+      "checkpointId": "<checkpointId>"
+     }
+    ],
+    "overallScore": 20,
+    "complianceFail": true,
+    "scorecardVersion": 1,
+    "checkpointsScored": 3
+   },
+   "audioPath": "/app/data/recordings/sample.wav",
+   "speakerWise": [
+    {
+     "end": 27.29,
+     "role": "agent",
+     "text": "Sample line 1.",
+     "start": 6.03,
+     "speaker": "Agent",
+     "textTranslated": "Sample line 1."
+    }
+   ],
+   "translatedTo": "English",
+   "speechSeconds": null,
+   "durationSeconds": 45.936,
+   "processingSeconds": 5.7,
+   "fullTextTranslated": "Sample line 1."
+  },
+  "event": "analyzed",
+  "taskId": "task00000001"
+ },
+ "only_agent_resolved_other_is_Speaker_N": {
+  "data": {
+   "jobId": "task00000001",
+   "roles": {
+    "agent": "Agent"
+   },
+   "stage": "Done",
+   "status": "done",
+   "summary": {},
+   "filename": "sample.wav",
+   "fullText": "Sample line 1.",
+   "language": "en",
+   "noSpeech": false,
+   "speakers": {
+    "Agent": {
+     "talkSeconds": 27.8,
+     "talkSharePct": 62.8
+    },
+    "Speaker 1": {
+     "talkSeconds": 16.5,
+     "talkSharePct": 37.2
+    }
+   },
+   "analytics": {},
+   "audioPath": "/app/data/recordings/sample.wav",
+   "speakerWise": [
+    {
+     "end": 49.4,
+     "role": "agent",
+     "text": "Sample line 1.",
+     "start": 45.55,
+     "speaker": "Agent",
+     "textTranslated": ""
+    }
+   ],
+   "translatedTo": null,
+   "speechSeconds": null,
+   "durationSeconds": 78.408,
+   "processingSeconds": 4.4,
+   "fullTextTranslated": ""
+  },
+  "event": "transcribed",
+  "taskId": "task00000001"
+ }
+}
