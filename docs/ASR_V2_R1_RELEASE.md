@@ -1,6 +1,24 @@
 # ASR V2 quality R1/R1a — Box handover
 
-**Branch:** `fix/asr-v2-quality-r1`  **Base:** `3f925a0` (frozen quality baseline).
+> ## Release candidate (corrected baseline, R1b)
+> **Release branch:** `release/asr-v2-quality-r1` — base **`9f69209`** (dashboard `ddacbf7` + ASR
+> `5df5110`), merged with the ASR quality candidate `cadaf04`. This is the commit for validation; the
+> earlier `fix/asr-v2-quality-r1` lineage lacked the 15 production dashboard/admin/security commits.
+> **Ancestry verified** — all of `25760d2` (speaker-label compat), `17ef966` (validated dashboard),
+> `ddacbf7`, `5df5110`, `cadaf04`, `9f69209` are ancestors of HEAD.
+> **Preserved (verified):** login rate-limit + trusted-proxy (`admin_ratelimit`), CSRF guard
+> (`admin_api._csrf_guard` + `jsq` in admin.html), secure cookies (`ADMIN_COOKIE_*`, SameSite=strict),
+> dashboard corrections (tz filters, V2 capacity, XSS `jsq`), speaker-label compat (`public.py`), durable
+> acquisition + queue (`ingest_status`/`next_attempt_at`), webhook behaviour (`webhook_events`).
+> **R1b ringing** replaces the R1a pitch-spread test with Box's validated MEDIAN SPECTRAL PURITY
+> (360–500 Hz / f>100, anchor ≥0.98, near ≥0.95 within 60 Hz/3 s). Flags still all default OFF.
+> Full CPU **72 + candidate_arms green**, contract **14/14**, admin.html `node --check` OK.
+> **P1 (voice evidence for R3)** and **P2 (Malayalam, kept disabled — possible negation reversals)** are
+> tracked separately; do not block ringing+baseline validation on them.
+
+---
+
+**Original candidate branch:** `fix/asr-v2-quality-r1`  **Base:** `3f925a0` (quality baseline).
 **Status:** implemented + CPU-tested; **NOT deployed, NOT merged to main.** Every item behind its own
 switch, **default OFF**. No public API / Rhymecall / webhook / acquisition / queue / schema change; no
 Gemini; role resolution unchanged; relaxed-language routing NOT enabled.
