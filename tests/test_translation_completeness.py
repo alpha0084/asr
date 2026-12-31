@@ -73,7 +73,7 @@ def test_translate_turns_timeout_is_transient():
         pass
     with mock.patch("backend.engines.translation.router.translate_items", side_effect=ReadTimeout("frozen")):
         info = runner_v2._translate_turns(turns)
-    assert info == {"required": 1, "translated": 0, "transient": True}, info
+    assert info == {"required": 1, "translated": 0, "transient": True, "ml_appam_fix_turns": []}, info
     assert turns[0]["text"] == "x", "native text preserved on failure"
 
 
@@ -84,7 +84,7 @@ def test_translate_turns_partial_is_not_transient():
     with mock.patch("backend.engines.translation.router.translate_items", return_value=out):
         info = runner_v2._translate_turns(turns)
     # one ML turn translated, one not → server IS producing output → content partial, not transient
-    assert info == {"required": 2, "translated": 1, "transient": False}, info
+    assert info == {"required": 2, "translated": 1, "transient": False, "ml_appam_fix_turns": []}, info
 
 
 def test_translate_turns_mixed_language_server_outage_is_transient():

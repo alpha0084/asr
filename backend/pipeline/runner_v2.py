@@ -187,7 +187,7 @@ def _engine_language(seg_lang):
     return seg_lang
 
 
-def _transcribe_chunk(chunk_audio, seg_lang, duration_s, alt_langs=None):
+def _transcribe_chunk(chunk_audio, seg_lang, duration_s, alt_langs=None, force_language=True):
     """Walk the router's candidates in policy order, trying each ELIGIBLE engine until the
     quality validator accepts a result or the attempt budget (V2_MAX_ASR_ATTEMPTS, default 2)
     is spent. Returns (ASRResult-or-None, chosen_engine, attempts).
@@ -213,7 +213,10 @@ def _transcribe_chunk(chunk_audio, seg_lang, duration_s, alt_langs=None):
     # Never hand "unknown" to an engine as a language — Whisper would treat it as an invalid forced
     # language. Use None (automatic detection). Confident codes (incl. Indic) pass through unchanged,
     # so route()'s Indic Core routing for ml/hi/ta/... is preserved.
-    lang_param = _engine_language(seg_lang)
+    # Q3: force_language=False (set by the runner when the chunk LID was a low-confidence/context
+    # fallback and V2_CORE_RELAX_FORCED_LANG is on) routes by seg_lang but lets the engine self-decode
+    # (language=None) instead of forcing a possibly-wrong single code — the playground's behaviour.
+    lang_param = _engine_language(seg_lang) if force_language else None
     attempts = []
     best = None
     used = 0                                     # real inference attempts (bounded)
@@ -487,20 +490,32 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     # P0-B: VAD speech intervals (computed once; also reused by playground chunking + ringback).
     _speech_iv = vad.speech_intervals(waveform, sr) if (config.V2_RINGBACK_SUPPRESS
                      or config.candidate_config()["chunk_mode"] == "playground") else None
+    _confirmed_rings = []                            # R1.5: padding must not re-enter these
+    ring_diag = None                                 # R1.6: ring diagnostics for the internal result
     if config.V2_RINGBACK_SUPPRESS:
         from . import toneguard
-        chunk_segments, _ring_removed = toneguard.suppress_ringback(chunk_segments, waveform, sr, _speech_iv)
-        if _ring_removed > 0:
-            warnings_v2.append(f"ringback_suppressed_s:{_ring_removed}")
+        chunk_segments, _ring_info = toneguard.suppress_ringback(
+            chunk_segments, waveform, sr, _speech_iv, confirm_tone=config.V2_RINGBACK_CONFIRM_TONE)
+        _confirmed_rings = _ring_info.get("confirmed_rings", [])
+        if _ring_info.get("removed_seconds", 0) > 0:
+            warnings_v2.append(f"ringback_suppressed_s:{_ring_info['removed_seconds']}")
+        if _ring_info.get("unconfirmed_spans"):      # R1.6: kept-not-cut spans + dropped tiny residuals
+            warnings_v2.append(f"ringback_unconfirmed_spans:{len(_ring_info['unconfirmed_spans'])}")
+        if _ring_info.get("dropped_pieces"):
+            warnings_v2.append(f"ringback_dropped_fragments:{len(_ring_info['dropped_pieces'])}")
+        ring_diag = _ring_info                        # surfaced in the internal result below
     _segments_modified = _use_exclusive or config.V2_RINGBACK_SUPPRESS
     if config.candidate_config()["chunk_mode"] == "playground":
         from .speaker_chunker import chunk_speakers_playground
         # P0-A applies to the PRODUCTION path too (candidate E uses playground): strict boundaries when
         # the exclusive partition drives chunking, so padding can't reintroduce the residual overlap.
+        # R1.5: forbidden=confirmed rings so chunk padding never extends a piece back into a ring.
         chunks = chunk_speakers_playground(chunk_segments, duration, speech_segments=_speech_iv,
-                                           waveform=waveform, sr=sr, strict_boundaries=_use_exclusive)
+                                           waveform=waveform, sr=sr, strict_boundaries=_use_exclusive,
+                                           forbidden=_confirmed_rings)
     else:
         chunks = chunk_speakers(chunk_segments, duration, strict_boundaries=_use_exclusive,
+                                forbidden=_confirmed_rings,
                                 pause_aware=config.V2_PAUSE_AWARE_SPLIT, waveform=waveform, sr=sr)
     # P0-A invariant: chunk construction must cover every diarized interval it was given — flag any
     # unexplained speech loss between the (exclusive) diarization and the submitted chunks.
@@ -518,6 +533,7 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     from ..engines.asr.router import route as _route
     _lid_backend = config.candidate_config()["lid_backend"]
     seg_langs = []
+    force_langs = []                                 # Q3: per-chunk — force the LID code into the engine?
     lang_decisions = []                              # internal per-chunk routing diagnostics (admin-only)
     for ch in chunks:
         src, reason, conf = "lid", "chunk_lid", None
@@ -540,13 +556,17 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
             sl = (profile.primary if (profile and profile.primary != UNKNOWN) else UNKNOWN)
             src, reason = "context", "no_detector"
         seg_langs.append(sl)
+        # Q3: relax the forced language (let the engine self-decode) when the switch is on AND this was a
+        # low-confidence/context fallback — never for a confident chunk LID or an explicit override.
+        _relax = config.V2_CORE_RELAX_FORCED_LANG and reason not in ("chunk_lid", "explicit_override")
+        force_langs.append(not _relax)
         try:
             _eng = (_route(sl) or [None])[0]
         except Exception:
             _eng = None
         lang_decisions.append({"chunk": getattr(ch, "chunk_id", None), "code": sl,
                                "detection_source": src, "confidence": conf, "routing_reason": reason,
-                               "engine": _eng, "lid_backend": _lid_backend,
+                               "engine": _eng, "lid_backend": _lid_backend, "forced_language": not _relax,
                                "duration_s": round((ch.end - ch.start), 2)})
     # bounded Indic-Core batching (default size 1 = no batching → identical sequential behavior)
     batch_cache = {}
@@ -589,7 +609,8 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
             attempts = [{"engine": "indic_core", "status": "ok", "batched": True}]
         else:
             res, engine, attempts = _transcribe_chunk(
-                chunk_audio, seg_lang, ch.end - ch.start, alt_langs=alt_langs)
+                chunk_audio, seg_lang, ch.end - ch.start, alt_langs=alt_langs,
+                force_language=force_langs[i])
         model_attempts.append({"chunk": ch.chunk_id, "attempts": attempts})
         text = res.native_text if res else ""
         warns = list(res.warnings if res else []) + (["all_engines_failed"] if res is None else [])
@@ -641,7 +662,8 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     try:
         _tr_est, _fallback_admit = _translate_admission(gpu_slot)
         with gpu_slot(est_vram_mb=_tr_est, label="translate"):
-            tr_info = _translate_turns(turns, fallback_admit=_fallback_admit) or tr_info
+            tr_info = _translate_turns(turns, fallback_admit=_fallback_admit,
+                                       default_lang=getattr(profile, "primary", None)) or tr_info
     except GpuAdmissionError as e:
         log.warning("V2 translation GPU admission REJECTED: %s", e, exc_info=True)   # full exception
         warnings_v2.append("translation_skipped:gpu_admission")
@@ -667,6 +689,22 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     if not translation_status["complete"]:
         warnings_v2.append("translation_incomplete")
 
+    # R3: duplicate-speech reconciliation (flag-gated, NOT releasable). Runs BEFORE role resolution +
+    # talk-stats so a removal is reflected consistently in transcript, timestamps, stats and roles. The
+    # INDEPENDENT voice evidence (diarization embeddings) is a box/GPU capability not available here → the
+    # voice margin is None → nothing is dropped, and the blocker is reported.
+    dedupe_diag = None
+    if config.V2_DEDUPE_OVERLAP_TURNS:
+        from ..engines.speaker.dedupe import reconcile_duplicates
+        _excl = getattr(diar, "exclusive_segments", None)
+        _kept, _dropped = reconcile_duplicates(turns, exclusive_segments=_excl, voice_favor_own=None)
+        dedupe_diag = {"candidates_considered": len(turns), "dropped": _dropped,
+                       "voice_evidence": "unavailable_blocker"}
+        warnings_v2.append(f"dedupe_dropped:{len(_dropped)}")
+        if not _dropped:
+            warnings_v2.append("dedupe_voice_evidence_unavailable")   # R3 blocker: nothing droppable yet
+        turns = _kept                                   # consistent downstream (roles + stats below)
+
     stage("Assembling")
     from ..engines.speaker.role_resolver import resolve_roles
     if attribution_available:
@@ -689,7 +727,12 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
 
     # P0-A/P0-B: talk-time must share the chunks' basis — use the segments that actually drove chunking
     # (exclusive partition and/or ringback-suppressed) so seconds aren't double-counted or inflated by ring.
-    _talk_src = chunk_segments if _segments_modified else diar.segments
+    # R3: when dedupe removed turns, derive talk-time from the KEPT turns so the removal is reflected
+    # consistently in speaker stats (otherwise segment-basis stats would still count the dropped span).
+    if dedupe_diag and dedupe_diag.get("dropped"):
+        _talk_src = turns
+    else:
+        _talk_src = chunk_segments if _segments_modified else diar.segments
     stats = assemble.talk_stats(
         [{"start": s["start"], "end": s["end"], "speaker": s["speaker"]} for s in _talk_src],
         duration)
@@ -726,6 +769,8 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         "full_text": full_text, "full_text_translated": full_text_tr,
         "full_text_native": full_text_native,   # internal: native join (admin/diagnostics); public.py ignores it
         "language_decisions": lang_decisions,    # internal: per-chunk LID code/source/confidence/routing reason
+        "ringback_diagnostics": ring_diag,       # internal (R1.6): confirmed rings / unconfirmed / dropped
+        "dedupe_diagnostics": dedupe_diag,        # internal (R3): dropped duplicates + rejection reasons
         "v2_config": config.candidate_config(),  # internal: effective chunk/lid/translator arm for this run
         "summary": {}, "analytics": {},
         "elapsed_seconds": round(time.time() - t0, 1),
@@ -794,23 +839,96 @@ def _reject_reason(w: str) -> str:
     return parts[-1] if len(parts) > 1 else "unresolved"
 
 
-def _translate_turns(turns, fallback_admit=None) -> dict:
+# Unicode-block → internal language code. The native transcript's SCRIPT is deterministic evidence of
+# the source language (Core writes Indic text in its own script, English in Latin) — no model needed.
+_SCRIPT_BLOCKS = [
+    ("ml", 0x0D00, 0x0D7F), ("ta", 0x0B80, 0x0BFF), ("te", 0x0C00, 0x0C7F),
+    ("kn", 0x0C80, 0x0CFF), ("bn", 0x0980, 0x09FF), ("gu", 0x0A80, 0x0AFF),
+    ("pa", 0x0A00, 0x0A7F), ("or", 0x0B00, 0x0B7F),
+    ("hi", 0x0900, 0x097F),   # Devanagari → Hindi for these calls (mr/ne/sa share the block)
+]
+
+
+def _script_lang(text: str):
+    """Dominant-script language of `text`, or None if inconclusive. An Indic script wins when it holds
+    the most letters; otherwise Latin-dominant text → 'en'. Pure + deterministic (no GPU/model).
+    Caveat: romanised Indic (Latin letters, Indic language) would read as 'en' — Core emits native
+    script, so that's rare here; flagged for Box validation."""
+    if not text:
+        return None
+    counts = {}
+    latin = 0
+    for ch in text:
+        if not ch.isalpha():
+            continue
+        o = ord(ch)
+        if o < 0x250:                      # Basic Latin + Latin-1/extended
+            latin += 1
+            continue
+        for code, lo, hi in _SCRIPT_BLOCKS:
+            if lo <= o <= hi:
+                counts[code] = counts.get(code, 0) + 1
+                break
+    if counts:
+        top = max(counts, key=counts.get)
+        if counts[top] >= latin:           # an Indic script is at least as present as Latin → it wins
+            return top
+    return "en" if latin else None
+
+
+def _translate_turns(turns, fallback_admit=None, default_lang=None) -> dict:
     """Attach text_translated via the translation router. English passes through; the non-English engine is
     config-selected (Arm E = IndicTrans2 with Qwen recovery). Failures leave text_translated empty with a
     turn warning. Returns {required, translated, transient}; native text is ALWAYS preserved.
 
     fallback_admit (F4): an optional GPU-admission context-manager FACTORY the router wraps around the Qwen
-    recovery call so the fallback is admitted under QWEN's estimate (not IndicTrans2's), reentrantly."""
+    recovery call so the fallback is admitted under QWEN's estimate (not IndicTrans2's), reentrantly.
+    default_lang: the recording's dominant language — the source-language fallback when a turn's own LID is
+    unknown. Previously hardcoded 'ml', which translated English/Hindi turns AS Malayalam source and
+    corrupted their meaning; now we use the turn's code, then the recording primary, then 'ml' only as a
+    last resort when nothing is known."""
     from ..engines.translation.base import TranslationItem
     from ..engines.translation.router import translate_items
+    from ..engines.language.base import UNKNOWN
+
+    def _src_lang(t):
+        # Priority: confident per-turn LID → the native transcript's SCRIPT (deterministic, no model) →
+        # recording-dominant language → 'ml' last resort. Recording-dominant is NOT assumed correct for an
+        # unknown turn (Box's correction); the native script the engine actually produced is stronger
+        # evidence. Script-detected English also means the router passes it through (no needless en→en).
+        code = (t.get("language") or "").strip().lower()
+        if code and code != UNKNOWN:
+            return code
+        scr = _script_lang(t.get("text", ""))
+        if scr:
+            return scr
+        d = (default_lang or "").strip().lower()
+        if d and d != UNKNOWN:
+            return d
+        return "ml"
+
+    # R2: Malayalam "appam/then" translator-input correction (flag-gated). Changes ONLY the item text
+    # handed to the translator — never the stored native text. Applies to both the primary translator and
+    # the fallback because translate_items receives the corrected item text.
+    _appam_fix = config.V2_ML_APPAM_FIX
+    appam_turns = []
+    if _appam_fix:
+        from ..engines.translation.ml_corrections import correct_translator_text
     items, idx = [], []
     for i, t in enumerate(turns):
-        if t["text"].strip():
-            items.append(TranslationItem(i=len(items), text=t["text"],
-                                         src_lang=(t.get("language") or "ml"), speaker=t["speaker"]))
-            idx.append(i)
+        if not t["text"].strip():
+            continue
+        src = _src_lang(t)
+        tx = t["text"]
+        if _appam_fix and src == "ml":
+            nb = [turns[i - 1]["text"] if i > 0 else "", turns[i + 1]["text"] if i + 1 < len(turns) else ""]
+            tx, applied = correct_translator_text(t["text"], nb)
+            if applied:
+                appam_turns.append(i)
+        items.append(TranslationItem(i=len(items), text=tx, src_lang=src, speaker=t["speaker"]))
+        idx.append(i)
     if not items:
-        return {"required": 0, "translated": 0, "transient": False}
+        return {"required": 0, "translated": 0, "transient": False, "ml_appam_fix_turns": appam_turns}
     required = len(items)
     # config selects the non-English translator (default Qwen); English stays passthrough either way.
     _tr = config.candidate_config()["translator"]
@@ -822,7 +940,8 @@ def _translate_turns(turns, fallback_admit=None) -> dict:
         # the whole call raised (server unreachable before any per-window handling) — transient by type.
         for ti in idx:
             turns[ti]["quality_warnings"].append(f"translation_failed:{type(e).__name__}")
-        return {"required": required, "translated": 0, "transient": type(e).__name__ in _TRANSIENT_TR_ERRORS}
+        return {"required": required, "translated": 0, "transient": type(e).__name__ in _TRANSIENT_TR_ERRORS,
+                "ml_appam_fix_turns": appam_turns}
     translated = 0
     transient = False                                     # P0.14 gap 1: decide from timeout/connection evidence
     reasons: dict = {}                                    # reject-reason tally (no transcript text) for logs
@@ -855,7 +974,8 @@ def _translate_turns(turns, fallback_admit=None) -> dict:
     # F3: log engine mix + reject reasons/counts — NEVER any transcript text.
     log.info("V2 translation: required=%d translated=%d engines=%s rejects=%s", required, translated,
              engines, reasons)
-    return {"required": required, "translated": translated, "transient": transient}
+    return {"required": required, "translated": translated, "transient": transient,
+            "ml_appam_fix_turns": appam_turns}
 
 
 def _no_speech_result(audio_path, duration, speech_sec, t0) -> dict:

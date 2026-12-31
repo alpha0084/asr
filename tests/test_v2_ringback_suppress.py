@@ -55,7 +55,8 @@ def test_detects_ring_tone_not_noise():
 def test_ring_only_segment_removed():
     wav = np.concatenate([_tone(425, 3.0), _noise(3.0)])
     segs = [{"speaker": "A", "start": 0.0, "end": 3.0}]      # a pure-ring 'turn'
-    out, removed = toneguard.suppress_ringback(segs, wav, SR, speech_intervals=[])
+    out, _i = toneguard.suppress_ringback(segs, wav, SR, speech_intervals=[])
+    removed = _i["removed_seconds"]
     ck(removed > 1.0, f"most of the ring turn removed: {removed}")
     ck(not out or all(e - s < 1.0 for seg in out for s, e in [(seg['start'], seg['end'])]),
        f"ring-only turn effectively dropped: {out}")
@@ -65,7 +66,8 @@ def test_speech_segment_preserved_even_if_flagged():
     # tone present 0-2, speech 2-5; VAD reports speech 2-5 → that span must survive untouched
     wav = np.concatenate([_tone(425, 2.0), _noise(3.0)])
     segs = [{"speaker": "A", "start": 0.0, "end": 5.0}]
-    out, removed = toneguard.suppress_ringback(segs, wav, SR, speech_intervals=[(2.0, 5.0)])
+    out, _i = toneguard.suppress_ringback(segs, wav, SR, speech_intervals=[(2.0, 5.0)])
+    removed = _i["removed_seconds"]
     ck(out, "the speech portion must be preserved")
     kept_end = max(e for seg in out for e in [seg["end"]])
     ck(abs(kept_end - 5.0) < 0.05, f"original end timestamp preserved: {kept_end}")
@@ -78,20 +80,23 @@ def test_tone_overlapping_speech_is_kept():
     # a short greeting during the tone: VAD speech overlaps the tone → not 'confirmed ring' → kept
     wav = _tone(425, 2.0)
     segs = [{"speaker": "A", "start": 0.0, "end": 2.0}]
-    out, removed = toneguard.suppress_ringback(segs, wav, SR, speech_intervals=[(0.5, 1.5)])
+    out, _i = toneguard.suppress_ringback(segs, wav, SR, speech_intervals=[(0.5, 1.5)])
+    removed = _i["removed_seconds"]
     ck(removed == 0.0 and out, "tonal span overlapping VAD speech is never trimmed")
 
 
 def test_fail_open_on_bad_input():
     segs = [{"speaker": "A", "start": 0.0, "end": 2.0}]
-    out, removed = toneguard.suppress_ringback(segs, None, SR, speech_intervals=None)
+    out, _i = toneguard.suppress_ringback(segs, None, SR, speech_intervals=None)
+    removed = _i["removed_seconds"]
     ck(out == segs and removed == 0.0, "bad input → segments unchanged (never drop real audio on error)")
 
 
 def test_unanswered_all_ring_dropped():
     wav = _tone(440, 6.0)                                    # 6s of ringing, nobody answered
     segs = [{"speaker": "A", "start": 0.0, "end": 6.0}]
-    out, removed = toneguard.suppress_ringback(segs, wav, SR, speech_intervals=[])
+    out, _i = toneguard.suppress_ringback(segs, wav, SR, speech_intervals=[])
+    removed = _i["removed_seconds"]
     ck(removed > 4.0, f"unanswered ring largely removed: {removed}")
 
 

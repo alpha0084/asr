@@ -224,9 +224,51 @@ V2_TONE_FLATNESS_MAX = float(os.getenv("V2_TONE_FLATNESS_MAX", "0.25"))        #
 # to this long WHEN the gap carries no VAD speech, so a ring region is removed as ONE block instead of
 # leaving the inter-ring silences as separate segments (which fragments into extra hallucinated turns).
 V2_RING_MAX_BRIDGE_S = float(os.getenv("V2_RING_MAX_BRIDGE_S", "6.0"))
+# R1 (Box): confirm a tone span is a real ring BEFORE cutting — the prior logic cut any 0.2s narrowband
+# no-speech span (12/704 spans in 143 calls were voice/background). Default OFF ⇒ suppress_ringback keeps
+# its prior behaviour. Thresholds are CONFIGURABLE and NOT universally validated.
+V2_RINGBACK_CONFIRM_TONE = _flag("V2_RINGBACK_CONFIRM_TONE")
+V2_RING_MIN_CONFIRM_S = float(os.getenv("V2_RING_MIN_CONFIRM_S", "0.30"))    # necessary, NOT sufficient
+V2_RING_NEAR_S = float(os.getenv("V2_RING_NEAR_S", "3.0"))                   # or within this of a long one
+V2_RING_PITCH_TOL_HZ = float(os.getenv("V2_RING_PITCH_TOL_HZ", "60"))        # at a similar pitch
+# R1b (Box's VALIDATED algorithm): confirm a ring by MEDIAN spectral PURITY measured on the span itself
+# (energy share in 360-500 Hz over energy >100 Hz, 50ms/10ms/1024-FFT), NOT by pitch spread — a pitch
+# spread test wrongly rejects dual-frequency (400+450) and warbling rings whose 32ms-frame pitch looks
+# unstable. anchor = length >= V2_RING_MIN_CONFIRM_S AND purity >= V2_RING_PURITY_MIN; also-confirmed =
+# purity >= V2_RING_NEAR_PURITY_MIN AND within V2_RING_NEAR_S / V2_RING_PITCH_TOL_HZ of an anchor.
+# NOT universally validated — speech mixed with LOUD ringing can still be lost (no complete-preservation).
+V2_RING_PURITY_MIN = float(os.getenv("V2_RING_PURITY_MIN", "0.98"))           # anchor purity
+V2_RING_NEAR_PURITY_MIN = float(os.getenv("V2_RING_NEAR_PURITY_MIN", "0.95")) # nearby-tone purity
+V2_RING_LEFTOVER_MAX_S = float(os.getenv("V2_RING_LEFTOVER_MAX_S", "0.10"))  # drop residual shorter than
+V2_RING_EDGE_TOL_S = float(os.getenv("V2_RING_EDGE_TOL_S", "0.02"))          # only if its edge is a cut edge
 # P0-C: don't route a short/uncertain turn to the English engine purely because the speaker's inherited
 # language is English on a non-English-primary call — fall back to auto language detection instead.
 V2_SHORT_TURN_LANG_GUARD = _flag("V2_SHORT_TURN_LANG_GUARD")
+# R2 (Box): Core writes spoken "then" (അപ്പം) as the word that also means the food appam; IndicTrans2
+# then reads it as food. Behind this flag (default off), change ONLY the translator INPUT for ml turns —
+# the exact standalone word → അപ്പോൾ ("then") — unless a food cue is present in this/adjacent turns.
+# Native transcript is never changed. Cue list is CONFIGURABLE and must be reviewed by a Malayalam
+# speaker (Box: 6/10 food cases protected — NOT production-ready).
+V2_ML_APPAM_FIX = _flag("V2_ML_APPAM_FIX")
+V2_ML_FOOD_CUES = os.getenv("V2_ML_FOOD_CUES", "").strip()   # comma-separated Malayalam cue words (reviewed)
+# R3 (Box, NOT releasable yet): overlapping speaker spans transcribed twice. Behind this flag (default
+# off), drop the SHORTER turn only if ALL hold: >= OVERLAP_MIN of it overlaps one LONGER other-speaker
+# turn; >= WORD_MIN of its words occur IN ORDER in that turn; the exclusive track gives >= EXCL_MIN of
+# its span to the other speaker; AND an INDEPENDENT voice comparison does NOT favour its own label by
+# more than VOICE_MAX_COS. Turns under MIN_DUR_S are not voice-tested → kept. Ownership uncertain /
+# evidence missing → keep both. Thresholds configurable, NOT validated.
+V2_DEDUPE_OVERLAP_TURNS = _flag("V2_DEDUPE_OVERLAP_TURNS")
+V2_DEDUPE_OVERLAP_MIN = float(os.getenv("V2_DEDUPE_OVERLAP_MIN", "0.5"))
+V2_DEDUPE_WORD_MIN = float(os.getenv("V2_DEDUPE_WORD_MIN", "0.5"))
+V2_DEDUPE_EXCL_MIN = float(os.getenv("V2_DEDUPE_EXCL_MIN", "0.5"))
+V2_DEDUPE_VOICE_MAX_COS = float(os.getenv("V2_DEDUPE_VOICE_MAX_COS", "0.10"))
+V2_DEDUPE_MIN_DUR_S = float(os.getenv("V2_DEDUPE_MIN_DUR_S", "0.5"))
+# Q3 (mixed-language): when the per-chunk LID is a LOW-CONFIDENCE/context fallback (not a confident
+# chunk detection), DON'T force that single code into the engine — pass language=None so IndicTranscribe
+# Core self-decodes (the playground's behaviour), while STILL routing to Core by the call's context
+# language. A confident chunk LID still forces the language. Targets Hindi+English / Malayalam+English
+# degradation caused by forcing a possibly-wrong single language. Default off ⇒ routing unchanged.
+V2_CORE_RELAX_FORCED_LANG = _flag("V2_CORE_RELAX_FORCED_LANG")
 # P0-D: pre-split over-long single-speaker runs at the QUIETEST instant (reuse the playground quiet-cut)
 # instead of a fixed boundary, so cuts avoid landing mid-word. Respects speaker boundaries + the ASR limit.
 V2_PAUSE_AWARE_SPLIT = _flag("V2_PAUSE_AWARE_SPLIT")

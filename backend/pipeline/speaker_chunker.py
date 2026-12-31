@@ -119,6 +119,18 @@ def coverage_loss(diar_segments, chunks) -> float:
     return round(lost, 2)
 
 
+def _clamp_forbidden(lo, hi, g_start, g_end, forbidden):
+    """R1.5: chunk PADDING must not extend a piece back into a confirmed-ring interval. Only trims the
+    pad on each side (a ring ending at/before the interval, or starting at/after it) — never the
+    diarized interval [g_start,g_end] itself (which is already ring-free after subtraction)."""
+    for fs, fe in forbidden or []:
+        if fe <= g_start and fe > lo:       # ring ends inside the LEADING pad
+            lo = fe
+        if fs >= g_end and fs < hi:         # ring starts inside the TRAILING pad
+            hi = fs
+    return lo, hi
+
+
 def _presplit(segs, pref_max):
     """Split any segment longer than pref_max into consecutive <=pref_max pieces."""
     out = []
@@ -197,7 +209,8 @@ def _clamp_to_speech(lo, hi, speech):
 
 def chunk_speakers_playground(diar_segments, duration, *, speech_segments=None, waveform=None, sr=None,
                               merge_gap=PLAYGROUND_MERGE_GAP_S, pad=PAD_S,
-                              hard_max=PLAYGROUND_MAX_S, strict_boundaries=False) -> list[Chunk]:
+                              hard_max=PLAYGROUND_MAX_S, strict_boundaries=False,
+                              forbidden=None) -> list[Chunk]:
     """Playground-inspired speaker-aware chunking. Same guarantees as chunk_speakers (speaker-pure, never
     merges across a different speaker, preserves timestamps + short utterances, flags overlap), but joins
     across larger pauses, cuts long speech at the quietest instant, limits chunks to detected speech, and
@@ -226,6 +239,7 @@ def chunk_speakers_playground(diar_segments, duration, *, speech_segments=None, 
         lo, hi = _clamp_padding(lo, hi, g_start, g_end, spk, raw, strict_boundaries)
         lo, hi = _clamp_to_speech(lo, hi, speech_segments)   # trim PADDING onto detected speech...
         lo, hi = _enforce_coverage(lo, hi, g_start, g_end, hard_max)  # ...but never the speaker interval
+        lo, hi = _clamp_forbidden(lo, hi, g_start, g_end, forbidden)  # R1.5: pad can't re-enter a ring
         has_ov = any(s["speaker"] != spk and _overlaps((g_start, g_end), (s["start"], s["end"]))
                      for s in raw)
         chunks.append(Chunk(chunk_id=f"chunk_{idx:03d}", speaker=spk,
@@ -292,7 +306,7 @@ def chunk_stage_report(diar_segments, duration, *, speech_segments=None, wavefor
 
 def chunk_speakers(diar_segments, duration, *, merge_gap=MERGE_GAP_S, pad=PAD_S,
                    pref_max=PREF_MAX_S, hard_max=MAX_S, strict_boundaries=False,
-                   pause_aware=False, waveform=None, sr=None) -> list[Chunk]:
+                   pause_aware=False, waveform=None, sr=None, forbidden=None) -> list[Chunk]:
     """diar_segments: [{start,end,speaker}] (pyannote). Returns chronological Chunks,
     each speaker-pure and <= pref_max long. Overlap vs other speakers is flagged.
 
@@ -328,6 +342,7 @@ def chunk_speakers(diar_segments, duration, *, merge_gap=MERGE_GAP_S, pad=PAD_S,
         hi = min(duration or g_end, g_end + pad)
         lo, hi = _clamp_padding(lo, hi, g_start, g_end, spk, raw, strict_boundaries)
         lo, hi = _enforce_coverage(lo, hi, g_start, g_end, hard_max)  # never trim the speaker interval
+        lo, hi = _clamp_forbidden(lo, hi, g_start, g_end, forbidden)  # R1.5: pad can't re-enter a ring
         has_ov = any(s["speaker"] != spk and _overlaps((g_start, g_end), (s["start"], s["end"]))
                      for s in raw)
         chunks.append(Chunk(chunk_id=f"chunk_{idx:03d}", speaker=spk,

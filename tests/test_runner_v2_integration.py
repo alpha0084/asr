@@ -64,11 +64,11 @@ def _patched(*, diar=None, diar_raises=False, lid_raises=False, seg_lang="ml",
             raise RuntimeError("speechbrain load failed")
         return object()
 
-    def _chunk(audio, lang, dur, alt_langs=None):
+    def _chunk(audio, lang, dur, alt_langs=None, force_language=True):
         return (chunk_fn or (lambda: (_res(" നമസ്കാരം"), "indic_core",
                 [{"engine": "indic_core", "status": "ok"}])))()
 
-    def _translate(turns, fallback_admit=None):   # F4: runner now passes a fallback admitter
+    def _translate(turns, fallback_admit=None, default_lang=None):   # runner passes fallback admitter + default src lang
         if translate_fn:
             translate_fn(turns)
         else:

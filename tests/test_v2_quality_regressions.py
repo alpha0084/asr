@@ -88,17 +88,17 @@ def test_ring_cadence_not_fragmented():
     # tone 0-1.5, silence 1.5-3.5, tone 3.5-5 (classic ring cadence), no speech
     wav = np.concatenate([_tone(425, 1.5), _silence(2.0), _tone(425, 1.5)])
     segs = [{"speaker": "A", "start": 0.0, "end": 5.0}]
-    out, removed = toneguard.suppress_ringback(segs, wav, SR, speech_intervals=[])
+    out, info = toneguard.suppress_ringback(segs, wav, SR, speech_intervals=[])
     # the whole 0-5 ring region is removed as one block → at most one tiny remnant, not many fragments
     ck(len(out) <= 1, f"ring cadence must NOT fragment into multiple kept segments: {out}")
-    ck(removed > 3.5, f"most of the ring region removed (bridged across silence): {removed}")
+    ck(info["removed_seconds"] > 3.5, f"most of the ring region removed (bridged): {info['removed_seconds']}")
 
 
 def test_ring_bridge_respects_speech_gap():
     # tone, then SPEECH in the gap, then tone → must NOT bridge across the speech (keep the speech)
     wav = np.concatenate([_tone(425, 1.5), _silence(2.0), _tone(425, 1.5)])
     segs = [{"speaker": "A", "start": 0.0, "end": 5.0}]
-    out, removed = toneguard.suppress_ringback(segs, wav, SR, speech_intervals=[(2.0, 3.0)])
+    out, info = toneguard.suppress_ringback(segs, wav, SR, speech_intervals=[(2.0, 3.0)])
     kept = [(s["start"], s["end"]) for s in out]
     ck(any(s <= 2.0 and e >= 3.0 for s, e in kept), f"speech between rings is preserved: {kept}")
 
