@@ -1,0 +1,64 @@
+# ASR V2 audio-quality candidate — Box handover
+
+**Branch:** `fix/asr-v2-audio-quality`  **Base:** frozen production `25760d2` (pipeline == `6140a24`).
+**Status:** implemented + CPU-tested on the Mac; **NOT deployed**. Deployment requires independent GPU
+quality validation (A0–A5 on identical audio) and explicit approval.
+
+Every correction is behind an **independent config switch, default OFF**, so the branch's default
+behaviour is byte-identical to `25760d2` (experiment A0). Enable per arm with env vars.
+
+## Commits (one per correction, independently testable)
+
+| Commit | Correction | Flag | Files |
+|---|---|---|---|
+| `e8588fb` | **P0-A** exclusive diarization + strict chunk attribution (no interval under 2 speakers; strict padding; talk-time consistent; overlap loss measured) | `V2_EXCLUSIVE_DIARIZATION` | diarize.py, engines/speaker/diarization.py, speaker_chunker.py, runner_v2.py, config.py |
+| `ec50d50` | **P0-B** ringback suppression (tone+VAD; drop confirmed ring only; preserve greeting/IVR/first-words; no fixed trim) | `V2_RINGBACK_SUPPRESS` | pipeline/toneguard.py (new), runner_v2.py |
+| `db129f3` | **P0-C** short-turn language guard (don't route short/uncertain turns to English by inherited speaker language on non-English calls; auto-detect instead) | `V2_SHORT_TURN_LANG_GUARD` | engines/language/language_profile.py |
+| `b3889c4` | **P0-D** pause-aware splitting (quiet-cut instead of fixed 25s; respects speaker boundaries + ASR limit) | `V2_PAUSE_AWARE_SPLIT` | speaker_chunker.py (param), runner_v2.py |
+
+Note: the **B2 padding-leak** correction is folded into P0-A (`strict_boundaries`, activated by
+`V2_EXCLUSIVE_DIARIZATION`) because padding leakage is only safely correctable alongside the exclusive
+partition — there is no separate padding flag. **B3 (role collapse) is NOT fixed** here; the Qwen role
+resolver is unchanged, to be re-evaluated after A1–A4 (per instruction).
+
+## Configuration matrix (env vars; all default off)
+
+| Arm | Env | Isolates |
+|---|---|---|
+| **A0** | *(none)* | baseline = `25760d2` |
+| **A1** | `V2_RINGBACK_SUPPRESS=1` | ringback hallucinations |
+| **A2** | `V2_EXCLUSIVE_DIARIZATION=1` | overlap duplication + padding leak (B1+B2) |
+| **A-C** | `V2_SHORT_TURN_LANG_GUARD=1` | short-turn English mis-routing |
+| **A4** | `V2_PAUSE_AWARE_SPLIT=1` | mid-word cuts |
+| **A5** | all four `=1` | combined, interactions |
+
+Tunable tone thresholds (P0-B): `V2_TONE_BAND_LOW_HZ` (380), `V2_TONE_BAND_HIGH_HZ` (480),
+`V2_TONE_BAND_ENERGY_MIN` (0.6), `V2_TONE_FLATNESS_MAX` (0.25). Prereq: the installed pyannote must
+expose an exclusive diarization output for A2 (community-1 does; if absent the runner logs and falls
+back to regular segments — A2 then behaves as A0 for chunking).
+
+New per-recording diagnostics (warnings, additive — no contract change): `ringback_suppressed_s:<n>`,
+`exclusive_diarization_overlap_reassigned_s:<n>`; per-chunk routing already carries `short_turn_autodetect`.
+
+## Test instructions
+
+CPU regression (any host; standalone scripts — pytest collection breaks on module-level `sys.exit`):
+```bash
+source .venv/bin/activate
+for f in tests/test_*.py; do [ "$f" = "tests/test_candidate_arms_e2e.py" ] && continue; \
+  python "$f" >/dev/null 2>&1 && echo "ok $f" || echo "FAIL $f"; done
+python tests/test_candidate_arms_e2e.py          # run separately
+```
+Expected: all green (54 files). New defect suites:
+`test_v2_exclusive_diarization.py` (6), `test_v2_ringback_suppress.py` (6),
+`test_v2_short_turn_lang.py` (6), `test_v2_pause_aware_split.py` (4). Rhymecall contract:
+`test_rhymecall_contract.py` (14/14). No public-API/webhook/Rhymecall/schema/model/acquisition change;
+no Gemini.
+
+GPU A/B validation (Box, isolated V2 container, after approval): run the **same recordings** through
+A0–A5 and compare per `docs/ASR_V2_QUALITY_EXPERIMENTS.md` metrics — speech preservation, duplication,
+speaker attribution, native WER/CER, English chrF/BLEU, role accuracy, throughput. A0 must reproduce
+current output (flags truly off). Do not promote a flag to default on a single metric.
+
+## Candidate commit for Box
+`b3889c4` (branch `fix/asr-v2-audio-quality`, head). Preserve `25760d2` and dashboard `17ef966`.
