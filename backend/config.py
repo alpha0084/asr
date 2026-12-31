@@ -219,6 +219,12 @@ V2_RING_MAX_BRIDGE_S = float(os.getenv("V2_RING_MAX_BRIDGE_S", "6.0"))
 # P0-C: don't route a short/uncertain turn to the English engine purely because the speaker's inherited
 # language is English on a non-English-primary call — fall back to auto language detection instead.
 V2_SHORT_TURN_LANG_GUARD = _flag("V2_SHORT_TURN_LANG_GUARD")
+# Q3 (mixed-language): when the per-chunk LID is a LOW-CONFIDENCE/context fallback (not a confident
+# chunk detection), DON'T force that single code into the engine — pass language=None so IndicTranscribe
+# Core self-decodes (the playground's behaviour), while STILL routing to Core by the call's context
+# language. A confident chunk LID still forces the language. Targets Hindi+English / Malayalam+English
+# degradation caused by forcing a possibly-wrong single language. Default off ⇒ routing unchanged.
+V2_CORE_RELAX_FORCED_LANG = _flag("V2_CORE_RELAX_FORCED_LANG")
 # P0-D: pre-split over-long single-speaker runs at the QUIETEST instant (reuse the playground quiet-cut)
 # instead of a fixed boundary, so cuts avoid landing mid-word. Respects speaker boundaries + the ASR limit.
 V2_PAUSE_AWARE_SPLIT = _flag("V2_PAUSE_AWARE_SPLIT")

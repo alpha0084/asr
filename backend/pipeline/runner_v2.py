@@ -187,7 +187,7 @@ def _engine_language(seg_lang):
     return seg_lang
 
 
-def _transcribe_chunk(chunk_audio, seg_lang, duration_s, alt_langs=None):
+def _transcribe_chunk(chunk_audio, seg_lang, duration_s, alt_langs=None, force_language=True):
     """Walk the router's candidates in policy order, trying each ELIGIBLE engine until the
     quality validator accepts a result or the attempt budget (V2_MAX_ASR_ATTEMPTS, default 2)
     is spent. Returns (ASRResult-or-None, chosen_engine, attempts).
@@ -213,7 +213,10 @@ def _transcribe_chunk(chunk_audio, seg_lang, duration_s, alt_langs=None):
     # Never hand "unknown" to an engine as a language — Whisper would treat it as an invalid forced
     # language. Use None (automatic detection). Confident codes (incl. Indic) pass through unchanged,
     # so route()'s Indic Core routing for ml/hi/ta/... is preserved.
-    lang_param = _engine_language(seg_lang)
+    # Q3: force_language=False (set by the runner when the chunk LID was a low-confidence/context
+    # fallback and V2_CORE_RELAX_FORCED_LANG is on) routes by seg_lang but lets the engine self-decode
+    # (language=None) instead of forcing a possibly-wrong single code — the playground's behaviour.
+    lang_param = _engine_language(seg_lang) if force_language else None
     attempts = []
     best = None
     used = 0                                     # real inference attempts (bounded)
@@ -518,6 +521,7 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     from ..engines.asr.router import route as _route
     _lid_backend = config.candidate_config()["lid_backend"]
     seg_langs = []
+    force_langs = []                                 # Q3: per-chunk — force the LID code into the engine?
     lang_decisions = []                              # internal per-chunk routing diagnostics (admin-only)
     for ch in chunks:
         src, reason, conf = "lid", "chunk_lid", None
@@ -540,13 +544,17 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
             sl = (profile.primary if (profile and profile.primary != UNKNOWN) else UNKNOWN)
             src, reason = "context", "no_detector"
         seg_langs.append(sl)
+        # Q3: relax the forced language (let the engine self-decode) when the switch is on AND this was a
+        # low-confidence/context fallback — never for a confident chunk LID or an explicit override.
+        _relax = config.V2_CORE_RELAX_FORCED_LANG and reason not in ("chunk_lid", "explicit_override")
+        force_langs.append(not _relax)
         try:
             _eng = (_route(sl) or [None])[0]
         except Exception:
             _eng = None
         lang_decisions.append({"chunk": getattr(ch, "chunk_id", None), "code": sl,
                                "detection_source": src, "confidence": conf, "routing_reason": reason,
-                               "engine": _eng, "lid_backend": _lid_backend,
+                               "engine": _eng, "lid_backend": _lid_backend, "forced_language": not _relax,
                                "duration_s": round((ch.end - ch.start), 2)})
     # bounded Indic-Core batching (default size 1 = no batching → identical sequential behavior)
     batch_cache = {}
@@ -589,7 +597,8 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
             attempts = [{"engine": "indic_core", "status": "ok", "batched": True}]
         else:
             res, engine, attempts = _transcribe_chunk(
-                chunk_audio, seg_lang, ch.end - ch.start, alt_langs=alt_langs)
+                chunk_audio, seg_lang, ch.end - ch.start, alt_langs=alt_langs,
+                force_language=force_langs[i])
         model_attempts.append({"chunk": ch.chunk_id, "attempts": attempts})
         text = res.native_text if res else ""
         warns = list(res.warnings if res else []) + (["all_engines_failed"] if res is None else [])

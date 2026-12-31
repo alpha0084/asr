@@ -60,7 +60,7 @@ def _patched(spy):
     prof = LanguageProfile(primary="ml", detected=["ml", "en"], is_multilingual=True,
                            speaker_languages={"S0": ["ml"], "S1": ["ml"], "S2": ["ml"]})
 
-    def _chunk(audio, lang, dur, alt_langs=None):
+    def _chunk(audio, lang, dur, alt_langs=None, force_language=True):
         spy.setdefault("asr_langs", []).append(lang)
         native = "hello world" if lang == "en" else "നമസ്കാരം"
         r = types.SimpleNamespace(native_text=native, language=lang, warnings=[], model_revision=None,
