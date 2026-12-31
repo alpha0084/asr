@@ -737,12 +737,12 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
 
     # P0-A/P0-B: talk-time must share the chunks' basis — use the segments that actually drove chunking
     # (exclusive partition and/or ringback-suppressed) so seconds aren't double-counted or inflated by ring.
-    # R3: when dedupe removed turns, derive talk-time from the KEPT turns so the removal is reflected
-    # consistently in speaker stats (otherwise segment-basis stats would still count the dropped span).
+    # R3: when dedupe removed turns, take exactly those spans off the removed speaker's segments. (Turns
+    # span the pauses inside them, so switching the basis to turns would inflate everyone's talk-time.)
+    _talk_src = chunk_segments if _segments_modified else diar.segments
     if dedupe_diag and dedupe_diag.get("dropped"):
-        _talk_src = turns
-    else:
-        _talk_src = chunk_segments if _segments_modified else diar.segments
+        from ..engines.speaker.dedupe import without_dropped
+        _talk_src = without_dropped(_talk_src, dedupe_diag["dropped"])
     stats = assemble.talk_stats(
         [{"start": s["start"], "end": s["end"], "speaker": s["speaker"]} for s in _talk_src],
         duration)

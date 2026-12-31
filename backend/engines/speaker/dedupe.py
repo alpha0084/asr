@@ -146,3 +146,16 @@ def reconcile_duplicates(turns, exclusive_segments=None, voice_favor_own=None):
     dropped.sort(key=lambda d: d["index"])
     kept = [t for k, t in enumerate(turns) if k not in drop_ids]
     return kept, dropped
+
+
+def without_dropped(segments, dropped):
+    """Speaker segments minus the spans of the dropped turns, for the dropped turn's speaker only."""
+    out = []
+    for g in segments:
+        parts = [(g["start"], g["end"])]
+        for d in dropped:
+            if d["speaker"] != g["speaker"]:
+                continue
+            parts = [p for a, b in parts for p in ((a, min(b, d["start"])), (max(a, d["end"]), b)) if p[1] > p[0]]
+        out += [{**g, "start": a, "end": b} for a, b in parts]
+    return out

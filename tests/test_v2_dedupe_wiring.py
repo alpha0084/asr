@@ -102,6 +102,16 @@ def test_scattered_words_and_short_replies_are_kept():
     assert dedupe.reconcile_duplicates(t, exclusive_segments=ex, voice_favor_own=lambda x: None)[1] == []
 
 
+def test_talk_time_loses_only_the_dropped_spans():
+    segs = [dict(speaker="A", start=0.0, end=4.0), dict(speaker="B", start=1.0, end=3.0), dict(speaker="B", start=5.0, end=6.0),
+            dict(speaker="A", start=8.0, end=9.0)]
+    got = dedupe.without_dropped(segs, [dict(speaker="B", start=1.0, end=2.5)])
+    assert [(g["speaker"], g["start"], g["end"]) for g in got] == [("A", 0.0, 4.0), ("B", 2.5, 3.0), ("B", 5.0, 6.0), ("A", 8.0, 9.0)]
+    mid = dedupe.without_dropped(segs, [dict(speaker="A", start=1.0, end=2.0)])
+    assert [(g["start"], g["end"]) for g in mid if g["speaker"] == "A"] == [(0.0, 1.0), (2.0, 4.0), (8.0, 9.0)]
+    assert dedupe.without_dropped(segs, []) == segs
+
+
 if __name__ == "__main__":
     for n, f in sorted(globals().items()):
         if n.startswith("test_") and callable(f):
