@@ -188,7 +188,15 @@ function toast(msg,bad){const t=document.createElement("div");t.className="toast
 function badge(s){if(!s)return '<span class="badge">—</span>';
   const c=s==="done"?"b-done":/error|exhausted|failed/.test(s)?"b-err":s==="running"?"b-run":(s==="queued"||s==="pending")?"b-queue":"";
   return `<span class="badge ${c}">${esc(s)}</span>`}
-function fdate(s){return esc((s||"").replace("T"," ").slice(0,16))}
+// TZ-aware instant formatter — honours the global IST/UTC toggle so every view reads consistently.
+function fdate(s){
+  if(!s) return "—";
+  try{ const d=new Date(s); if(isNaN(d)) throw 0;
+    const str=new Intl.DateTimeFormat("en-GB",{timeZone:TZ,year:"numeric",month:"short",day:"2-digit",
+      hour:"2-digit",minute:"2-digit",hour12:false}).format(d);
+    return esc(str)+" "+(TZ==="UTC"?"UTC":"IST");
+  }catch(e){ return esc((s||"").replace("T"," ").slice(0,16)); }
+}
 function colorClass(pct){return pct>=90?"r":pct>=70?"a":"g"}
 
 /* ---------- auth ---------- */
@@ -214,7 +222,8 @@ const NAV2=[
 let TZ = (function(){ try{ return localStorage.getItem("asr_tz")||"Asia/Kolkata"; }catch(e){ return "Asia/Kolkata"; } })();
 function setTZ(z){ TZ=z; try{ localStorage.setItem("asr_tz",z); }catch(e){}
   const v=el("tzpill"); if(v) v.textContent = z==="UTC"?"UTC":"IST";
-  if(cur==="analytics") loadAnalytics(); if(cur==="v2status") loadV2Status(); }
+  if(cur==="analytics") loadAnalytics(); if(cur==="v2status") loadV2Status();
+  if(cur==="recordings") loadTasks(); }
 function toggleTZ(){ setTZ(TZ==="UTC"?"Asia/Kolkata":"UTC"); }
 /* Lazy-load the vendored (pinned, self-hosted) ECharts only when a chart view is first opened. */
 let _echartsP=null;
@@ -259,6 +268,8 @@ async function viewDashboard(){
       ${gauge("gpu","GPU","")}
       ${gauge("vram","GPU Memory","")}
       ${gauge("ram","System RAM","")}
+      ${gauge("cpu","CPU","")}
+      ${gauge("disk","Disk","")}
       ${gauge("work","Worker Load","")}
     </div>
     <div class="row" style="align-items:stretch">
@@ -307,6 +318,19 @@ async function refreshMetrics(){
   // RAM
   if(m.ram){ el("ram_big").textContent=m.ram.used_gb+" GB"; el("ram_sub").textContent=`of ${m.ram.total_gb} GB · ${m.ram.avail_gb} GB free`+(m.ram.swap_total_gb?` · swap ${m.ram.swap_used_gb}/${m.ram.swap_total_gb} GB`:"");
     el("ram_chip").textContent=m.ram.used_pct+"%"; setBar("ram",m.ram.used_pct); }
+  // CPU (util% is a delta — null until the second poll; load1 always available)
+  if(m.cpu){ const c=m.cpu; const util=c.util_pct!=null?c.util_pct:c.load1_pct;
+    el("cpu_big").textContent=(util!=null?util+"%":"—");
+    el("cpu_sub").textContent=`${c.cores||"?"} cores`+(c.load1!=null?` · load ${c.load1} / ${c.load5} / ${c.load15}`:"");
+    el("cpu_chip").textContent=(c.load1_pct!=null?c.load1_pct+"%":"—"); setBar("cpu",util||0);
+  } else { el("cpu_big").textContent="n/a"; }
+  // Disk
+  if(m.disk){ const dk=m.disk;
+    el("disk_big").textContent=dk.used_gb+" GB";
+    el("disk_sub").innerHTML=`of ${dk.total_gb} GB · ${dk.free_gb} GB free`
+      +(dk.recordings_gb!=null?` · recordings ${dk.recordings_gb} GB${dk.recordings_budget_gb?` / ${dk.recordings_budget_gb} GB`:""}`:"");
+    el("disk_chip").textContent=dk.used_pct+"%"; setBar("disk",dk.used_pct);
+  } else { el("disk_big").textContent="n/a"; }
   // Workers
   const w=m.workers||{};
   el("work_big").innerHTML=`${w.active||0} / ${w.concurrency||0}`;
@@ -608,24 +632,70 @@ async function ctLogs(svc){
   catch(e){ el("clogpre").textContent=_errDetail(e); }
 }
 
-/* ---------- queue: controls ---------- */
+/* ---------- queue: four pipeline-stage views (acquisition → transcription → postprocessing → webhook) ---------- */
 async function viewQueue(){
   el("view").innerHTML=`<div class="card">
-    <h2 style="margin:0 0 10px">Queue</h2>
-    <div class="grid">${gauge("q_queued","Queued","")}${gauge("q_running","Running","")}${gauge("q_done","Done","")}${gauge("q_error","Failed","")}</div>
-    <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px;align-items:center">
-      <button class="sm" onclick="requeueFailed()">Re-queue failed</button>
-      <button class="sm" onclick="clearFailed()">Delete failed</button>
-      <span id="qmsg" style="font-size:12px"></span>
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+      <h2 style="margin:0">Pipeline queues</h2>
+      <div class="fbar">
+        <span id="q_pill" class="muted" style="font-size:12px"></span>
+        <button class="ghost sm" onclick="loadQueue()">↻ Refresh</button>
+      </div>
     </div>
-    <p class="muted" style="font-size:12px;margin-top:10px">Re-queue puts errored recordings back in line to retry. Delete removes them (rows + files). In-flight jobs always requeue safely on a restart.</p>
-  </div>`;
+    <p class="muted" style="font-size:12px;margin:8px 0 0">Each recording flows through four stages. Backlog = queued + running; active = running now.</p>
+  </div>
+  <div id="qstages"><div class="statepanel"><span class="spin"></span> Loading queue stages…</div></div>`;
   await loadQueue(); timers.push(setInterval(loadQueue,4000));
 }
+function _statusChips(counts){
+  const order=["running","queued","pending","retrying","done","delivered","error","failed","no_speech","none"];
+  const keys=Object.keys(counts||{}).sort((a,b)=>{const ia=order.indexOf(a),ib=order.indexOf(b);return (ia<0?99:ia)-(ib<0?99:ib);});
+  if(!keys.length) return `<span class="muted">no items</span>`;
+  const cls=k=>({error:"v-unres",failed:"v-unres",running:"v-ok",done:"v-ok",delivered:"v-ok"}[k]||"");
+  return keys.map(k=>`<span class="vchip ${cls(k)}">${esc(k)}: <b>${counts[k]}</b></span>`).join(" ");
+}
+function _qCard(title,icon,s,extra){
+  const backlog=s&&s.backlog||0, active=s&&s.active||0;
+  return `<div style="flex:1;min-width:250px"><div class="card" style="margin:0;height:100%">
+    <div style="display:flex;justify-content:space-between;align-items:center"><h2 style="margin:0">${icon} ${title}</h2>
+      <span class="chip ${backlog>0?"":""}">${backlog} backlog</span></div>
+    <div style="display:flex;gap:18px;margin:12px 0">
+      <div><div class="muted" style="font-size:11px;text-transform:uppercase">Active</div><div class="big" style="font-size:24px">${active}${active>0?' <span class="spin"></span>':''}</div></div>
+      <div><div class="muted" style="font-size:11px;text-transform:uppercase">Backlog</div><div class="big" style="font-size:24px">${backlog}</div></div>
+    </div>
+    <div class="fbar">${_statusChips(s&&s.counts)}</div>
+    ${extra||""}
+  </div></div>`;
+}
 async function loadQueue(){
-  let m; try{ m=await api("/metrics"); }catch(e){ return; }
-  const w=m.workers||{}, set=(id,v)=>{ if(el(id+"_big")) el(id+"_big").textContent=v; };
-  set("q_queued",w.queued||0); set("q_running",w.running||0); set("q_done",w.done||0); set("q_error",w.error||0);
+  let d; try{ d=await api("/queue/stages"); }catch(e){
+    if(el("qstages")) el("qstages").innerHTML=`<div class="statepanel"><div class="big">Could not load queue stages</div><div>${esc(_errDetail(e))}</div><button class="ghost sm" style="margin-top:10px" onclick="loadQueue()">Retry</button></div>`; return; }
+  if(!el("qstages")) return;
+  const st=d.stages||{}, pp=st.postprocessing||{};
+  if(el("q_pill")) el("q_pill").textContent=`pipeline ${d.pipeline_version||"?"} · ${d.effective_workers!=null?d.effective_workers+" workers":""}`;
+  const running=(d.running||[]);
+  const runList = running.length
+    ? `<div style="margin-top:12px;border-top:1px solid var(--line);padding-top:10px"><div class="muted" style="font-size:11px;text-transform:uppercase;margin-bottom:6px">In flight</div>`
+      +running.map(j=>`<div style="font-size:12px;padding:3px 0"><span class="spin"></span> <b>${esc(j.id)}</b> <span class="muted">· ${esc(j.stage||"working")}${j.detail?" · "+esc(j.detail):""}</span></div>`).join("")+`</div>`
+    : "";
+  const trnExtra = runList + `<div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <button class="sm" onclick="requeueFailed()">Re-queue failed</button>
+      <button class="sm danger" onclick="clearFailed()">Delete failed</button>
+      <span id="qmsg" style="font-size:12px"></span></div>`;
+  const ppExtra = `<div style="margin-top:10px"><div class="muted" style="font-size:11px;text-transform:uppercase;margin-bottom:4px">Summary</div><div class="fbar">${_statusChips(pp.summary&&pp.summary.counts)}</div>
+      <div class="muted" style="font-size:11px;text-transform:uppercase;margin:8px 0 4px">Analytics</div><div class="fbar">${_statusChips(pp.analytics&&pp.analytics.counts)}</div></div>`;
+  const whExtra = `<div style="margin-top:10px"><button class="ghost sm" onclick="go('webhooks')">Open webhook log →</button></div>`;
+  // postprocessing backlog/active = summary + analytics combined
+  const ppAgg={backlog:((pp.summary||{}).backlog||0)+((pp.analytics||{}).backlog||0),
+               active:((pp.summary||{}).active||0)+((pp.analytics||{}).active||0), counts:{}};
+  el("qstages").innerHTML=`<div class="row" style="align-items:stretch;flex-wrap:wrap">
+    ${_qCard("Acquisition","📥",st.acquisition)}
+    ${_qCard("Transcription","🎙️",st.transcription,trnExtra)}
+  </div>
+  <div class="row" style="align-items:stretch;flex-wrap:wrap;margin-top:14px">
+    ${_qCard("Post-processing","🧮",ppAgg,ppExtra)}
+    ${_qCard("Webhook delivery","🔔",{backlog:(st.webhook||{}).backlog||0,active:0,counts:(st.webhook||{}).counts},whExtra)}
+  </div>`;
 }
 async function requeueFailed(){
   if(!confirm("Re-queue all failed recordings?")) return;
@@ -693,6 +763,8 @@ async function viewRecordings(){
           <option value="50">50 / page</option>
           <option value="100">100 / page</option>
         </select>
+        <button class="ghost sm" onclick="exportRecordings('csv')" title="Download the filtered list as CSV">⬇ CSV</button>
+        <button class="ghost sm" onclick="exportRecordings('json')" title="Download the filtered list as JSON">⬇ JSON</button>
         <button class="ghost sm" onclick="loadTasks()">↻ Refresh</button>
       </div>
     </div>
@@ -718,6 +790,15 @@ async function viewRecordings(){
   if(el("recStatus"))el("recStatus").value=recStatus;
   if(el("recLimit"))el("recLimit").value=String(recLimit);
   await loadTasks(); timers.push(setInterval(loadTasks,4000));
+}
+function exportRecordings(fmt){
+  // Authorized export honouring the active filters + sort; same-origin cookie carries the admin session.
+  const qs=new URLSearchParams({fmt,sort:recSort,direction:recDir});
+  if(recFrom)qs.set("date_from",recFrom); if(recTo)qs.set("date_to",recTo);
+  if(recStatus)qs.set("status",recStatus); if(recSearch)qs.set("search",recSearch);
+  const a=document.createElement("a"); a.href=API+"/tasks/export?"+qs.toString(); a.download="";
+  document.body.appendChild(a); a.click(); a.remove();
+  toast(`exporting ${fmt.toUpperCase()}…`);
 }
 function applyRecFilter(){
   recFrom=el("recFrom").value||""; recTo=el("recTo").value||"";
@@ -820,13 +901,23 @@ function _list(a){ return (a&&a.length)? "<ul style='margin:4px 0'>"+a.map(x=>`<
 /* B3: rich recording detail — native vs validated-English vs unresolved. Lazy-loads /tasks/{id}/detail. */
 function _valChip(v){ if(!v) return ""; const cls={automated_checks_passed:"v-ok",unvalidated_historical:"v-hist",
   validation_unavailable:"v-na"}[v.code]||"v-na"; return `<span class="vchip ${cls}" title="Validation reflects automated checks only, never human review">${esc(v.label)}</span>`; }
+/* Dedicated full-page recording detail: authenticated audio + timestamp nav + native/English +
+   speaker info + summary + scorecard. Rendered into #view (a page, not the old side panel). */
+let _detailId=null;
+function backToRecordings(){ _detailId=null; go("recordings"); }
 async function viewRecordingDetail(id){
-  el("detail").innerHTML=`<div class="card"><div class="statepanel"><span class="spin"></span> Loading detail…</div></div>`;
-  el("detail").scrollIntoView({behavior:"smooth"});
-  let d; try{ d=await api(`/tasks/${id}/detail`); }
-  catch(e){ return _detailShell(`Detail — ${esc(id)}`,`<p class="err">Could not load detail: ${esc(_errDetail(e))}</p>`); }
-  if(d.status&&d.status!=="done"){ return _detailShell(`Detail — ${esc(d.filename||id)}`,
-    `<p class="muted">This recording is <b>${esc(d.status)}</b>${d.stage?` (${esc(d.stage)})`:""}${d.error?` — ${esc(d.error)}`:""}. Detail appears once transcription finishes.</p>`); }
+  _detailId=id; clearTimers(); el("detail").innerHTML="";
+  el("ptitle").textContent="Recording detail";
+  el("view").innerHTML=`<div class="card"><div class="statepanel"><span class="spin"></span> Loading recording…</div></div>`;
+  let d, full;
+  try{ [d, full] = await Promise.all([api(`/tasks/${id}/detail`), api(`/tasks/${id}`).catch(()=>null)]); }
+  catch(e){ el("view").innerHTML=`<div class="card"><button class="ghost sm" onclick="backToRecordings()">← Back</button>
+    <div class="statepanel"><div class="big">Could not load this recording</div><div>${esc(_errDetail(e))}</div>
+    <button class="ghost sm" style="margin-top:10px" onclick="viewRecordingDetail('${esc(id)}')">Retry</button></div></div>`; return; }
+  const back=`<button class="ghost sm" onclick="backToRecordings()">← Back to recordings</button>`;
+  if(d.status&&d.status!=="done"){ el("view").innerHTML=`<div class="card">${back}
+    <h2 style="margin:10px 0">${esc(d.filename||id)}</h2>
+    <p class="muted">This recording is <b>${esc(d.status)}</b>${d.stage?` (${esc(d.stage)})`:""}${d.error?` — ${esc(d.error)}`:""}. Full detail appears once transcription finishes.</p></div>`; return; }
   const turns=d.turns||[];
   const fmtLabel={v1:"V1",v2_legacy:"V2 (legacy)",v2_corrected:"V2 (validated assembly)"}[d.format]||esc(d.format||"?");
   const unresolved=turns.filter(t=>t.unresolved_translation).length;
@@ -839,6 +930,9 @@ async function viewRecordingDetail(id){
     unresolved?`<span class="vchip v-unres">${unresolved} unresolved translation${unresolved===1?"":"s"}</span>`:""
   ].filter(Boolean).join(" ");
   const roleOf=s=>{ const r=d.roles||{}; return r.agent===s?" (Agent)":r.customer===s?" (Customer)":""; };
+  // speaker talk-share (from the full result, if present)
+  const per=(full&&(full.result||full))?((full.result||full).speakers||((full.result||full).stats||{}).per_speaker||{}):{};
+  const shareBars=Object.entries(per).map(([s,v])=>`<span class="chip">${esc(s)}${esc(roleOf(s))} · ${v.talk_share_pct!=null?v.talk_share_pct+"%":(v.talkSharePct!=null?v.talkSharePct+"%":"?")}</span>`).join(" ");
   const header=`<div class="dt-turn" style="border-top:0">
     <span class="col-h">Time</span><span class="col-h">Speaker</span>
     <span class="col-h">Native</span><span class="col-h">English${d.translation_validated?" ✓":""}</span></div>`;
@@ -850,8 +944,8 @@ async function viewRecordingDetail(id){
     const engCol=t.unresolved_translation
       ? `<span class="vchip v-unres">Unresolved translation</span>`
       : (t.english?esc(t.english):`<span class="muted">—</span>`);
-    return `<div class="dt-turn">
-      <span class="muted" style="font-size:11px;font-variant-numeric:tabular-nums">${_fmtT(t.start)}–${_fmtT(t.end)}</span>
+    return `<div class="dt-turn adm-turn" data-s="${t.start}" data-e="${t.end}">
+      <span class="muted" title="Play from here" style="font-size:11px;font-variant-numeric:tabular-nums;cursor:pointer" onclick="_seek(${t.start})">▶ ${_fmtT(t.start)}–${_fmtT(t.end)}</span>
       <span><b style="font-size:12px">${esc(t.speaker||"?")}</b><span class="muted" style="font-size:11px">${esc(roleOf(t.speaker))}</span><div style="margin-top:4px">${engBadges}</div></span>
       <span>${t.native?esc(t.native):'<span class="muted">—</span>'}</span>
       <span>${engCol}${warns}</span></div>`;}).join("");
@@ -861,11 +955,62 @@ async function viewRecordingDetail(id){
       <div><label>Translation</label><div>${d.completeness.translation&&d.completeness.translation.complete===false?'<span class="vchip v-unres">incomplete</span>':'<span class="vchip v-ok">complete</span>'}</div></div>
     </div>`:"";
   const warnBlock=(d.warnings&&d.warnings.length)?`<label style="margin-top:12px">Pipeline warnings</label>${_list(d.warnings)}`:"";
-  _detailShell(`Detail — ${esc(d.filename||id)}`, `
-    <div style="margin-bottom:10px">${meta}</div>
-    <p class="muted" style="font-size:12px;margin:0 0 8px">Native is the as-transcribed text; English is the translation. “${esc((d.translation_validation||{}).label||"")}” — validation reflects automated checks only.</p>
-    <div style="max-height:60vh;overflow:auto">${header}${rows||'<p class="muted">No turns.</p>'}</div>
-    ${comp}${warnBlock}`);
+  const res=(full&&(full.result||full))||{};
+  el("view").innerHTML=`
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+        ${back}
+        <div class="fbar">
+          <button class="sm ghost" onclick="viewHistory('${esc(id)}')">History</button>
+          <button class="sm warn" onclick="rerun('${esc(id)}','summary')">Re-summarize</button>
+          <button class="sm warn" onclick="rerun('${esc(id)}','analytics')">Re-analyze</button>
+        </div>
+      </div>
+      <h2 style="margin:10px 0 6px">${esc(d.filename||id)}</h2>
+      <div class="muted" style="font-size:11px;margin-bottom:8px">${esc(id)}</div>
+      <div style="margin-bottom:10px">${meta}</div>
+      ${shareBars?`<div class="fbar" style="margin-bottom:10px">${shareBars}</div>`:""}
+      <audio id="adm-audio" controls preload="none" src="/admin/api/tasks/${esc(id)}/audio" style="width:100%;margin:4px 0 6px"></audio>
+      <p class="muted" style="font-size:12px;margin:0">Click ▶ on a turn to play from that point; the transcript auto-scrolls with playback. Native is as-transcribed; English is the translation (automated-check validation only).</p>
+    </div>
+    <div class="card">
+      <h2 style="margin:0 0 10px">Transcript</h2>
+      <div id="adm-turns" style="position:relative;max-height:60vh;overflow:auto">${header}${rows||'<p class="muted">No turns.</p>'}</div>
+      ${comp}${warnBlock}
+    </div>
+    <div class="card"><h2 style="margin:0 0 10px">Summary</h2><div id="dt_summary"></div></div>
+    <div class="card"><h2 style="margin:0 0 10px">QA scorecard</h2><div id="dt_score"></div></div>`;
+  el("dt_summary").innerHTML=_summaryBlock(res);
+  el("dt_score").innerHTML=_scorecardBlock(res);
+  _syncTranscript();
+}
+function _summaryBlock(res){
+  const s=res.summary||{}, roles=res.roles||{};
+  if(!s.summary) return `<p class="muted">No summary yet — use <b>Re-summarize</b>.</p>`;
+  const sent=(s.customer_sentiment&&typeof s.customer_sentiment==="object")?esc(JSON.stringify(s.customer_sentiment)):esc(s.customer_sentiment);
+  return `<div class="row" style="margin-bottom:12px">
+      <div><label>Outcome</label><div>${esc(s.outcome)||"—"}</div></div>
+      <div><label>Agent</label><div>${esc(roles.agent)||"—"}</div></div>
+      <div><label>Customer</label><div>${esc(roles.customer)||"—"}</div></div>
+      <div><label>Sentiment</label><div>${sent||"—"}</div></div>
+      <div><label>Agent tone</label><div>${esc(s.agent_tone)||"—"}</div></div></div>
+    <label>Summary</label><p style="margin-top:4px">${esc(s.summary)}</p>
+    <label style="margin-top:10px">Key points</label>${_list(s.key_points)}
+    <label style="margin-top:10px">Action items</label>${_list(s.action_items)}`;
+}
+function _scorecardBlock(res){
+  const a=res.analytics||{};
+  if(!a.scorecard) return `<p class="muted">No analytics yet — use <b>Re-analyze</b>.</p>`;
+  const byCat={}; (a.scorecard||[]).forEach(x=>{ const c=x.category||"General"; (byCat[c]=byCat[c]||[]).push(x); });
+  const cats=Object.entries(byCat).map(([cat,rows])=>`<div class="cat"><div class="chead"><b>${esc(cat)}</b></div>
+    ${rows.map(x=>{ const v=(x.verdict||"").toString(); const vc=/not met|fail|no/i.test(v)?"b-err":/met|pass|yes/i.test(v)?"b-done":"";
+      return `<div style="padding:8px 0;border-top:1px solid var(--line)">
+        <div style="display:flex;justify-content:space-between;gap:8px"><b>${esc(x.checkpoint)}</b>
+          <span class="badge ${vc}">${esc(v)}${x.score!=null?" · "+esc(x.score):""}</span></div>
+        ${x.evidence?`<div class="muted" style="font-size:12px;margin-top:3px">“${esc(x.evidence)}”</div>`:""}
+        ${x.suggestion?`<div style="font-size:12px;margin-top:3px">💡 ${esc(x.suggestion)}</div>`:""}</div>`; }).join("")}</div>`).join("");
+  return `<div style="margin-bottom:12px"><span class="stat"><b>${a.overall_score!=null?esc(a.overall_score)+"/100":"—"}</b>overall</span>
+    ${a.compliance_fail?'<span class="badge b-err">compliance fail</span>':""}</div>${cats}`;
 }
 const _PALETTE=["#5b8cff","#3ecf8e","#f0b429","#ff6b6b","#a78bfa","#22d3ee"];
 function _fmtT(s){s=Math.max(0,Math.floor(s||0));const m=Math.floor(s/60),ss=s%60;return (m<10?"0":"")+m+":"+(ss<10?"0":"")+ss;}

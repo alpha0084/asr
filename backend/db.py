@@ -613,6 +613,33 @@ def queue_counts() -> dict:
             "done": by.get("done", 0), "error": by.get("error", 0), "active_stages": stages}
 
 
+def queue_stage_breakdown() -> dict:
+    """Per-stage queue health for the four admin queue views: acquisition (ingest_status),
+    transcription (status), postprocessing (summary_status + analytics_status) and webhook
+    delivery (webhook_events.status). Each stage reports its per-status counts plus a derived
+    backlog (queued+running) and active (running) figure. NULL columns bucket as 'none'."""
+    with _conn() as c, c.cursor() as cur:
+        def grp(col):
+            cur.execute(f"SELECT {col}, count(*) FROM recordings GROUP BY {col}")
+            return {(r[0] or "none"): int(r[1]) for r in cur.fetchall()}
+        acq, trn, summ, anl = grp("ingest_status"), grp("status"), grp("summary_status"), grp("analytics_status")
+        cur.execute("SELECT status, count(*) FROM webhook_events GROUP BY status")
+        wh = {(r[0] or "none"): int(r[1]) for r in cur.fetchall()}
+
+    def _stage(counts):
+        return {"counts": counts,
+                "backlog": counts.get("queued", 0) + counts.get("running", 0),
+                "active": counts.get("running", 0)}
+    return {
+        "acquisition": _stage(acq),
+        "transcription": _stage(trn),
+        "postprocessing": {"summary": _stage(summ), "analytics": _stage(anl)},
+        "webhook": {"counts": wh,
+                    "backlog": wh.get("pending", 0) + wh.get("queued", 0) + wh.get("retrying", 0),
+                    "failed": wh.get("failed", 0), "delivered": wh.get("delivered", 0)},
+    }
+
+
 def requeue_running():
     """Startup recovery: work that was mid-flight didn't finish → back on the queue."""
     with _conn() as c, c.cursor() as cur:

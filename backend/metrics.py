@@ -98,6 +98,69 @@ def _ram():
         return None
 
 
+_cpu_prev = None            # last (total, idle) jiffies — lets us compute util% with no sleep
+_cpu_lock = threading.Lock()
+
+
+def _cpu():
+    """CPU load, dependency-free. util_pct is a delta against the previous snapshot call
+    (None on the very first call — no baseline yet); load averages are instantaneous."""
+    global _cpu_prev
+    cores = os.cpu_count() or 1
+    out = {"cores": cores, "util_pct": None, "load1": None, "load5": None, "load15": None,
+           "load1_pct": None}
+    try:
+        with open("/proc/loadavg") as f:
+            l1, l5, l15 = (float(x) for x in f.read().split()[:3])
+        out.update({"load1": round(l1, 2), "load5": round(l5, 2), "load15": round(l15, 2),
+                    "load1_pct": round(100 * l1 / cores)})
+    except Exception:
+        pass
+    try:
+        with open("/proc/stat") as f:
+            parts = [int(x) for x in f.readline().split()[1:]]
+        idle = parts[3] + (parts[4] if len(parts) > 4 else 0)   # idle + iowait
+        total = sum(parts)
+        with _cpu_lock:
+            prev = _cpu_prev
+            _cpu_prev = (total, idle)
+        if prev and total > prev[0]:
+            dt, di = total - prev[0], idle - prev[1]
+            out["util_pct"] = max(0, min(100, round(100 * (dt - di) / dt)))
+    except Exception:
+        pass
+    return out
+
+
+def _disk():
+    """Filesystem usage for the data mount + the recordings store vs its ingest budget."""
+    try:
+        from .config import DATA_DIR, RECORDING_STORE_DIR, INGEST_MAX_STORAGE_BYTES
+        du = shutil.disk_usage(str(DATA_DIR))
+        rec_bytes = 0
+        try:
+            for dirpath, _dirs, files in os.walk(str(RECORDING_STORE_DIR)):
+                for fn in files:
+                    try:
+                        rec_bytes += os.path.getsize(os.path.join(dirpath, fn))
+                    except OSError:
+                        pass
+        except Exception:
+            rec_bytes = None
+        gb = 1073741824
+        d = {"total_gb": round(du.total / gb, 1), "used_gb": round(du.used / gb, 1),
+             "free_gb": round(du.free / gb, 1),
+             "used_pct": round(100 * du.used / du.total) if du.total else 0}
+        if rec_bytes is not None:
+            budget = INGEST_MAX_STORAGE_BYTES or 0
+            d["recordings_gb"] = round(rec_bytes / gb, 2)
+            d["recordings_budget_gb"] = round(budget / gb, 1) if budget else None
+            d["recordings_pct"] = round(100 * rec_bytes / budget) if budget else None
+        return d
+    except Exception:
+        return None
+
+
 def _ollama_loaded():
     """Models currently resident in the dedicated Ollama (VRAM), via /api/ps."""
     host = os.environ.get("OLLAMA_HOST", "127.0.0.1:11434").strip()
@@ -161,6 +224,8 @@ def snapshot() -> dict:
         "ts": int(time.time()),
         "gpu": gpu,
         "ram": ram,
+        "cpu": _cpu(),
+        "disk": _disk(),
         "models_loaded": _ollama_loaded(),
         "traffic": _traffic(),
         "workers": _workers(),

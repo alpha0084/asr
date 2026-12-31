@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from . import admin_auth, admin_ratelimit, db, dockerctl, jobs, metrics, public, settings, webhooks
@@ -431,6 +432,58 @@ def list_tasks(page: int = 1, limit: int = 25, date_from: str = "", date_to: str
             "sort": sort.strip() or "created_at", "direction": (direction.strip() or "desc").lower()}
 
 
+@router.get("/tasks/export", dependencies=_ADMIN,
+            summary="Authorized export of the recordings list (CSV/JSON) honouring the active filters")
+def export_tasks(fmt: str = "csv", date_from: str = "", date_to: str = "", status: str = "",
+                 search: str = "", sort: str = "created_at", direction: str = "desc",
+                 limit: int = 10000):
+    # Admin-only (same _ADMIN guard). Honours the explorer's filters/sort; hard-capped so an
+    # export can never stream the whole table unbounded. Metadata only — no transcript/PII payload.
+    df = date_from.strip() or None
+    dt = date_to.strip() or None
+    st = status.strip() or None
+    q = search.strip() or None
+    limit = max(1, min(50000, int(limit)))
+    rows = db.list_recordings(limit=limit, offset=0, date_from=df, date_to=dt, status=st, search=q,
+                              sort=sort.strip() or "created_at", direction=direction.strip() or "desc")
+    cols = ["id", "filename", "source", "status", "stage", "summary_status",
+            "analytics_status", "error", "created_at", "updated_at"]
+    stamp = _now().replace(":", "").replace("-", "")
+    if fmt.lower() == "json":
+        import json as _json
+        body = _json.dumps({"exported_at": _now(), "count": len(rows), "items": rows}, default=str)
+        return Response(body, media_type="application/json",
+                        headers={"Content-Disposition": f'attachment; filename="recordings_{stamp}.json"'})
+    import csv
+    import io
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+    w.writeheader()
+    for r in rows:
+        w.writerow({k: r.get(k, "") for k in cols})
+    return Response(buf.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="recordings_{stamp}.csv"'})
+
+
+@router.get("/tasks/{tid}/audio", dependencies=_ADMIN,
+            summary="Authenticated audio playback for the recording detail page (admin session only)")
+def task_audio(tid: str):
+    # S7: admin-session-gated audio (the legacy /api/jobs/{id}/audio is unauthenticated). Resolves
+    # the stored input and confirms it lives under DATA_DIR before serving — no arbitrary-path read.
+    import os
+    from pathlib import Path
+    from .config import DATA_DIR
+    job = jobs.get_job(tid)
+    path = (job.get("result") or {}).get("input") if job else None
+    if not path or not os.path.exists(path):
+        raise HTTPException(404, "audio not found")
+    try:
+        Path(path).resolve().relative_to(Path(DATA_DIR).resolve())
+    except (ValueError, TypeError):
+        raise HTTPException(403, "audio path outside the data directory")
+    return FileResponse(path)
+
+
 @router.get("/tasks/{tid}", dependencies=_ADMIN, summary="One recording (full result)")
 def get_task(tid: str):
     job = jobs.get_job(tid)
@@ -785,6 +838,18 @@ def delete_task(tid: str):
 @router.get("/queue", dependencies=_ADMIN, summary="Queue / worker status")
 def queue():
     return jobs.queue_status()
+
+
+@router.get("/queue/stages", dependencies=_ADMIN,
+            summary="Per-stage queue breakdown (acquisition/transcription/postprocessing/webhook)")
+def queue_stages():
+    # Combines the per-stage status counts with the live running jobs (which carry the active stage
+    # label) so each of the four queue views can show both backlog and what's in flight right now.
+    live = jobs.queue_status()
+    return {"stages": db.queue_stage_breakdown(),
+            "running": live.get("running", []),
+            "pipeline_version": live.get("pipeline_version"),
+            "effective_workers": live.get("live_concurrency")}
 
 
 @router.get("/maintenance", dependencies=_ADMIN, summary="Maintenance-mode status + queue drain view")
