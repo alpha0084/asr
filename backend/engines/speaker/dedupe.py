@@ -23,20 +23,22 @@ def _overlap(a0, a1, b0, b1):
     return max(0.0, min(a1, b1) - max(a0, b0))
 
 
+def _unmatched(short_words, long_words):
+    """The short_words that do NOT appear, in order, within long_words (greedy subsequence match)."""
+    j, missing = 0, []
+    for w in short_words:
+        try:
+            j = long_words.index(w, j) + 1
+        except ValueError:
+            missing.append(w)
+    return missing
+
+
 def _word_order_ratio(short_words, long_words):
     """Fraction of short_words that appear IN ORDER within long_words (a subsequence match)."""
     if not short_words:
         return 0.0
-    j = matched = 0
-    for w in short_words:
-        k = j
-        while k < len(long_words):
-            if long_words[k] == w:
-                matched += 1
-                j = k + 1
-                break
-            k += 1
-    return matched / len(short_words)
+    return 1.0 - len(_unmatched(short_words, long_words)) / len(short_words)
 
 
 def _best_stretch(short_words, long_words):
@@ -57,10 +59,9 @@ _NEGATION = frozenset(
     .split())
 
 
-def _meaning_lost(short_words, long_words):
-    """True when the shorter turn has a negation or a number that the longer turn does not contain (in the matched stretch)."""
-    have = set(long_words)
-    return any(w not in have and (w in _NEGATION or any(c.isdigit() for c in w)) for w in short_words)
+def _meaning_lost(short_words, stretch):
+    """True when the shorter turn has a negation or a number that the matching phrase does not repeat."""
+    return any(w in _NEGATION or any(c.isdigit() for c in w) for w in _unmatched(short_words, stretch))
 
 
 def _words(text):
