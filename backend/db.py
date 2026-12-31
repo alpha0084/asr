@@ -247,14 +247,22 @@ def _recordings_where(date_from=None, date_to=None, status=None, search=None):
     return (("WHERE " + " AND ".join(clauses)) if clauses else ""), params
 
 
+# Whitelisted sort columns — guards the ORDER BY against injection (never interpolate raw input).
+_RECORDINGS_SORT_COLS = {"created_at", "updated_at", "filename", "status", "source", "stage"}
+
+
 def list_recordings(limit: int | None = None, offset: int = 0,
-                    date_from=None, date_to=None, status=None, search=None) -> list:
-    """Metadata only (no heavy result_json), newest first — for the admin recordings list.
-    Optional status/search + created_at date range + limit/offset for pagination."""
+                    date_from=None, date_to=None, status=None, search=None,
+                    sort="created_at", direction="desc") -> list:
+    """Metadata only (no heavy result_json) for the admin recordings list.
+    Optional status/search + created_at date range + limit/offset for pagination.
+    sort/direction are whitelisted; anything unknown falls back to created_at DESC."""
+    col = sort if sort in _RECORDINGS_SORT_COLS else "created_at"
+    dirn = "ASC" if str(direction).lower() == "asc" else "DESC"
     where, params = _recordings_where(date_from, date_to, status, search)
     sql = ("SELECT id, filename, source, status, stage, summary_status, "
            "analytics_status, error, created_at, updated_at FROM recordings "
-           f"{where} ORDER BY created_at DESC")
+           f"{where} ORDER BY {col} {dirn}, id {dirn}")
     if limit is not None:
         sql += " LIMIT %s OFFSET %s"
         params = params + [int(limit), int(offset)]

@@ -408,24 +408,27 @@ def set_key_webhook(kid: str, body: KeyWebhookBody):
 # ---------------------------------------------------------------- dashboard: recordings
 @router.get("/tasks", dependencies=_ADMIN, summary="Recordings + statuses (paginated, date-filterable)")
 def list_tasks(page: int = 1, limit: int = 25, date_from: str = "", date_to: str = "",
-               status: str = "", search: str = ""):
+               status: str = "", search: str = "", sort: str = "created_at", direction: str = "desc"):
     page = max(1, int(page))
     limit = max(1, min(200, int(limit)))
     df = date_from.strip() or None
     dt = date_to.strip() or None
     st = status.strip() or None
     q = search.strip() or None
+    # sort/direction are whitelisted in db.list_recordings; unknown values fall back safely.
     total = db.count_recordings(df, dt, st, q)
     items = []
-    # Already newest-first + windowed by SQL; live progress merged in for the running rows.
+    # Windowed + sorted by SQL; live progress merged in for the running rows.
     for j in jobs.list_jobs(limit=limit, offset=(page - 1) * limit,
-                            date_from=df, date_to=dt, status=st, search=q):
+                            date_from=df, date_to=dt, status=st, search=q,
+                            sort=sort.strip() or "created_at", direction=direction.strip() or "desc"):
         item = public.task_list_item(j)
         item["callback_result"] = j.get("callback_result")
         item["error"] = j.get("error")
         items.append(item)
     return {"items": items, "total": total, "page": page, "limit": limit,
-            "pages": max(1, (total + limit - 1) // limit)}
+            "pages": max(1, (total + limit - 1) // limit),
+            "sort": sort.strip() or "created_at", "direction": (direction.strip() or "desc").lower()}
 
 
 @router.get("/tasks/{tid}", dependencies=_ADMIN, summary="One recording (full result)")

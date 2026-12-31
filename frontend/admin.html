@@ -109,6 +109,9 @@
   .rpill.active{background:var(--accent);color:#fff;border-color:var(--accent);box-shadow:0 2px 8px color-mix(in srgb,var(--accent) 40%,transparent)}
   .fbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
   .fdiv{width:1px;height:22px;background:var(--line);margin:0 3px}
+  th.sortth{cursor:pointer;user-select:none;white-space:nowrap}
+  th.sortth:hover{color:var(--accent)}
+  th.sortth.on{color:var(--accent)}
   .spin{width:15px;height:15px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;display:inline-block;animation:sp .8s linear infinite;vertical-align:-2px}
   @keyframes sp{to{transform:rotate(360deg)}}
   .pbar{height:6px;border-radius:5px;background:var(--panel2);overflow:hidden;position:relative}
@@ -666,7 +669,11 @@ async function loadCapacity(){
 }
 
 /* ---------- recordings ---------- */
-let recPage=1, recLimit=25, recFrom="", recTo="", recStatus="", recSearch="";
+let recPage=1, recLimit=25, recFrom="", recTo="", recStatus="", recSearch="", recSort="created_at", recDir="desc";
+// Toggle direction when re-clicking the active column; otherwise sort that column desc first.
+function sortBy(col){ if(recSort===col){ recDir=recDir==="asc"?"desc":"asc"; } else { recSort=col; recDir="desc"; } recPage=1; loadTasks(); }
+function _sortTh(col,label){ const on=recSort===col; const ar=on?(recDir==="asc"?" ▲":" ▼"):"";
+  return `<th class="sortth${on?" on":""}" onclick="sortBy('${col}')" title="Sort by ${esc(label)}">${esc(label)}${ar}</th>`; }
 async function viewRecordings(){
   el("view").innerHTML=`<div class="card">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
@@ -754,7 +761,7 @@ function _syncPresetHl(){
 function recGoto(p){ recPage=Math.max(1,p); loadTasks(); }
 async function loadTasks(){
   _syncPresetHl();
-  const qs=new URLSearchParams({page:recPage,limit:recLimit});
+  const qs=new URLSearchParams({page:recPage,limit:recLimit,sort:recSort,direction:recDir});
   if(recFrom) qs.set("date_from",recFrom);
   if(recTo) qs.set("date_to",recTo);
   if(recStatus) qs.set("status",recStatus);
@@ -768,7 +775,7 @@ async function loadTasks(){
       <button class="sm ghost" ${r.page>=pages?"disabled":""} onclick="recGoto(${r.page+1})">Next ›</button>
     </div>` : "";
   if(!ts.length){ el("tasks").innerHTML=`<p class="muted">No recordings${(recFrom||recTo||recStatus||recSearch)?" match this filter":" yet"}.</p>`; return; }
-  el("tasks").innerHTML=`<div class="tbl-wrap"><table><tr><th>File</th><th>Status</th><th>Summary</th><th>Analytics</th><th>Webhook</th><th>Created</th><th></th></tr>`+
+  el("tasks").innerHTML=`<div class="tbl-wrap"><table><tr>${_sortTh("filename","File")}${_sortTh("status","Status")}<th>Summary</th><th>Analytics</th><th>Webhook</th>${_sortTh("created_at","Created")}<th></th></tr>`+
     ts.map(t=>{
       const running=t.status==="running";
       const done=t.status==="done";              // first transcription finished
