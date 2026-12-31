@@ -216,6 +216,24 @@ V2_TONE_FLATNESS_MAX = float(os.getenv("V2_TONE_FLATNESS_MAX", "0.25"))        #
 # to this long WHEN the gap carries no VAD speech, so a ring region is removed as ONE block instead of
 # leaving the inter-ring silences as separate segments (which fragments into extra hallucinated turns).
 V2_RING_MAX_BRIDGE_S = float(os.getenv("V2_RING_MAX_BRIDGE_S", "6.0"))
+# R1 (Box): confirm a tone span is a real ring BEFORE cutting — the prior logic cut any 0.2s narrowband
+# no-speech span (12/704 spans in 143 calls were voice/background). Default OFF ⇒ suppress_ringback keeps
+# its prior behaviour. Thresholds are CONFIGURABLE and NOT universally validated.
+V2_RINGBACK_CONFIRM_TONE = _flag("V2_RINGBACK_CONFIRM_TONE")
+V2_RING_MIN_CONFIRM_S = float(os.getenv("V2_RING_MIN_CONFIRM_S", "0.30"))    # necessary, NOT sufficient
+V2_RING_NEAR_S = float(os.getenv("V2_RING_NEAR_S", "3.0"))                   # or within this of a long one
+V2_RING_PITCH_TOL_HZ = float(os.getenv("V2_RING_PITCH_TOL_HZ", "60"))        # at a similar pitch
+# R1a (Box): duration alone is UNSAFE — genuine voice at 0.30s/0.53s was mis-cut. A confirmed ring must
+# ALSO be a PURE TONE: a near-constant single pitch (low per-frame pitch spread) with nearly all energy in
+# the narrow band. Voice (formants/harmonics + pitch movement) fails this and is preserved. Configurable;
+# NOT universally validated — speech mixed with LOUD ringing can still be lost (no complete-preservation claim).
+# Primary discriminator is PITCH STABILITY (a ring holds one frequency → ~0 Hz spread; voice wobbles).
+# band concentration is a mild SECONDARY floor only (a fixed-band ratio is confounded by where the tone
+# sits in the band, so it must not over-reject a legitimate near-edge ring). Erring toward KEEP is safe.
+V2_RING_PITCH_STD_MAX_HZ = float(os.getenv("V2_RING_PITCH_STD_MAX_HZ", "12"))  # pure tone = stable pitch
+V2_RING_PURE_BAND_MIN = float(os.getenv("V2_RING_PURE_BAND_MIN", "0.65"))      # mild in-band floor
+V2_RING_LEFTOVER_MAX_S = float(os.getenv("V2_RING_LEFTOVER_MAX_S", "0.10"))  # drop residual shorter than
+V2_RING_EDGE_TOL_S = float(os.getenv("V2_RING_EDGE_TOL_S", "0.02"))          # only if its edge is a cut edge
 # P0-C: don't route a short/uncertain turn to the English engine purely because the speaker's inherited
 # language is English on a non-English-primary call — fall back to auto language detection instead.
 V2_SHORT_TURN_LANG_GUARD = _flag("V2_SHORT_TURN_LANG_GUARD")

@@ -97,8 +97,9 @@ def trace_recording(audio_path: str, speakers: int = 2, with_lid: bool = False) 
         base = (d.exclusive_segments if (config.V2_EXCLUSIVE_DIARIZATION and d.exclusive_segments)
                 else d.segments)
         speech_iv = vad.speech_intervals(waveform, sr)
-        kept, removed = toneguard.suppress_ringback(base, waveform, sr, speech_iv)
-        return {"removed_seconds": removed, "segments_before": len(base), "segments_after": len(kept)}
+        kept, info = toneguard.suppress_ringback(base, waveform, sr, speech_iv,
+                                                 confirm_tone=config.V2_RINGBACK_CONFIRM_TONE)
+        return {**info, "segments_before": len(base), "segments_after": len(kept)}
     if d:
         _section(trace, "ringback_suppression", _ring)
 
@@ -107,7 +108,7 @@ def trace_recording(audio_path: str, speakers: int = 2, with_lid: bool = False) 
         base = (d.exclusive_segments if (config.V2_EXCLUSIVE_DIARIZATION and d.exclusive_segments)
                 else d.segments)
         if config.V2_RINGBACK_SUPPRESS:
-            base, _ = toneguard.suppress_ringback(base, waveform, sr, vad.speech_intervals(waveform, sr))
+            base, _ = toneguard.suppress_ringback(base, waveform, sr, vad.speech_intervals(waveform, sr), confirm_tone=config.V2_RINGBACK_CONFIRM_TONE)
         use_excl = bool(config.V2_EXCLUSIVE_DIARIZATION and d.exclusive_segments)
         speech_iv = vad.speech_intervals(waveform, sr)
         pg = chunk_speakers_playground(base, duration, speech_segments=speech_iv, waveform=waveform,
@@ -132,7 +133,7 @@ def trace_recording(audio_path: str, speakers: int = 2, with_lid: bool = False) 
             prof = build_recording_profile(det, waveform, intervals, d.segments)
             base = d.segments
             if config.V2_RINGBACK_SUPPRESS:
-                base, _ = toneguard.suppress_ringback(base, waveform, sr, vad.speech_intervals(waveform, sr))
+                base, _ = toneguard.suppress_ringback(base, waveform, sr, vad.speech_intervals(waveform, sr), confirm_tone=config.V2_RINGBACK_CONFIRM_TONE)
             chunks = chunk_speakers_playground(base, duration, speech_segments=vad.speech_intervals(waveform, sr),
                                                waveform=waveform, sr=sr)
             out = []

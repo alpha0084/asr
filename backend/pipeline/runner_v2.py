@@ -490,20 +490,32 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     # P0-B: VAD speech intervals (computed once; also reused by playground chunking + ringback).
     _speech_iv = vad.speech_intervals(waveform, sr) if (config.V2_RINGBACK_SUPPRESS
                      or config.candidate_config()["chunk_mode"] == "playground") else None
+    _confirmed_rings = []                            # R1.5: padding must not re-enter these
+    ring_diag = None                                 # R1.6: ring diagnostics for the internal result
     if config.V2_RINGBACK_SUPPRESS:
         from . import toneguard
-        chunk_segments, _ring_removed = toneguard.suppress_ringback(chunk_segments, waveform, sr, _speech_iv)
-        if _ring_removed > 0:
-            warnings_v2.append(f"ringback_suppressed_s:{_ring_removed}")
+        chunk_segments, _ring_info = toneguard.suppress_ringback(
+            chunk_segments, waveform, sr, _speech_iv, confirm_tone=config.V2_RINGBACK_CONFIRM_TONE)
+        _confirmed_rings = _ring_info.get("confirmed_rings", [])
+        if _ring_info.get("removed_seconds", 0) > 0:
+            warnings_v2.append(f"ringback_suppressed_s:{_ring_info['removed_seconds']}")
+        if _ring_info.get("unconfirmed_spans"):      # R1.6: kept-not-cut spans + dropped tiny residuals
+            warnings_v2.append(f"ringback_unconfirmed_spans:{len(_ring_info['unconfirmed_spans'])}")
+        if _ring_info.get("dropped_pieces"):
+            warnings_v2.append(f"ringback_dropped_fragments:{len(_ring_info['dropped_pieces'])}")
+        ring_diag = _ring_info                        # surfaced in the internal result below
     _segments_modified = _use_exclusive or config.V2_RINGBACK_SUPPRESS
     if config.candidate_config()["chunk_mode"] == "playground":
         from .speaker_chunker import chunk_speakers_playground
         # P0-A applies to the PRODUCTION path too (candidate E uses playground): strict boundaries when
         # the exclusive partition drives chunking, so padding can't reintroduce the residual overlap.
+        # R1.5: forbidden=confirmed rings so chunk padding never extends a piece back into a ring.
         chunks = chunk_speakers_playground(chunk_segments, duration, speech_segments=_speech_iv,
-                                           waveform=waveform, sr=sr, strict_boundaries=_use_exclusive)
+                                           waveform=waveform, sr=sr, strict_boundaries=_use_exclusive,
+                                           forbidden=_confirmed_rings)
     else:
         chunks = chunk_speakers(chunk_segments, duration, strict_boundaries=_use_exclusive,
+                                forbidden=_confirmed_rings,
                                 pause_aware=config.V2_PAUSE_AWARE_SPLIT, waveform=waveform, sr=sr)
     # P0-A invariant: chunk construction must cover every diarized interval it was given — flag any
     # unexplained speech loss between the (exclusive) diarization and the submitted chunks.
@@ -736,6 +748,7 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         "full_text": full_text, "full_text_translated": full_text_tr,
         "full_text_native": full_text_native,   # internal: native join (admin/diagnostics); public.py ignores it
         "language_decisions": lang_decisions,    # internal: per-chunk LID code/source/confidence/routing reason
+        "ringback_diagnostics": ring_diag,       # internal (R1.6): confirmed rings / unconfirmed / dropped
         "v2_config": config.candidate_config(),  # internal: effective chunk/lid/translator arm for this run
         "summary": {}, "analytics": {},
         "elapsed_seconds": round(time.time() - t0, 1),
