@@ -795,6 +795,43 @@ def _reject_reason(w: str) -> str:
     return parts[-1] if len(parts) > 1 else "unresolved"
 
 
+# Unicode-block → internal language code. The native transcript's SCRIPT is deterministic evidence of
+# the source language (Core writes Indic text in its own script, English in Latin) — no model needed.
+_SCRIPT_BLOCKS = [
+    ("ml", 0x0D00, 0x0D7F), ("ta", 0x0B80, 0x0BFF), ("te", 0x0C00, 0x0C7F),
+    ("kn", 0x0C80, 0x0CFF), ("bn", 0x0980, 0x09FF), ("gu", 0x0A80, 0x0AFF),
+    ("pa", 0x0A00, 0x0A7F), ("or", 0x0B00, 0x0B7F),
+    ("hi", 0x0900, 0x097F),   # Devanagari → Hindi for these calls (mr/ne/sa share the block)
+]
+
+
+def _script_lang(text: str):
+    """Dominant-script language of `text`, or None if inconclusive. An Indic script wins when it holds
+    the most letters; otherwise Latin-dominant text → 'en'. Pure + deterministic (no GPU/model).
+    Caveat: romanised Indic (Latin letters, Indic language) would read as 'en' — Core emits native
+    script, so that's rare here; flagged for Box validation."""
+    if not text:
+        return None
+    counts = {}
+    latin = 0
+    for ch in text:
+        if not ch.isalpha():
+            continue
+        o = ord(ch)
+        if o < 0x250:                      # Basic Latin + Latin-1/extended
+            latin += 1
+            continue
+        for code, lo, hi in _SCRIPT_BLOCKS:
+            if lo <= o <= hi:
+                counts[code] = counts.get(code, 0) + 1
+                break
+    if counts:
+        top = max(counts, key=counts.get)
+        if counts[top] >= latin:           # an Indic script is at least as present as Latin → it wins
+            return top
+    return "en" if latin else None
+
+
 def _translate_turns(turns, fallback_admit=None, default_lang=None) -> dict:
     """Attach text_translated via the translation router. English passes through; the non-English engine is
     config-selected (Arm E = IndicTrans2 with Qwen recovery). Failures leave text_translated empty with a
@@ -811,13 +848,20 @@ def _translate_turns(turns, fallback_admit=None, default_lang=None) -> dict:
     from ..engines.language.base import UNKNOWN
 
     def _src_lang(t):
+        # Priority: confident per-turn LID → the native transcript's SCRIPT (deterministic, no model) →
+        # recording-dominant language → 'ml' last resort. Recording-dominant is NOT assumed correct for an
+        # unknown turn (Box's correction); the native script the engine actually produced is stronger
+        # evidence. Script-detected English also means the router passes it through (no needless en→en).
         code = (t.get("language") or "").strip().lower()
         if code and code != UNKNOWN:
-            return code                                   # the turn's own detected language wins
+            return code
+        scr = _script_lang(t.get("text", ""))
+        if scr:
+            return scr
         d = (default_lang or "").strip().lower()
         if d and d != UNKNOWN:
-            return d                                      # else the recording's dominant language
-        return "ml"                                       # last resort only (Malayalam-dominant calls)
+            return d
+        return "ml"
 
     items, idx = [], []
     for i, t in enumerate(turns):
