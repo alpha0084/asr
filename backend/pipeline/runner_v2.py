@@ -689,6 +689,22 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     if not translation_status["complete"]:
         warnings_v2.append("translation_incomplete")
 
+    # R3: duplicate-speech reconciliation (flag-gated, NOT releasable). Runs BEFORE role resolution +
+    # talk-stats so a removal is reflected consistently in transcript, timestamps, stats and roles. The
+    # INDEPENDENT voice evidence (diarization embeddings) is a box/GPU capability not available here → the
+    # voice margin is None → nothing is dropped, and the blocker is reported.
+    dedupe_diag = None
+    if config.V2_DEDUPE_OVERLAP_TURNS:
+        from ..engines.speaker.dedupe import reconcile_duplicates
+        _excl = getattr(diar, "exclusive_segments", None)
+        _kept, _dropped = reconcile_duplicates(turns, exclusive_segments=_excl, voice_favor_own=None)
+        dedupe_diag = {"candidates_considered": len(turns), "dropped": _dropped,
+                       "voice_evidence": "unavailable_blocker"}
+        warnings_v2.append(f"dedupe_dropped:{len(_dropped)}")
+        if not _dropped:
+            warnings_v2.append("dedupe_voice_evidence_unavailable")   # R3 blocker: nothing droppable yet
+        turns = _kept                                   # consistent downstream (roles + stats below)
+
     stage("Assembling")
     from ..engines.speaker.role_resolver import resolve_roles
     if attribution_available:
@@ -711,7 +727,12 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
 
     # P0-A/P0-B: talk-time must share the chunks' basis — use the segments that actually drove chunking
     # (exclusive partition and/or ringback-suppressed) so seconds aren't double-counted or inflated by ring.
-    _talk_src = chunk_segments if _segments_modified else diar.segments
+    # R3: when dedupe removed turns, derive talk-time from the KEPT turns so the removal is reflected
+    # consistently in speaker stats (otherwise segment-basis stats would still count the dropped span).
+    if dedupe_diag and dedupe_diag.get("dropped"):
+        _talk_src = turns
+    else:
+        _talk_src = chunk_segments if _segments_modified else diar.segments
     stats = assemble.talk_stats(
         [{"start": s["start"], "end": s["end"], "speaker": s["speaker"]} for s in _talk_src],
         duration)
@@ -749,6 +770,7 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         "full_text_native": full_text_native,   # internal: native join (admin/diagnostics); public.py ignores it
         "language_decisions": lang_decisions,    # internal: per-chunk LID code/source/confidence/routing reason
         "ringback_diagnostics": ring_diag,       # internal (R1.6): confirmed rings / unconfirmed / dropped
+        "dedupe_diagnostics": dedupe_diag,        # internal (R3): dropped duplicates + rejection reasons
         "v2_config": config.candidate_config(),  # internal: effective chunk/lid/translator arm for this run
         "summary": {}, "analytics": {},
         "elapsed_seconds": round(time.time() - t0, 1),

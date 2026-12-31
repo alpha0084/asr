@@ -244,6 +244,18 @@ V2_SHORT_TURN_LANG_GUARD = _flag("V2_SHORT_TURN_LANG_GUARD")
 # speaker (Box: 6/10 food cases protected — NOT production-ready).
 V2_ML_APPAM_FIX = _flag("V2_ML_APPAM_FIX")
 V2_ML_FOOD_CUES = os.getenv("V2_ML_FOOD_CUES", "").strip()   # comma-separated Malayalam cue words (reviewed)
+# R3 (Box, NOT releasable yet): overlapping speaker spans transcribed twice. Behind this flag (default
+# off), drop the SHORTER turn only if ALL hold: >= OVERLAP_MIN of it overlaps one LONGER other-speaker
+# turn; >= WORD_MIN of its words occur IN ORDER in that turn; the exclusive track gives >= EXCL_MIN of
+# its span to the other speaker; AND an INDEPENDENT voice comparison does NOT favour its own label by
+# more than VOICE_MAX_COS. Turns under MIN_DUR_S are not voice-tested → kept. Ownership uncertain /
+# evidence missing → keep both. Thresholds configurable, NOT validated.
+V2_DEDUPE_OVERLAP_TURNS = _flag("V2_DEDUPE_OVERLAP_TURNS")
+V2_DEDUPE_OVERLAP_MIN = float(os.getenv("V2_DEDUPE_OVERLAP_MIN", "0.5"))
+V2_DEDUPE_WORD_MIN = float(os.getenv("V2_DEDUPE_WORD_MIN", "0.5"))
+V2_DEDUPE_EXCL_MIN = float(os.getenv("V2_DEDUPE_EXCL_MIN", "0.5"))
+V2_DEDUPE_VOICE_MAX_COS = float(os.getenv("V2_DEDUPE_VOICE_MAX_COS", "0.10"))
+V2_DEDUPE_MIN_DUR_S = float(os.getenv("V2_DEDUPE_MIN_DUR_S", "0.5"))
 # Q3 (mixed-language): when the per-chunk LID is a LOW-CONFIDENCE/context fallback (not a confident
 # chunk detection), DON'T force that single code into the engine — pass language=None so IndicTranscribe
 # Core self-decodes (the playground's behaviour), while STILL routing to Core by the call's context

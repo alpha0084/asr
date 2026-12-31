@@ -1,0 +1,94 @@
+"""R3: duplicate-speech reconciliation (behind V2_DEDUPE_OVERLAP_TURNS, default off; NOT releasable).
+
+Overlapping speaker spans can be transcribed twice. Drop the SHORTER turn only when ALL of Box's
+conditions hold, so genuine repeated phrases, backchannels and true simultaneous speech are preserved:
+  1. >= OVERLAP_MIN of the short turn overlaps ONE longer turn of the OTHER speaker;
+  2. >= WORD_MIN of the short turn's words occur IN ORDER in that longer turn;
+  3. the exclusive speaker track gives >= EXCL_MIN of the short turn's span to the other speaker;
+  4. an INDEPENDENT voice comparison does NOT favour the short turn's OWN label by > VOICE_MAX_COS.
+Turns shorter than MIN_DUR_S are not voice-tested → kept. Ownership uncertain / voice evidence missing
+→ keep both (never drop). Never uses global exclusive diarization. Pure; records rejection reasons.
+
+The voice evidence (condition 4) is a per-turn cosine margin from the diarization model's embeddings —
+INDEPENDENT of condition 3's exclusive track. It is produced on the GPU box; when unavailable here,
+NOTHING is dropped and the caller reports the blocker.
+"""
+from __future__ import annotations
+
+from ... import config
+
+
+def _overlap(a0, a1, b0, b1):
+    return max(0.0, min(a1, b1) - max(a0, b0))
+
+
+def _word_order_ratio(short_words, long_words):
+    """Fraction of short_words that appear IN ORDER within long_words (a subsequence match)."""
+    if not short_words:
+        return 0.0
+    j = matched = 0
+    for w in short_words:
+        k = j
+        while k < len(long_words):
+            if long_words[k] == w:
+                matched += 1
+                j = k + 1
+                break
+            k += 1
+    return matched / len(short_words)
+
+
+def _excl_other_fraction(turn, exclusive, other_speaker):
+    s0, s1 = turn["start"], turn["end"]
+    dur = s1 - s0
+    if dur <= 0 or not exclusive:
+        return 0.0
+    cov = sum(_overlap(s0, s1, seg["start"], seg["end"])
+              for seg in exclusive if seg["speaker"] == other_speaker)
+    return cov / dur
+
+
+def reconcile_duplicates(turns, exclusive_segments=None, voice_favor_own=None):
+    """Return (kept_turns, dropped). voice_favor_own(turn) -> cosine margin by which the turn favours its
+    OWN speaker label, or None when the embedding is unavailable. A turn is dropped only if all four
+    conditions hold; when the voice margin is None (unavailable) nothing is dropped (preserve)."""
+    ov_min = config.V2_DEDUPE_OVERLAP_MIN
+    wd_min = config.V2_DEDUPE_WORD_MIN
+    ex_min = config.V2_DEDUPE_EXCL_MIN
+    v_max = config.V2_DEDUPE_VOICE_MAX_COS
+    min_dur = config.V2_DEDUPE_MIN_DUR_S
+    drop_ids, dropped = set(), []
+    for i, s in enumerate(turns):
+        sd = s["end"] - s["start"]
+        if sd < min_dur:                                  # under the voice-tested floor → keep
+            continue
+        for j, l in enumerate(turns):
+            if i == j or l["speaker"] == s["speaker"] or (l["end"] - l["start"]) <= sd:
+                continue                                  # l must be a LONGER, OTHER-speaker turn
+            reasons = {"owner": l["speaker"]}
+            c1 = _overlap(s["start"], s["end"], l["start"], l["end"]) / sd if sd else 0.0
+            reasons["overlap_frac"] = round(c1, 3)
+            if c1 < ov_min:
+                continue
+            c2 = _word_order_ratio((s.get("text") or "").split(), (l.get("text") or "").split())
+            reasons["word_order_frac"] = round(c2, 3)
+            if c2 < wd_min:
+                continue
+            c3 = _excl_other_fraction(s, exclusive_segments, l["speaker"])
+            reasons["excl_other_frac"] = round(c3, 3)
+            if c3 < ex_min:
+                continue
+            margin = voice_favor_own(s) if voice_favor_own is not None else None
+            reasons["voice_favor_own"] = (None if margin is None else round(margin, 3))
+            if margin is None:                            # INDEPENDENT voice evidence missing → keep
+                reasons["kept"] = "voice_evidence_unavailable"
+                continue
+            if margin > v_max:                            # voice favours its OWN label → genuine → keep
+                reasons["kept"] = "voice_favours_own"
+                continue
+            drop_ids.add(i)                               # all four conditions hold → drop the duplicate
+            dropped.append({"index": i, "speaker": s["speaker"], "start": s["start"],
+                            "end": s["end"], **reasons})
+            break
+    kept = [t for k, t in enumerate(turns) if k not in drop_ids]
+    return kept, dropped
