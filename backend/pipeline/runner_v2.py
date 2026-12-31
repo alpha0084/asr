@@ -489,7 +489,8 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         chunks = chunk_speakers_playground(chunk_segments, duration, speech_segments=_speech_iv,
                                            waveform=waveform, sr=sr)
     else:
-        chunks = chunk_speakers(chunk_segments, duration, strict_boundaries=_use_exclusive)
+        chunks = chunk_speakers(chunk_segments, duration, strict_boundaries=_use_exclusive,
+                                pause_aware=config.V2_PAUSE_AWARE_SPLIT, waveform=waveform, sr=sr)
 
     stage("Transcribing")
     _t = time.time()
