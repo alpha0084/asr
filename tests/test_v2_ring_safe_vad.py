@@ -1,5 +1,4 @@
 """V2_RING_SAFE_VAD: ringing at the start must not make the no-speech gate reject a real conversation. CPU, synthetic."""
-import contextlib
 import os
 import sys
 import types
@@ -106,32 +105,20 @@ def test_verdict():
     assert vad.no_speech_verdict(0.0) == "confirmed" and vad.no_speech_verdict(1.4) == "uncertain"
 
 
-@contextlib.contextmanager
-def _gate(plain, second, on):
-    class Passed(Exception):
-        pass
-
-    wav = quiet(5)
+def _run(plain, second, on):
+    """(result, second look taken); result None = the gate let the call through to the speaker stage."""
+    from backend.infrastructure.gpu_scheduler import GpuAdmissionError
     with mock.patch("backend.pipeline.ingest.resolve_input", return_value=Path("/tmp/x.wav")), \
             mock.patch("backend.pipeline.preprocess.probe", return_value={"duration": 5.0}), \
             mock.patch("backend.pipeline.preprocess.to_wav", return_value=Path("/tmp/x16.wav")), \
-            mock.patch("backend.pipeline.preprocess.load_waveform", return_value=(wav, SR)), \
+            mock.patch("backend.pipeline.preprocess.load_waveform", return_value=(quiet(5), SR)), \
             mock.patch.object(vad, "speech_stats", return_value=(plain, 1)), \
             mock.patch.object(vad, "ring_safe_speech", return_value=([], {"speech_seconds": second})) as look, \
-            mock.patch("backend.engines.speaker.diarization.diarize", side_effect=AssertionError("unused")), \
-            mock.patch("backend.infrastructure.gpu_scheduler.gpu_slot", side_effect=Passed), \
+            mock.patch("backend.infrastructure.gpu_scheduler.gpu_slot", side_effect=GpuAdmissionError("reached")), \
             mock.patch.object(config, "V2_RING_SAFE_VAD", on):
         try:
-            yield (lambda: runner_v2.transcribe_only_v2("/tmp/x.wav", work_id="t")), Passed, look
-        except Passed:
-            raise AssertionError("gate passed unexpectedly")
-
-
-def _run(plain, second, on):
-    with _gate(plain, second, on) as (go, passed, look):
-        try:
-            return go(), look.called
-        except Exception:                                     # reached the speaker stage = the gate let it through
+            return runner_v2.transcribe_only_v2("/tmp/x.wav", work_id="t"), look.called
+        except GpuAdmissionError:
             return None, look.called
 
 
@@ -145,8 +132,8 @@ def test_gate():
     r, _ = _run(1.2, 1.3, True)
     assert r["no_speech"] and r["speech_check"]["verdict"] == "uncertain" and r["speech_seconds"] == 1.3
     from backend import public
-    same = set(public.public_result(dict(r))) if hasattr(public, "public_result") else set()
-    assert "speech_check" not in same
+    shown = public.public_result({"id": "t", "status": "done", "result": r, "result_json": r})
+    assert "speech_check" not in str(shown)                                         # internal: the public shape is unchanged
 
 
 if __name__ == "__main__":

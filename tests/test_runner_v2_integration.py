@@ -290,6 +290,28 @@ def test_equal_unresolved_and_transcribed_is_incomplete():
     assert r["transcription"]["complete"] is False                     # unresolved >= transcribed (50%)
 
 
+def _second_look(outcomes):
+    """A call that only the ring-safe detector let through (V2_RING_SAFE_VAD)."""
+    from backend import config
+    with mock.patch.object(config, "V2_RING_SAFE_VAD", True), \
+         mock.patch("backend.pipeline.vad.ring_safe_speech", return_value=([(0.0, 16.0)], {"speech_seconds": 5.0})), \
+         mock.patch("backend.pipeline.runner_v2._classify_empty_chunk",
+                    side_effect=lambda sec, att: "crashed" if att and att[0]["status"].startswith("error") else "unresolved"):
+        return _run(diar=_diar_n(len(outcomes)), chunk_fn=_seq(outcomes), speech_sec=0.1)
+
+
+def test_second_look_unreadable_speech_is_not_a_failure():
+    r = _second_look([_transcribed(), _unresolved(), _unresolved()])
+    assert r["transcription"]["complete"] is True and not r.get("no_speech"), r["transcription"]
+    assert "transcription_ambiguous_empty" in r["warnings"] and "transcription_incomplete" not in r["warnings"]
+    r = _second_look([_unresolved(), _unresolved()])
+    assert r["no_speech"] is True and r["speech_check"]["verdict"] == "uncertain" and r["transcription"]["complete"] is True
+
+
+def test_second_look_engine_crash_is_still_a_failure():
+    assert _second_look([_transcribed(), _crashed()])["transcription"]["complete"] is False
+
+
 def test_all_crashed_speech_is_incomplete():
     r = _run(diar=_diar_n(3), chunk_fn=_seq([_crashed(), _crashed(), _crashed()]), speech_sec=30.0)
     assert r["transcription"]["complete"] is False

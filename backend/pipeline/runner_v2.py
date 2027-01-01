@@ -417,6 +417,7 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     duration = meta.get("duration", len(waveform) / _SR) or (len(waveform) / _SR)
 
     ring_safe = None                                 # (intervals, info) once the ring-safe detector has run
+    second_look = False                              # True: only the ring-safe detector found speech in this call
     if VAD_GATE_ENABLED:
         stage("Checking speech")
         speech_sec, _seg_count = vad.speech_stats(waveform, sr)   # (seconds, COUNT) — NOT intervals
@@ -427,6 +428,7 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
             heard = ring_safe[1]["speech_seconds"]                # None: detector failed -> transcribe, never drop
             if heard is not None and heard < MIN_SPEECH_SECONDS:
                 return _no_speech_result(audio_path, duration, heard, t0, speech_check=ring_safe[1])
+            second_look = heard is not None
 
     from ..infrastructure.gpu_scheduler import GpuAdmissionError, gpu_slot
     warnings_v2: list[str] = []
@@ -662,6 +664,13 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     _empty_no_speech = sum(1 for t in turns if t.get("asr_status") == "empty_no_speech")
     _transcribed = sum(1 for t in turns if t["text"].strip())
     _incomplete = _material_incomplete(_crashed, _unresolved, _transcribed)
+    if second_look and not _crashed:
+        # Calls like this used to end as no_speech. Engines that ran cleanly and read nothing are not a failure here:
+        # no words at all -> still no speech (uncertain); some words -> deliver them, with the usual warning.
+        if not _transcribed:
+            return _no_speech_result(audio_path, duration, ring_safe[1]["speech_seconds"], t0,
+                                     speech_check=ring_safe[1], verdict="uncertain")
+        _incomplete = False
     if _crashed or _unresolved:
         warnings_v2.append("transcription_incomplete" if _incomplete
                            else "transcription_ambiguous_empty")
@@ -1001,7 +1010,7 @@ def _translate_turns(turns, fallback_admit=None, default_lang=None) -> dict:
             "ml_appam_fix_turns": appam_turns}
 
 
-def _no_speech_result(audio_path, duration, speech_sec, t0, speech_check=None) -> dict:
+def _no_speech_result(audio_path, duration, speech_sec, t0, speech_check=None, verdict=None) -> dict:
     return {
         "input": str(audio_path), "filename": audio_path.name,
         "language": None, "language_probability": 0.0, "target_language": None,
@@ -1018,5 +1027,5 @@ def _no_speech_result(audio_path, duration, speech_sec, t0, speech_check=None) -
         "elapsed_seconds": round(time.time() - t0, 1),
         "pipeline_version": "v2", "params": {"pipeline": "v2", "vad_gate": True},
         # internal only: whether "no speech" is confirmed or merely uncertain
-        **({"speech_check": {**speech_check, "verdict": vad.no_speech_verdict(speech_sec)}} if speech_check else {}),
+        **({"speech_check": {**speech_check, "verdict": verdict or vad.no_speech_verdict(speech_sec)}} if speech_check else {}),
     }
