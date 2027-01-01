@@ -136,6 +136,18 @@ def test_margin_integrates_with_reconcile_drop():
     ck(len(dropped) == 1, "real negative voice margin + structure → duplicate dropped")
 
 
+def test_kept_repeats_are_explained_and_decide_nothing():
+    turns = [{"speaker": "A", "start": 0.0, "end": 4.0, "text": "please send the form today sir"},
+             {"speaker": "B", "start": 1.0, "end": 3.0, "text": "send the form today"}]
+    for excl, margin, why in (([{"speaker": "B", "start": 1.0, "end": 3.0}], -0.3, "speaker_track_favours_own"),
+                              ([{"speaker": "A", "start": 0.0, "end": 4.0}], 0.2, "voice_favours_own"),
+                              ([{"speaker": "A", "start": 0.0, "end": 4.0}], None, "voice_evidence_unavailable")):
+        log = []
+        with_log = dedupe.reconcile_duplicates(turns, excl, lambda t: margin, kept_log=log)
+        assert with_log == dedupe.reconcile_duplicates(turns, excl, lambda t: margin) and with_log[1] == []
+        assert [x["kept"] for x in log] == [why], (why, log)
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

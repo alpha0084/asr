@@ -115,10 +115,15 @@ def make_voice_margin(embed_turn, centroids):
     return margin
 
 
-def reconcile_duplicates(turns, exclusive_segments=None, voice_favor_own=None):
+def reconcile_duplicates(turns, exclusive_segments=None, voice_favor_own=None, kept_log=None):
     """Return (kept_turns, dropped). voice_favor_own(turn) -> cosine margin by which the turn favours its
     OWN speaker label, or None when the embedding is unavailable. A turn is dropped only if all four
-    conditions hold; when the voice margin is None (unavailable) nothing is dropped (preserve)."""
+    conditions hold; when the voice margin is None (unavailable) nothing is dropped (preserve). A repeat in words
+    that is kept for another reason is appended to `kept_log` (a list), with the reason; it changes no decision."""
+    def kept_because(i, s, why, reasons):
+        if kept_log is not None:
+            kept_log.append({"index": i, "speaker": s["speaker"], "start": s["start"], "end": s["end"], **reasons, "kept": why})
+
     ov_min = config.V2_DEDUPE_OVERLAP_MIN
     wd_min = config.V2_DEDUPE_WORD_MIN
     ex_min = config.V2_DEDUPE_EXCL_MIN
@@ -145,18 +150,20 @@ def reconcile_duplicates(turns, exclusive_segments=None, voice_favor_own=None):
             if c2 < wd_min:
                 continue
             if _meaning_lost(s_words, stretch):   # "...sir? No." is an answer, not a repeat
+                kept_because(i, s, "meaning", reasons)
                 continue
             c3 = _excl_other_fraction(s, exclusive_segments, l["speaker"])
             reasons["excl_other_frac"] = round(c3, 3)
             if c3 < ex_min:
+                kept_because(i, s, "speaker_track_favours_own", reasons)
                 continue
             margin = voice_favor_own(s) if voice_favor_own is not None else None
             reasons["voice_favor_own"] = (None if margin is None else round(margin, 3))
             if margin is None:                            # INDEPENDENT voice evidence missing → keep
-                reasons["kept"] = "voice_evidence_unavailable"
+                kept_because(i, s, "voice_evidence_unavailable", reasons)
                 continue
             if margin > v_max:                            # voice favours its OWN label → genuine → keep
-                reasons["kept"] = "voice_favours_own"
+                kept_because(i, s, "voice_favours_own", reasons)
                 continue
             drop_ids.add(i)                               # all four conditions hold → drop the duplicate
             dropped.append({"index": i, "speaker": s["speaker"], "start": s["start"],

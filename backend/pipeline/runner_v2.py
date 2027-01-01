@@ -713,13 +713,15 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         _emb = getattr(diar, "speaker_embeddings", None)
         _embfn = getattr(diar, "embed_turn", None)
         _voice = make_voice_margin(_embfn, _emb) if (_emb and callable(_embfn)) else None
+        _kept_log = []
         try:                                            # the embedder runs on the GPU → normal admission
             with gpu_slot(est_vram_mb=_VRAM_EST["diarization"], label="dedupe_voice"):
-                _kept, _dropped = reconcile_duplicates(turns, exclusive_segments=_excl, voice_favor_own=_voice)
+                _kept, _dropped = reconcile_duplicates(turns, exclusive_segments=_excl, voice_favor_own=_voice,
+                                                       kept_log=_kept_log)
         except Exception as e:                          # refused or failed → no evidence → keep every turn
             log.warning("V2 dedupe voice check skipped: %s", type(e).__name__)
             _voice, _kept, _dropped = None, turns, []
-        dedupe_diag = {"candidates_considered": len(turns), "dropped": _dropped,
+        dedupe_diag = {"candidates_considered": len(turns), "dropped": _dropped, "kept_repeats": _kept_log,
                        "voice_evidence": "available" if _voice else "unavailable_blocker"}
         warnings_v2.append(f"dedupe_dropped:{len(_dropped)}")
         if _voice is None:
