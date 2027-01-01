@@ -127,6 +127,15 @@ def _confirm_rings(spans, waveform, sr):
     return confirmed, unconfirmed
 
 
+def confirmed_rings(waveform, sr):
+    """Every confirmed ring in the recording as [(start, end)], whatever the speech detector says. Fail-open: []."""
+    try:
+        spans = _tonal_spans(waveform, sr)
+        return sorted(_confirm_rings(spans, waveform, sr)[0]) if spans else []
+    except Exception:
+        return []
+
+
 def _subtract(seg_start, seg_end, cuts):
     pieces = [(seg_start, seg_end)]
     for cs, ce in cuts:

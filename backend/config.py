@@ -241,6 +241,10 @@ V2_RING_PURITY_MIN = float(os.getenv("V2_RING_PURITY_MIN", "0.98"))           # 
 V2_RING_NEAR_PURITY_MIN = float(os.getenv("V2_RING_NEAR_PURITY_MIN", "0.95")) # nearby-tone purity
 V2_RING_LEFTOVER_MAX_S = float(os.getenv("V2_RING_LEFTOVER_MAX_S", "0.10"))  # drop residual shorter than
 V2_RING_EDGE_TOL_S = float(os.getenv("V2_RING_EDGE_TOL_S", "0.02"))          # only if its edge is a cut edge
+# Ringing upsets the speech detector: after loud ringback it can miss real speech for the rest of the call, so the
+# no-speech gate rejected genuine conversations. When on, a call that fails the gate gets a second look with the
+# confirmed rings taken out of the audio, and the later stages use those speech intervals too. Default OFF.
+V2_RING_SAFE_VAD = _flag("V2_RING_SAFE_VAD")
 # P0-C: don't route a short/uncertain turn to the English engine purely because the speaker's inherited
 # language is English on a non-English-primary call — fall back to auto language detection instead.
 V2_SHORT_TURN_LANG_GUARD = _flag("V2_SHORT_TURN_LANG_GUARD")

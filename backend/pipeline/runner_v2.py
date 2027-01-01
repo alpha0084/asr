@@ -416,11 +416,17 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
     waveform, sr = preprocess.load_waveform(wav)
     duration = meta.get("duration", len(waveform) / _SR) or (len(waveform) / _SR)
 
+    ring_safe = None                                 # (intervals, info) once the ring-safe detector has run
     if VAD_GATE_ENABLED:
         stage("Checking speech")
         speech_sec, _seg_count = vad.speech_stats(waveform, sr)   # (seconds, COUNT) — NOT intervals
         if speech_sec < MIN_SPEECH_SECONDS:
-            return _no_speech_result(audio_path, duration, speech_sec, t0)
+            if not config.V2_RING_SAFE_VAD:
+                return _no_speech_result(audio_path, duration, speech_sec, t0)
+            ring_safe = vad.ring_safe_speech(waveform, sr)        # second look without the ringing
+            heard = ring_safe[1]["speech_seconds"]                # None: detector failed -> transcribe, never drop
+            if heard is not None and heard < MIN_SPEECH_SECONDS:
+                return _no_speech_result(audio_path, duration, heard, t0, speech_check=ring_safe[1])
 
     from ..infrastructure.gpu_scheduler import GpuAdmissionError, gpu_slot
     warnings_v2: list[str] = []
@@ -488,8 +494,13 @@ def transcribe_only_v2(src, language=None, speakers=None, target_language="Engli
         if _recovered_short:
             warnings_v2.append(f"exclusive_short_overlap_recovered:{_recovered_short}")
     # P0-B: VAD speech intervals (computed once; also reused by playground chunking + ringback).
-    _speech_iv = vad.speech_intervals(waveform, sr) if (config.V2_RINGBACK_SUPPRESS
-                     or config.candidate_config()["chunk_mode"] == "playground") else None
+    _speech_iv = None
+    if config.V2_RINGBACK_SUPPRESS or config.candidate_config()["chunk_mode"] == "playground":
+        if config.V2_RING_SAFE_VAD:                  # otherwise speech the detector missed counts as "no speech"
+            ring_safe = ring_safe or vad.ring_safe_speech(waveform, sr)
+            _speech_iv = ring_safe[0]
+        else:
+            _speech_iv = vad.speech_intervals(waveform, sr)
     _confirmed_rings = []                            # R1.5: padding must not re-enter these
     ring_diag = None                                 # R1.6: ring diagnostics for the internal result
     if config.V2_RINGBACK_SUPPRESS:
@@ -988,7 +999,7 @@ def _translate_turns(turns, fallback_admit=None, default_lang=None) -> dict:
             "ml_appam_fix_turns": appam_turns}
 
 
-def _no_speech_result(audio_path, duration, speech_sec, t0) -> dict:
+def _no_speech_result(audio_path, duration, speech_sec, t0, speech_check=None) -> dict:
     return {
         "input": str(audio_path), "filename": audio_path.name,
         "language": None, "language_probability": 0.0, "target_language": None,
@@ -1004,4 +1015,6 @@ def _no_speech_result(audio_path, duration, speech_sec, t0) -> dict:
         "summary": {}, "analytics": {}, "no_speech": True, "speech_seconds": round(speech_sec, 2),
         "elapsed_seconds": round(time.time() - t0, 1),
         "pipeline_version": "v2", "params": {"pipeline": "v2", "vad_gate": True},
+        # internal only: whether "no speech" is confirmed or merely uncertain
+        **({"speech_check": {**speech_check, "verdict": vad.no_speech_verdict(speech_sec)}} if speech_check else {}),
     }
