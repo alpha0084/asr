@@ -175,8 +175,14 @@ def _introducer(turns, roles):
 def apply_intro_evidence(turns, roles) -> dict:
     """Correct CUSTOMER/UNKNOWN -> AGENT for the introducer; a speaker the LLM had called AGENT instead
     becomes CUSTOMER. IVR, OTHER and UNKNOWN on the other side are never upgraded or guessed."""
-    s = _introducer(turns, roles)
-    if s is None or roles[s] not in ("CUSTOMER", "UNKNOWN"):
+    if config.V2_ROLE_NATIVE_EVIDENCE:
+        from .role_evidence import collect, find_agent
+        s = find_agent(turns)
+        if s is not None and roles.get(s) == "OTHER" and collect(turns)[s].get("intro"):
+            roles = {**roles, s: "UNKNOWN"}               # introduces themselves for a company: not a bystander
+    else:
+        s = _introducer(turns, roles)
+    if s is None or roles.get(s) not in ("CUSTOMER", "UNKNOWN"):
         return roles
     return {k: "AGENT" if k == s else ("CUSTOMER" if v == "AGENT" else v) for k, v in roles.items()}
 
@@ -206,7 +212,7 @@ def resolve_roles(turns, speakers=None) -> dict:
                 roles[s] = role if role in ROLES else "UNKNOWN"
         for s in spk:                                     # anything the model skipped -> UNKNOWN
             roles.setdefault(s, "UNKNOWN")
-        if config.V2_ROLE_INTRO_EVIDENCE:
+        if config.V2_ROLE_INTRO_EVIDENCE or config.V2_ROLE_NATIVE_EVIDENCE:
             roles = apply_intro_evidence(turns, roles)
         return {"speakerRoles": roles, "assignmentSource": "llm_inferred", "confidence": None}
     except Exception:

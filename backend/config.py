@@ -263,6 +263,10 @@ V2_ML_FOOD_CUES = os.getenv("V2_ML_FOOD_CUES", "").strip()   # comma-separated M
 # evidence missing → keep both. Thresholds configurable, NOT validated.
 # Role correction from explicit evidence: the one speaker who says they are calling FROM a company is the AGENT.
 V2_ROLE_INTRO_EVIDENCE = _flag("V2_ROLE_INTRO_EVIDENCE")
+# Same correction, but the evidence is read from the ORIGINAL language (Hindi, Malayalam, English and mixtures)
+# as well as the English text, and includes account follow-ups and repeated one-sided company talk
+# (engines/speaker/role_evidence.py). Supersedes V2_ROLE_INTRO_EVIDENCE when on. Default OFF.
+V2_ROLE_NATIVE_EVIDENCE = _flag("V2_ROLE_NATIVE_EVIDENCE")
 V2_DEDUPE_OVERLAP_TURNS = _flag("V2_DEDUPE_OVERLAP_TURNS")
 V2_DEDUPE_OVERLAP_MIN = float(os.getenv("V2_DEDUPE_OVERLAP_MIN", "0.5"))
 V2_DEDUPE_WORD_MIN = float(os.getenv("V2_DEDUPE_WORD_MIN", "0.8"))
